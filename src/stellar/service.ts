@@ -48,7 +48,14 @@ import {
   merchantDataToScVal,
   stroopsToDecimal,
 } from "./encode.js";
-import { adminUsdcBalanceStroops, contractExists, loadHorizonAccount, merchantExists, networkInfo } from "./reads.js";
+import {
+  VERIFIED_PROTOCOL,
+  adminUsdcBalanceStroops,
+  contractExists,
+  loadHorizonAccount,
+  merchantExists,
+  networkInfo,
+} from "./reads.js";
 import { verifySignerAuthority } from "./signer.js";
 import { submitTransaction, type SubmitDeps, type SubmitSpec } from "./submit.js";
 
@@ -85,6 +92,8 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
   // VERIFICADO: parte del que deja el arranque y lo refresca cada lectura de
   // salud. null = todavía no se pudo comprobar.
   let signerAuthorized: boolean | null = deps.signerAuthorized ?? null;
+  // Último protocolo de red por el que ya se avisó (ver VERIFIED_PROTOCOL).
+  let warnedProtocol: number | undefined;
 
   const sorobanBuild =
     (contractId: string, method: string, args: xdr.ScVal[]) =>
@@ -227,7 +236,7 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
 
     async health(): Promise<HealthSnapshot> {
       const [net, adminUsdc, authority] = await Promise.all([
-        networkInfo(clients.rpc, logger),
+        networkInfo(clients.rpc, config.networkPassphrase, logger),
         adminUsdcBalanceStroops(clients.horizon, config, logger),
         // Un solo intento y nunca lanza: es una lectura aparte de la cuenta
         // admin para que un fallo suyo no tumbe el health (solo deja el estado
@@ -249,6 +258,15 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
           logger.error({ admin, signer: config.signerPublicKey, reason: authority.reason }, authority.message);
         }
         signerAuthorized = false;
+      }
+      // La red va por delante de lo verificado: no se bloquea nada, pero se
+      // avisa UNA vez por protocolo (el health se lee cada pocos segundos).
+      if (net.protocolVersion > VERIFIED_PROTOCOL && warnedProtocol !== net.protocolVersion) {
+        warnedProtocol = net.protocolVersion;
+        logger.warn(
+          { protocolVersion: net.protocolVersion, verifiedProtocol: VERIFIED_PROTOCOL, version: config.version },
+          "la red usa un protocolo más nuevo que el verificado por esta versión: corre la sonda (npm run sonda) y actualiza @stellar/stellar-sdk si falla",
+        );
       }
       return {
         protocolVersion: net.protocolVersion,

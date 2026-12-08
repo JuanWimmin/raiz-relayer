@@ -15,7 +15,8 @@
  *    existe antes de transferirle USDC por el SAC.
  *
  * Ningún mensaje crudo de red llega al cliente: los RPC_UNREACHABLE llevan
- * solo `{ stage }` en details y el texto del error va al log (warn).
+ * solo `{ stage }` en details —más un `reason` de lista cerrada en
+ * `networkInfo`— y el texto del error va al log.
  */
 import { BASE_FEE, Contract, NotFoundError, TransactionBuilder, rpc as sdkRpc, type Horizon } from "@stellar/stellar-sdk";
 import type { Config } from "../config.js";
@@ -29,11 +30,36 @@ export interface HorizonLike {
   loadAccount(accountId: string): Promise<{ balances: Horizon.HorizonApi.BalanceLine[] }>;
 }
 
-/** Subconjunto del RPC para networkInfo. */
+/**
+ * Subconjunto del RPC para networkInfo. A propósito SOLO métodos cuya respuesta
+ * es JSON plano: `getHealth` y `getNetwork` no llevan XDR, así que el health
+ * no depende de que el SDK sepa decodificar el ledger del protocolo vigente.
+ *
+ * `getLatestLedger` NO sirve aquí: el SDK decodifica en cada llamada la
+ * cabecera (`LedgerHeader`) y los metadatos del cierre (`LedgerCloseMeta`), y
+ * un SDK anterior al protocolo de la red lanza al encontrar un tipo que no
+ * conoce. Así cayó `/v1/health` cuando testnet pasó al Protocolo 30
+ * (noviembre de 2026): CAP-88 añade dos variantes a `StellarValue.ext` y el
+ * SDK 17.0.1 no las conocía. Además `getHealth` pesa unos bytes; el otro trae
+ * el ledger entero.
+ */
 export interface NetworkRpcLike {
   getNetwork(): Promise<{ passphrase: string; protocolVersion: string | number }>;
-  getLatestLedger(): Promise<{ sequence: number }>;
+  getHealth(): Promise<{ status: string; latestLedger: number }>;
 }
+
+/**
+ * Protocolo más alto contra el que esta versión está VERIFICADA: la sonda
+ * (`npm run sonda`, workflow `sonda` de CI) pasó contra una red en ese
+ * protocolo con el SDK del lockfile. No bloquea nada —la mayoría de los
+ * upgrades no rompe a los clientes—: si la red va por delante, `/v1/health`
+ * responde `protocolVerified: false` y el servicio lo avisa una vez en el log.
+ * Se sube a mano, en el mismo PR en que la sonda pasa contra el protocolo nuevo.
+ */
+export const VERIFIED_PROTOCOL = 30;
+
+/** Por qué `networkInfo` no pudo leer la red (lista cerrada; va en `details.reason`). */
+export type NetworkFailureReason = "network" | "rpc_error" | "unexpected_response" | "network_mismatch";
 
 /**
  * Subconjunto del RPC para contractExists. `rpc.Server.getContractInstance`
@@ -57,8 +83,42 @@ const USDC_CODE = "USDC";
 const POOL_MERCHANT_NOT_FOUND = 4;
 const DECIMAL_RE = /^(\d+)(?:\.(\d{1,7}))?$/;
 
+/**
+ * Texto de un rechazo para el LOG (nunca para el cliente). El SDK rechaza los
+ * errores JSON-RPC con el objeto plano `{ code, message }` de la respuesta, no
+ * con un Error: `String(e)` lo dejaría en "[object Object]".
+ */
 function errorMessage(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
+  if (e instanceof Error) {
+    // fetch (undici) dice solo "fetch failed": el motivo real (ECONNREFUSED,
+    // ENOTFOUND, timeout…) viene en `cause`.
+    const cause = (e as { cause?: unknown }).cause;
+    if (cause === undefined || cause === null) return e.message;
+    const { code, message } = cause as { code?: unknown; message?: unknown };
+    const why = typeof code === "string" ? code : typeof message === "string" ? message : undefined;
+    return why ? `${e.message} (${why})` : e.message;
+  }
+  if (typeof e === "object" && e !== null) {
+    const message = (e as { message?: unknown }).message;
+    if (typeof message === "string") return message;
+    try {
+      return JSON.stringify(e).slice(0, 300);
+    } catch {
+      return Object.prototype.toString.call(e);
+    }
+  }
+  return String(e);
+}
+
+/**
+ * ¿El rechazo es un error JSON-RPC (el nodo CONTESTÓ, con error)? El SDK lanza
+ * tal cual el `error` de la respuesta: `{ code: number, message: string }`.
+ * Es lo que devuelve `getHealth` cuando el nodo está atrasado o arrancando.
+ */
+function jsonRpcError(e: unknown): { code: number; message: string } | undefined {
+  if (typeof e !== "object" || e === null || e instanceof Error) return undefined;
+  const { code, message } = e as { code?: unknown; message?: unknown };
+  return typeof code === "number" && typeof message === "string" ? { code, message } : undefined;
 }
 
 /** ¿El rechazo de Horizon significa "la cuenta no existe" (404)? Lo reutiliza signer.ts. */
@@ -218,17 +278,74 @@ export async function merchantExists(
   return true;
 }
 
-/** Versión de protocolo y último ledger del RPC (health). */
+/**
+ * Versión de protocolo y último ledger del RPC (health), sin decodificar XDR:
+ * `getNetwork` + `getHealth` (ver `NetworkRpcLike`).
+ *
+ * El fallo se clasifica en `details.reason` para que se diagnostique desde la
+ * propia respuesta y no leyendo el código:
+ *  - `network`: el RPC no contestó (red, timeout, HTTP ≠ 2xx).
+ *  - `rpc_error`: contestó con un error JSON-RPC o con un `status` que no es
+ *    "healthy" (nodo atrasado o arrancando).
+ *  - `unexpected_response`: contestó algo que este relayer no entiende.
+ *  - `network_mismatch`: el RPC es de OTRA red que la de `NETWORK`. No es una
+ *    caída sino un despliegue mal hecho → INTERNAL, como la cuenta admin
+ *    inexistente; todas las firmas serían inválidas en esa red.
+ */
 export async function networkInfo(
   rpc: NetworkRpcLike,
+  networkPassphrase: string,
   logger?: Logger,
 ): Promise<{ protocolVersion: number; latestLedger: number }> {
+  const stage = "networkInfo";
+  const unreachable = (reason: NetworkFailureReason, message: string): RelayerError =>
+    new RelayerError("RPC_UNREACHABLE", message, { stage, reason });
+
+  let net: Awaited<ReturnType<NetworkRpcLike["getNetwork"]>> | null | undefined;
+  let health: Awaited<ReturnType<NetworkRpcLike["getHealth"]>> | null | undefined;
   try {
-    const [net, ledger] = await Promise.all([rpc.getNetwork(), rpc.getLatestLedger()]);
-    return { protocolVersion: Number(net.protocolVersion), latestLedger: ledger.sequence };
+    [net, health] = await Promise.all([rpc.getNetwork(), rpc.getHealth()]);
   } catch (e) {
-    const stage = "networkInfo";
-    logger?.warn({ stage, err: errorMessage(e) }, "rpc: fallo de red");
-    throw new RelayerError("RPC_UNREACHABLE", "El RPC de Stellar no responde.", { stage });
+    const rpcError = jsonRpcError(e);
+    if (rpcError) {
+      logger?.warn({ stage, reason: "rpc_error", rpcCode: rpcError.code, err: rpcError.message }, "rpc: el nodo respondió con un error");
+      throw unreachable("rpc_error", "El RPC de Stellar respondió con un error (puede estar atrasado o arrancando).");
+    }
+    logger?.warn({ stage, reason: "network", err: errorMessage(e) }, "rpc: fallo de red");
+    throw unreachable("network", "El RPC de Stellar no responde.");
   }
+
+  const protocolVersion = Number(net?.protocolVersion);
+  const latestLedger = Number(health?.latestLedger);
+  const wellFormed =
+    typeof net?.passphrase === "string" &&
+    net.passphrase.length > 0 &&
+    Number.isSafeInteger(protocolVersion) &&
+    protocolVersion > 0 &&
+    typeof health?.status === "string" &&
+    Number.isSafeInteger(latestLedger) &&
+    latestLedger > 0;
+  if (!net || !health || !wellFormed) {
+    // error, no warn: no es un parpadeo de red, es una incompatibilidad que no se arregla sola.
+    logger?.error({ stage, reason: "unexpected_response" }, "rpc: respuesta de getNetwork/getHealth con forma inesperada");
+    throw unreachable(
+      "unexpected_response",
+      "El RPC de Stellar respondió algo que este relayer no reconoce; puede necesitar una actualización.",
+    );
+  }
+  if (net.passphrase !== networkPassphrase) {
+    logger?.error(
+      { stage, reason: "network_mismatch", expected: networkPassphrase, got: net.passphrase },
+      "rpc: el RPC configurado pertenece a otra red",
+    );
+    throw new RelayerError("INTERNAL", "El RPC configurado pertenece a otra red que NETWORK (relayer mal configurado).", {
+      stage,
+      reason: "network_mismatch",
+    });
+  }
+  if (health.status !== "healthy") {
+    logger?.warn({ stage, reason: "rpc_error", status: health.status }, "rpc: el nodo no se declara healthy");
+    throw unreachable("rpc_error", "El RPC de Stellar respondió con un error (puede estar atrasado o arrancando).");
+  }
+  return { protocolVersion, latestLedger };
 }

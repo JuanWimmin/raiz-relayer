@@ -9,6 +9,7 @@ import { loadConfig } from "../src/config.js";
 import { RelayerError } from "../src/errors.js";
 import { createLogger } from "../src/logger.js";
 import { HEALTH_UPSTREAM_TIMEOUT_MS } from "../src/routes/health.js";
+import { VERIFIED_PROTOCOL } from "../src/stellar/reads.js";
 import type { FaucetResult, HealthSnapshot, ServiceHooks, StellarService, SubmitResult } from "../src/types.js";
 
 // ─── Config de test: admin aleatorio + deployments temporal ──────────────────
@@ -188,7 +189,7 @@ describe("GET /v1/health", () => {
     }
   });
 
-  it("conserva TODOS los campos que parsea la app (RelayerHealth); `signer` y `signerAuthorized` solo se añaden", async () => {
+  it("conserva TODOS los campos que parsea la app (RelayerHealth); `signer`, `signerAuthorized` y `protocolVerified` solo se añaden", async () => {
     const { app } = await makeApp();
     const body = (await app.inject({ method: "GET", url: "/v1/health" })).json();
     expect(Object.keys(body).sort()).toEqual(
@@ -209,6 +210,7 @@ describe("GET /v1/health", () => {
         // …y los nuevos (la app ignora claves desconocidas).
         "signer",
         "signerAuthorized",
+        "protocolVerified",
       ].sort(),
     );
     // `version` sale del package.json (no hay otra fuente que se pueda desfasar).
@@ -247,6 +249,47 @@ describe("GET /v1/health", () => {
     const good = await app.inject({ method: "GET", url: "/v1/health" });
     expect(good.statusCode).toBe(200);
     expect(health).toHaveBeenCalledTimes(2);
+  });
+
+  it("el motivo del fallo llega al cliente tal cual lo clasifica el servicio (details.stage + details.reason)", async () => {
+    const health = vi.fn<StellarService["health"]>().mockRejectedValue(
+      new RelayerError("RPC_UNREACHABLE", "El RPC de Stellar respondió algo que este relayer no reconoce; puede necesitar una actualización.", {
+        stage: "networkInfo",
+        reason: "unexpected_response",
+      }),
+    );
+    const { app } = await makeApp(fakeService({ health }));
+    const res = await app.inject({ method: "GET", url: "/v1/health" });
+    expect(res.statusCode).toBe(503);
+    expect(res.json().error).toMatchObject({
+      code: "RPC_UNREACHABLE",
+      retryable: true,
+      details: { stage: "networkInfo", reason: "unexpected_response" },
+    });
+  });
+
+  it("un RPC de otra red es un despliegue mal hecho: 500 INTERNAL, no reintentable", async () => {
+    const health = vi.fn<StellarService["health"]>().mockRejectedValue(
+      new RelayerError("INTERNAL", "El RPC configurado pertenece a otra red que NETWORK (relayer mal configurado).", {
+        stage: "networkInfo",
+        reason: "network_mismatch",
+      }),
+    );
+    const { app } = await makeApp(fakeService({ health }));
+    const res = await app.inject({ method: "GET", url: "/v1/health" });
+    expect(res.statusCode).toBe(500);
+    expect(res.json().error).toMatchObject({ code: "INTERNAL", retryable: false, details: { reason: "network_mismatch" } });
+  });
+
+  it("protocolVerified: true hasta el protocolo verificado; false si la red va por delante, sin apagar `ok`", async () => {
+    const verified = await makeApp(fakeService({ health: vi.fn<StellarService["health"]>().mockResolvedValue(healthSnap({ protocolVersion: VERIFIED_PROTOCOL })) }));
+    const at = (await verified.app.inject({ method: "GET", url: "/v1/health" })).json();
+    expect(at).toMatchObject({ ok: true, protocolVersion: VERIFIED_PROTOCOL, protocolVerified: true });
+
+    const ahead = await makeApp(fakeService({ health: vi.fn<StellarService["health"]>().mockResolvedValue(healthSnap({ protocolVersion: VERIFIED_PROTOCOL + 1 })) }));
+    const res = await ahead.app.inject({ method: "GET", url: "/v1/health" });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ ok: true, protocolVersion: VERIFIED_PROTOCOL + 1, protocolVerified: false });
   });
 
   it("cachea la lectura del servicio durante healthCacheMs", async () => {

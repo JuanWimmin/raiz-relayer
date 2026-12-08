@@ -2,8 +2,14 @@
 
 El SDK 17 reescribió el XDR como **clases generadas** (js-xdr v5). Cambia cómo se
 lee y construye todo. Estas notas están verificadas contra los `.d.ts` de
-`node_modules/@stellar/stellar-sdk/lib/esm/` (17.0.1). Cuando dudes, abre el
-`.d.ts` — no la memoria de versiones anteriores.
+`node_modules/@stellar/stellar-sdk/lib/esm/` (17.0.1 al escribirlas; el repo usa
+17.5.0). Cuando dudes, abre el `.d.ts` — no la memoria de versiones anteriores.
+
+**Versión mínima: 17.3.** El XDR generado va atado al protocolo: el Protocolo 30
+(CAP-88) añade dos variantes a `StellarValue.ext` y un SDK anterior lanza
+`LedgerHeader.scpValue.ext.v: unknown enum value 3` al decodificar cualquier
+cabecera de ledger posterior al upgrade. `test/reads.test.ts` lo fija con una
+cabecera de Protocolo 30 y `npm run sonda` lo comprueba contra la red real.
 
 ## Importación
 
@@ -91,8 +97,15 @@ Clásica (faucet a G…): `Operation.payment({ destination, asset: new Asset("US
 — `amount` es **string decimal** con 7 decimales, no stroops. Sin simulación;
 se envía igual por `rpcServer.sendTransaction`.
 
-`rpcServer.getLatestLedger()` → `{ sequence, protocolVersion, closeTime? }`;
-`rpcServer.getNetwork()` → `{ passphrase, protocolVersion }`.
+`rpcServer.getNetwork()` → `{ passphrase, protocolVersion }` y
+`rpcServer.getHealth()` → `{ status, latestLedger, oldestLedger, ledgerRetentionWindow }`:
+JSON plano, sin XDR. Son lo que usa `/v1/health`.
+
+`rpcServer.getLatestLedger()` → `{ sequence, protocolVersion, closeTime, headerXdr, metadataXdr }`,
+con `headerXdr` (`LedgerHeader`) y `metadataXdr` (`LedgerCloseMeta`) **ya decodificados**: descarga
+el ledger entero y lanza si el SDK no conoce algún tipo. No sirve para saber si la red responde; el
+único uso que queda es el respaldo de `latestCloseTime` en `submit.ts`, que tolera el fallo. Los
+métodos con guion bajo (`_getLatestLedger`, `_getTransaction`…) devuelven la respuesta sin decodificar.
 
 Horizon: `new Horizon.Server(url).loadAccount(G…)` → `AccountResponse.balances`
 (`asset_type`, `asset_code`, `asset_issuer`, `balance`, `is_authorized`);

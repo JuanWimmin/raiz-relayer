@@ -40,7 +40,7 @@ firmante (`GB42NCO6…`): la maestra —la que viajó en el APK 0.1.0— tiene p
 
 ## Arquitectura en 10 líneas
 
-1. **Node 22 + TypeScript ESM**, **Fastify 5**, **`@stellar/stellar-sdk` 17** (RPC + Horizon), zod, pino.
+1. **Node 22 + TypeScript ESM**, **Fastify 5**, **`@stellar/stellar-sdk` 17** (≥ 17.3 para el Protocolo 30; RPC + Horizon), zod, pino.
 2. **Sin autenticación**: `GET /v1/live`, `GET /v1/health` y los `POST` son públicos (desde la 0.3.0 no hay API key). El abuso se acota con los cupos del punto 4, no con credenciales.
 3. Validación zod estricta de bodies (≤ 8 KB) → **preflights** (existencia de cuenta/contrato, trustline, `get_merchant`, balance del admin).
 4. **Rate-limits en memoria**: por IP y minuto (60/min, clave `Fly-Client-IP`), por IP y día en cada `POST`, por address (faucet 1/10 min) y cupos diarios UTC globales por endpoint.
@@ -104,11 +104,11 @@ antes de enviar nada) no se cachea y sí es seguro reintentar.
 | 502 | `UNAUTHORIZED_ADMIN` | El relayer no puede actuar como admin (mal configurado): #3 en Pool/Governance/adapter, o la red rechaza su firma (`txBadAuth` / `opBadAuth`) porque la clave de `RELAYER_ADMIN_SECRET` no está autorizada para firmar por la cuenta admin (`details.txResult`, `details.admin`, `details.signer`) → [rotación](#runbook-rotación-de-la-clave-del-admin) |
 | 502 | `TX_FAILED` | tx aplicada con fallo; `details.txResult` |
 | 503 | `FAUCET_EMPTY` | balance USDC del admin < monto → [runbook](#runbook-re-fondear-el-faucet) |
-| 503 | `RPC_UNREACHABLE` | RPC/Horizon caídos o sin responder a tiempo (`/v1/health` corta a los 8 s; cada request al RPC a los `RPC_REQUEST_TIMEOUT_MS`) |
+| 503 | `RPC_UNREACHABLE` | RPC/Horizon caídos o sin responder a tiempo (`/v1/health` corta a los 8 s; cada request al RPC a los `RPC_REQUEST_TIMEOUT_MS`). En `/v1/health`, `details.reason` dice por qué ([tabla](#get-v1health-público-cache-10-s)) |
 | 503 | `QUEUE_FULL` | cola > `QUEUE_CAP` (20) |
 | 503 | `RESTORE_REQUIRED` | TTL vencido en entradas de Blend (vault) |
 | 503 | `TX_TIMEOUT` | deadline vencido con tx en vuelo; `details.txHash` — **puede aplicarse después**. Con `txHash` se cachea 10 min por `idempotency-key`: reintentar con la misma key devuelve el mismo hash y no re-firma |
-| 500 | `INTERNAL` | error no clasificado |
+| 500 | `INTERNAL` | error no clasificado, o relayer mal desplegado: la cuenta admin no existe en la red, o `RPC_URL` es de otra red que `NETWORK` (`details.reason: "network_mismatch"`) |
 
 `retryable: true` solo en `RATE_LIMITED`, `RPC_UNREACHABLE`, `QUEUE_FULL`, `TX_TIMEOUT`, `RESTORE_REQUIRED`.
 
@@ -125,20 +125,44 @@ Es lo que sondean el `[[http_service.checks]]` de `fly.toml` y el `HEALTHCHECK` 
 ### `GET /v1/health` (público, cache 10 s)
 
 ```jsonc
-200 { "ok": true, "network": "testnet", "protocolVersion": 28, "admin": "GBLS7PL5…",
+200 { "ok": true, "network": "testnet", "protocolVersion": 30, "protocolVerified": true, "admin": "GBLS7PL5…",
       "signer": "GB42NCO6…", "signerAuthorized": true,
       "contracts": { "pool": "…", "governance": "…", "treasury": "…", "rewards": "…", "yield_adapter": "…", "usdc_sac": "…" },
       "faucet": { "enabled": true, "amountStroops": "200000000", "adminUsdcStroops": "3412750000", "remainingToday": 50 },
       "limits": { "faucetPerAddressMinutes": 10, "faucetDaily": 50, "registerDaily": 20, "mintDaily": 20, "vaultDaily": 20,
                   "faucetPerIpDaily": 10, "registerPerIpDaily": 10, "mintPerIpDaily": 10, "vaultPerIpDaily": 20 },
-      "vaultEndpoints": true, "queue": { "pending": 0 }, "version": "0.3.0", "uptimeSeconds": 123 }
-503 { "ok": false, "error": { "code": "RPC_UNREACHABLE", … } }
+      "vaultEndpoints": true, "queue": { "pending": 0 }, "version": "0.3.1", "uptimeSeconds": 123 }
+503 { "ok": false, "error": { "code": "RPC_UNREACHABLE", "message": "…", "retryable": true,
+                              "details": { "stage": "networkInfo", "reason": "network" } } }
 ```
 
 **Feature-flag** de la app: `ok` (relayer + Stellar operativos), `faucet.enabled` y
 `vaultEndpoints` para mostrar u ocultar botones. Devuelve **503 `RPC_UNREACHABLE` cuando RPC/Horizon
 fallan o tardan más de 8 s** (el error no se cachea; el siguiente GET reintenta). Por eso el proxy
 NO sondea esta ruta: una caída de Stellar debe verse como `ok:false`, no como "relayer muerto".
+
+**Cómo lee la red** (desde la 0.3.1). Con dos llamadas al RPC cuya respuesta es JSON plano,
+`getHealth` y `getNetwork`, más la cuenta admin en Horizon. A propósito **no** usa
+`getLatestLedger`: el SDK decodifica ahí la cabecera y los metadatos del ledger, y un SDK anterior
+al protocolo de la red lanza al encontrar un tipo que no conoce. Así dejó de responder este endpoint
+cuando testnet pasó al Protocolo 30 ([incidente](docs/evidencia/incidente_health_protocolo30.md)).
+Cuando la lectura de red falla, `details.reason` dice por qué, sin texto crudo de la red (ese va al
+log):
+
+| `details.reason` | HTTP · `code` | Qué pasó | Qué hacer |
+|---|---|---|---|
+| `network` | 503 · `RPC_UNREACHABLE` | El RPC no contestó: red, timeout o HTTP ≠ 2xx | Esperar; si dura, revisar `RPC_URL` y el estado del proveedor |
+| `rpc_error` | 503 · `RPC_UNREACHABLE` | Contestó con un error JSON-RPC o no se declara `healthy` (nodo atrasado o arrancando) | Esperar; el log lleva el código y el mensaje del nodo |
+| `unexpected_response` | 503 · `RPC_UNREACHABLE` | Contestó algo que esta versión no entiende | No se arregla sola: correr `npm run sonda` y actualizar el relayer |
+| `network_mismatch` | 500 · `INTERNAL` | `RPC_URL` pertenece a otra red que `NETWORK` | Corregir el despliegue: en esa red todas las firmas serían inválidas |
+
+Un fallo de Horizon llega como `details.stage: "horizon.loadAccount"`, sin `reason`.
+
+`protocolVerified` dice si esta versión está **verificada** contra el protocolo que anuncia la red
+(`VERIFIED_PROTOCOL` en `src/stellar/reads.ts`; hoy, 30). `false` no apaga nada —`ok` sigue en
+`true`, porque la mayoría de los upgrades no rompe a los clientes— pero avisa a quien opera, también
+con una línea `warn` en el log por cada protocolo nuevo, de que toca correr [la sonda](#tests) y,
+si falla, actualizar `@stellar/stellar-sdk`. La app no usa este campo.
 
 `limits` son los cupos configurados (no lo que queda): los cuatro `*PerIpDaily` —desde la 0.3.0—
 son los diarios por IP. Todos sus valores son **enteros**, y así deben seguir: la app los lee como
@@ -350,6 +374,27 @@ con XLM y ≥ 40 USDC de Blend (ver runbook), la clave del secret como firmante 
 (es lo primero que comprueba la suite) y `config/deployments.testnet.json` igual al deploy vigente.
 Timeout por test: 180 s.
 
+**Sonda** contra la red real, **sin secretos** y sin enviar nada (`scripts/sonda.ts`):
+
+```bash
+npm run sonda                        # testnet; RPC_URL / HORIZON_URL opcionales
+SONDA_OUT=sonda.json npm run sonda   # además deja el resultado en JSON
+```
+
+Responde a lo que los tests unitarios no pueden ver —¿esta versión, con el SDK del lockfile,
+entiende la red de hoy?— ejecutando los caminos del servicio: `getHealth` y `getNetwork`,
+`networkInfo()`, `getLatestLedger()` decodificando el ledger (el canario del XDR), `GET /v1/health`
+con la app real en memoria y un firmante desechable (por eso ahí sale `signerAuthorized: false`),
+y `Pool.get_merchant` por simulación. Al final mide —no calcula— el TTL de la instancia y del
+código de cada contrato de `deployments`, con la cadencia real de la red. Sale con código 1 si
+alguna comprobación falla; con `SONDA_TTL_MIN_DIAS=7` también si a alguna entrada le quedan menos
+de 7 días.
+
+En CI es el workflow [`sonda`](.github/workflows/sonda.yml): corre en cada PR, en cada push a
+`main` y **a diario**. Testnet estrena cada protocolo semanas antes que mainnet, así que un upgrade
+que rompa la decodificación pone ese job en rojo el mismo día. Tras un upgrade de protocolo: si la
+sonda pasa, sube `VERIFIED_PROTOCOL`; si falla, actualiza `@stellar/stellar-sdk` y vuelve a correrla.
+
 ---
 
 ## Docker y Fly.io
@@ -372,6 +417,10 @@ fly deploy --ha=false             # ← SIEMPRE con --ha=false
 `raiz-admin-signer` es la identidad del firmante vigente de la cuenta admin (la cuenta sigue siendo
 la de `deployments.admin`). Si el secret no puede firmar por esa cuenta la máquina no arranca: mira
 `fly logs` (línea `fatal` con el motivo) y el [runbook de rotación](#runbook-rotación-de-la-clave-del-admin).
+
+**De la 0.3.0 a la 0.3.1** no cambia ninguna variable ni ningún secret: `fly deploy --ha=false` y
+comprobar en `/v1/health` que `version` es `"0.3.1"`, `ok` es `true` y `protocolVersion` es el de la
+red (30 en testnet desde noviembre de 2026).
 
 **Al pasar de la 0.2.0 a la 0.3.0** el secret `RELAYER_APP_KEY` deja de usarse. El orden importa:
 
@@ -762,6 +811,16 @@ Y en este repo: `git grep -E "S[A-Z0-9]{55}"` → 0 resultados.
 
 ## Notas de versión
 
+- **0.3.1 — Protocolo 30: `/v1/health` vuelve a responder.** Desde que testnet pasó al Protocolo 30,
+  `/v1/health` devolvía `503 RPC_UNREACHABLE` con el RPC sano: llamaba a `getLatestLedger`, y el SDK
+  17.0.1 no sabe decodificar la cabecera de un ledger de Protocolo 30
+  ([incidente](docs/evidencia/incidente_health_protocolo30.md)). Tres cambios: `@stellar/stellar-sdk`
+  17.5.0, que sí la decodifica; el health lee la red con `getHealth` + `getNetwork` (JSON plano), de
+  modo que ya no depende de decodificar XDR; y el fallo se clasifica en `details.reason`. Además:
+  `protocolVerified` en la respuesta, error `500 INTERNAL` si `RPC_URL` es de otra red, la
+  [sonda](#tests) sin secretos contra testnet (en cada PR y a diario) y el resto de dependencias al
+  día dentro de su rango (`npm audit`: 0 avisos; antes 14). Sin cambios en los `POST`, en las
+  variables ni en los secrets. Compatible con los APK publicados: solo se añaden campos.
 - **0.3.0 — sin API key, cupos por IP.** Se elimina la API key estática de aplicación
   (`RELAYER_APP_KEY`, cabecera `x-raiz-app-key`) y, con ella, el error `401 UNAUTHORIZED_APP`: el
   relayer es un servicio público de testnet acotado por cupos del servidor

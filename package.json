@@ -1,6 +1,6 @@
 {
   "name": "raiz-relayer",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Admin relayer de RAÍZ: firma server-side los flujos admin (registro de comercios, soulbound de residentes, faucet USDC, vault) en Stellar testnet.",
   "license": "MIT",
   "private": true,
@@ -16,21 +16,22 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:it": "cross-env RELAYER_IT=1 vitest run test/integration"
+    "test:it": "cross-env RELAYER_IT=1 vitest run test/integration",
+    "sonda": "tsx scripts/sonda.ts"
   },
   "dependencies": {
-    "@fastify/rate-limit": "^11.2.0",
-    "@stellar/stellar-sdk": "^17.0.1",
-    "fastify": "^5.12.1",
-    "pino": "^10.3.1",
-    "zod": "^4.4.3"
+    "@fastify/rate-limit": "^11.3.0",
+    "@stellar/stellar-sdk": "^17.5.0",
+    "fastify": "^5.12.8",
+    "pino": "^10.4.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.19.0",
     "cross-env": "^10.0.0",
-    "pino-pretty": "^13.1.3",
-    "tsx": "^4.23.12",
+    "pino-pretty": "^13.2.0",
+    "tsx": "^4.23.15",
     "typescript": "^5.9.3",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.12"
   }
 }

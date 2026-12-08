@@ -1,0 +1,62 @@
+# Sonda contra testnet, SIN secretos: ¿esta versión del relayer, con el SDK del
+# lockfile, entiende la red real? Los tests unitarios usan un RPC falso y no
+# pueden verlo: cuando testnet pasó al Protocolo 30, /v1/health estuvo en 503
+# con todo CI en verde. Ver scripts/sonda.ts.
+#
+#  - En cada PR y cada push a main: prueba de que lo que se va a desplegar
+#    lee la red y decodifica sus ledgers.
+#  - A diario: canario. Testnet estrena cada protocolo semanas antes que
+#    mainnet; si un upgrade rompe la decodificación, este job se pone rojo ese
+#    día y GitHub avisa por correo. Además falla si a la instancia o al código
+#    de algún contrato le quedan menos de 7 días de TTL.
+#
+# GitHub desactiva los workflows programados de un repo público tras 60 días
+# sin actividad: si eso pasa, se reactiva desde la pestaña Actions.
+name: sonda
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 11 * * *" # 06:17 en Bogotá
+  workflow_dispatch:
+    inputs:
+      ttl_min_dias:
+        description: "Fallar si a alguna entrada le quedan menos de estos días de TTL (0 = solo informar)"
+        default: "0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sonda-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  testnet:
+    name: sonda testnet (sin secretos)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: npm run sonda
+        run: npm run sonda
+        env:
+          SONDA_OUT: sonda-testnet.json
+          SONDA_TTL_MIN_DIAS: ${{ github.event_name == 'schedule' && '7' || inputs.ttl_min_dias || '0' }}
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sonda-testnet
+          path: sonda-testnet.json
+          if-no-files-found: ignore
