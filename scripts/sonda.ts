@@ -15,7 +15,8 @@
  *   3. getLatestLedger() DECODIFICANDO el ledger   → canario de XDR del SDK
  *   4. GET /v1/health por HTTP (app real, en memoria, firmante desechable)
  *   5. get_merchant por simulación                 → canario del camino de simulación
- *   6. TTL de las instancias y del código de los contratos de deployments
+ *   6. TTL de las instancias y del código de los contratos de deployments,
+ *      y qué tendría que restaurar (y cuánto costaría) una llamada real
  *
  * No firma ni envía nada. `loadConfig` exige una clave: se usa una ALEATORIA
  * generada aquí, aunque el entorno traiga RELAYER_ADMIN_SECRET; por eso el
@@ -28,7 +29,7 @@
  * programado avisa ANTES de que el estado se archive).
  */
 import { readFileSync, writeFileSync } from "node:fs";
-import { Contract, Keypair, xdr, type rpc as sdkRpc } from "@stellar/stellar-sdk";
+import { BASE_FEE, Contract, Keypair, TransactionBuilder, rpc as sdkRpc, scValToNative, xdr } from "@stellar/stellar-sdk";
 import { buildApp } from "../src/app.js";
 import { loadConfig, type Config } from "../src/config.js";
 import { createLogger } from "../src/logger.js";
@@ -108,6 +109,12 @@ async function check(
 
 function days(ledgers: number, secondsPerLedger: number): number {
   return Math.round(((ledgers * secondsPerLedger) / 86_400) * 10) / 10;
+}
+
+/** "180 d", o en horas si no llega a un día ("1 h"). */
+function duration(ledgers: number, secondsPerLedger: number): string {
+  const seconds = ledgers * secondsPerLedger;
+  return seconds >= 86_400 ? `${days(ledgers, secondsPerLedger)} d` : `${Math.round((seconds / 3_600) * 10) / 10} h`;
 }
 
 async function main(): Promise<void> {
@@ -275,7 +282,7 @@ async function ttlReport(
         `cadencia medida=${Number.isFinite(measured) ? measured.toFixed(3) : "n/d"} s/ledger sobre ${span} ledgers` +
         ` · objetivo de la red=${targetMs ?? "n/d"} ms` +
         (archival
-          ? ` · maxEntryTtl=${archival.maxEntryTtl} (${days(archival.maxEntryTtl, s)} d) · minPersistentTtl=${archival.minPersistentTtl} (${days(archival.minPersistentTtl, s)} d) · minTemporaryTtl=${archival.minTemporaryTtl} (${days(archival.minTemporaryTtl, s)} d)`
+          ? ` · maxEntryTtl=${archival.maxEntryTtl} (${duration(archival.maxEntryTtl, s)}) · minPersistentTtl=${archival.minPersistentTtl} (${duration(archival.minPersistentTtl, s)}) · minTemporaryTtl=${archival.minTemporaryTtl} (${duration(archival.minTemporaryTtl, s)})`
           : " · configuración de archivado no disponible"),
       data: {
         measuredSecondsPerLedger: Number.isFinite(measured) ? measured : null,
@@ -315,10 +322,17 @@ async function ttlReport(
     let minDays = Number.POSITIVE_INFINITY;
     const row = (role: string, kind: "instancia" | "código", entry: sdkRpc.Api.LedgerEntryResult | undefined) => {
       if (!entry || entry.liveUntilLedgerSeq === undefined) {
-        // No está en el estado vivo: archivada (se restaurará sola, pagando, al usarla) o inexistente.
+        // El RPC no la devuelve: no existe (o el nodo no sirve entradas archivadas).
         minDays = Math.min(minDays, 0);
-        rows.push({ role, kind, live: false });
-        lines.push(`${role.padEnd(14)} ${kind.padEnd(9)} NO está en el estado vivo (archivada o inexistente)`);
+        rows.push({ role, kind, live: false, found: false });
+        lines.push(`${role.padEnd(14)} ${kind.padEnd(9)} el RPC no la devuelve (inexistente)`);
+        return;
+      }
+      if (entry.liveUntilLedgerSeq === 0) {
+        // Así devuelve el RPC una entrada ARCHIVADA: con su contenido y liveUntil = 0.
+        minDays = Math.min(minDays, 0);
+        rows.push({ role, kind, live: false, found: true, archived: true, liveUntilLedgerSeq: 0 });
+        lines.push(`${role.padEnd(14)} ${kind.padEnd(9)} ARCHIVADA (liveUntil=0): la restaura, pagando, la primera transacción que la toque`);
         return;
       }
       const remaining = entry.liveUntilLedgerSeq - latest;
@@ -343,8 +357,55 @@ async function ttlReport(
       status,
       detail:
         `ledger ${latest} · ${s.toFixed(3)} s/ledger\n${lines.join("\n")}` +
-        (status !== "ok" ? `\nmínimo: ${minDays} días${below ? ` (< SONDA_TTL_MIN_DIAS=${ttlMinDays})` : " (< 14)"}: extiende el TTL (ExtendFootprintTTL; lo puede enviar cualquiera)` : ""),
+        (status !== "ok" ? `\nmínimo: ${minDays} días${below ? ` (< SONDA_TTL_MIN_DIAS=${ttlMinDays})` : " (< 14)"}: restaura y extiende el TTL (RestoreFootprint / ExtendFootprintTTL; los puede enviar cualquiera)` : ""),
       data: { latestLedger: latest, secondsPerLedger: s, entries: rows },
+    };
+  });
+
+  await check("ttl.restauracion", "qué restauraría una llamada real: simulación de Pool.list_barrios()", async () => {
+    // list_barrios no tiene argumentos y siempre resuelve: la simulación devuelve la
+    // huella real y, desde el Protocolo 23, la lista de entradas archivadas que la
+    // propia transacción restauraría (archivedSorobanEntries), con su coste.
+    const account = await retrying(() => server.getAccount(config.adminPublicKey));
+    const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: config.networkPassphrase })
+      .addOperation(new Contract(config.contracts.pool).call("list_barrios"))
+      .setTimeout(config.txTimeoutSeconds)
+      .build();
+    const sim = await retrying(() => server.simulateTransaction(tx));
+    if (sdkRpc.Api.isSimulationError(sim)) return { status: "fallo", detail: `la simulación falla: ${sim.error.slice(0, 300)}` };
+    if (sdkRpc.Api.isSimulationRestore(sim)) {
+      return {
+        status: "aviso",
+        detail:
+          `la simulación devuelve restorePreamble: la restauración no cabe en la misma transacción y hay que enviar antes un ` +
+          `RestoreFootprint aparte (minResourceFee=${sim.restorePreamble.minResourceFee} stroops)`,
+        data: { restorePreamble: true, restoreMinResourceFee: sim.restorePreamble.minResourceFee },
+      };
+    }
+    const data = sim.transactionData.build();
+    const archived = data.ext.type === "resourceExt" ? data.ext.resourceExt.archivedSorobanEntries : [];
+    const { readOnly, readWrite } = data.resources.footprint;
+    const fee = BigInt(sim.minResourceFee);
+    const barrios = (scValToNative(sim.result?.retval ?? xdr.ScVal.scvVoid()) as unknown[] | null) ?? [];
+    const ids = barrios.map((b) => (b instanceof Uint8Array ? Buffer.from(b).toString("hex") : String(b)));
+    return {
+      status: archived.length > 0 ? "aviso" : "ok",
+      detail:
+        `huella: ${readOnly.length} de lectura + ${readWrite.length} de escritura · a restaurar: ${archived.length} · ` +
+        `minResourceFee=${fee} stroops (${Number(fee) / 1e7} XLM) · instrucciones=${data.resources.instructions} ` +
+        `lecturaDisco=${data.resources.diskReadBytes} B escritura=${data.resources.writeBytes} B\n` +
+        `barrios registrados: ${ids.length}${ids.length ? ` → ${ids.join(", ")}` : ""}` +
+        (archived.length > 0 ? `\nla primera transacción real pagará esa restauración y las entradas volverán con el TTL mínimo de la red` : ""),
+      data: {
+        readOnly: readOnly.length,
+        readWrite: readWrite.length,
+        archivedToRestore: archived.length,
+        minResourceFee: fee.toString(),
+        instructions: data.resources.instructions,
+        diskReadBytes: data.resources.diskReadBytes,
+        writeBytes: data.resources.writeBytes,
+        barrios: ids,
+      },
     };
   });
 }

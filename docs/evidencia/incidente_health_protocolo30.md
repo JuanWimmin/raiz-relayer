@@ -56,7 +56,32 @@ formato de la cabecera del ledger.
 
 La cabecera es sintética (bytes de relleno) y está fijada en `test/reads.test.ts`.
 
-**Contra testnet, desde GitHub Actions.** Ver la sección "Evidencia en CI" al final.
+**Contra testnet, desde GitHub Actions** (8 de diciembre de 2026, 00:52 UTC). Un workflow temporal
+repitió desde un runner las llamadas que hacía el health de la 0.3.0, con el SDK desplegado y con
+el nuevo ([ejecución 47957666136](https://github.com/JuanWimmin/raiz-relayer/actions/runs/47957666136);
+GitHub conserva los registros 90 días, por eso se copia aquí la salida):
+
+```
+@stellar/stellar-sdk 17.0.1 · 2026-12-08T00:52:40.187Z
+getNetwork: OK {"friendbotUrl":"https://friendbot.stellar.org/","passphrase":"Test SDF Network ; September 2015","protocolVersion":30}
+getHealth: OK {"status":"healthy","latestLedger":6133502,"latestLedgerCloseTime":"1796691159","oldestLedger":6012543,"oldestLedgerCloseTime":"1796086361","ledgerRetentionWindow":120960}
+getLatestLedger: FALLA XdrError: LedgerHeader.scpValue.ext.v: unknown enum value 3
+
+@stellar/stellar-sdk 17.5.0 · 2026-12-08T00:52:44.813Z
+getNetwork: OK {"friendbotUrl":"https://friendbot.stellar.org/","passphrase":"Test SDF Network ; September 2015","protocolVersion":30}
+getHealth: OK {"status":"healthy","latestLedger":6133503,"latestLedgerCloseTime":"1796691164","oldestLedger":6012544,"oldestLedgerCloseTime":"1796086366","ledgerRetentionWindow":120960}
+getLatestLedger: OK {"sequence":6133503,"protocolVersion":30,"ext":"stellarValueSignedMs"}
+```
+
+Con el SDK desplegado el RPC responde a todo y lo único que falla es la decodificación del ledger:
+la causa queda confirmada contra la red. Lo que no se pudo leer son los registros de la máquina de
+Fly; la línea `rpc: fallo de red` de esos días debería llevar ese mismo error.
+
+**La versión nueva contra testnet.** El workflow `sonda` de este cambio
+([ejecución 47957727289](https://github.com/JuanWimmin/raiz-relayer/actions/runs/47957727289)):
+`GET /v1/health` de la 0.3.1 → `200`, `ok: true`, `protocolVersion: 30`, `protocolVerified: true`,
+`faucet.enabled: true`; `Pool.get_merchant` por simulación → `MerchantNotFound (#4)`, es decir, el
+camino de simulación también decodifica bien.
 
 ## Por qué no se detectó antes
 
@@ -87,6 +112,17 @@ La cabecera es sintética (bytes de relleno) y está fijada en `test/reads.test.
    es la primera transacción firmada por el relayer desde el upgrade.
 4. Mirar el resultado del workflow `sonda` en `main`: su último bloque mide el TTL de la instancia
    y del código de cada contrato.
+
+## Hallazgo aparte: los contratos v1 están archivados
+
+La misma sonda midió el TTL de la instancia y del código de los cinco contratos de `deployments`:
+los diez están **archivados** (el RPC los devuelve con `liveUntilLedgerSeq = 0`). La app sigue
+mostrando saldos y comercios porque, desde el Protocolo 23, la simulación restaura virtualmente lo
+archivado; pero la primera transacción real que toque cada contrato pagará su restauración, y lo
+restaurado vuelve con el TTL mínimo de la red, que en testnet son 7 días (`minPersistentTtl =
+120960`; el máximo son 180 días, `maxEntryTtl = 3110400`; cadencia medida, 5,000 s por ledger).
+No lo causa ni lo arregla este cambio: restaurar y extender es una tarea aparte, que no necesita la
+clave del admin porque `RestoreFootprint` y `ExtendFootprintTTL` los puede enviar cualquier cuenta.
 
 ## Lo que este arreglo no cubre
 
