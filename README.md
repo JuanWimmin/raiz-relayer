@@ -390,6 +390,8 @@ código de cada contrato de `deployments`, con la cadencia real de la red. Sale 
 alguna comprobación falla; con `SONDA_TTL_MIN_DIAS=7` también si a alguna entrada le quedan menos
 de 7 días.
 
+Si el TTL sale corto o archivado, el remedio es el [runbook de TTL](#runbook-restaurar-y-extender-el-ttl-de-la-demo).
+
 En CI es el workflow [`sonda`](.github/workflows/sonda.yml): corre en cada PR, en cada push a
 `main` y **a diario**. Testnet estrena cada protocolo semanas antes que mainnet, así que un upgrade
 que rompa la decodificación pone ese job en rojo el mismo día. Tras un upgrade de protocolo: si la
@@ -714,6 +716,42 @@ Notas:
   `--source-account "$ADMIN" --sign-with-key raiz-admin-signer`.
 - El secret viejo se da por quemado: bórralo de donde estuviera (`fly secrets`, `.env`, gestores) y
   no lo reutilices.
+
+---
+
+## Runbook: restaurar y extender el TTL de la demo
+
+El estado de los contratos caduca: cada entrada (la instancia de un contrato, su Wasm, un comercio,
+una propuesta) tiene un TTL en ledgers y, al agotarse, se archiva. Los contratos v1 no extienden su
+propio TTL, así que hay que hacerlo desde fuera. No requiere la clave del admin: `RestoreFootprint`
+y `ExtendFootprintTTL` los puede enviar cualquier cuenta.
+
+**Síntomas.** El workflow `sonda` marca `ttl.contratos` (aviso por debajo de 14 días; el job diario
+falla por debajo de 7) o `ttl.restauracion` declara entradas por restaurar. En la app, una pantalla
+que solo lee pide firmante: una simulación sobre algo archivado deja de ser de solo lectura. El
+primer pago tras el archivado paga además la restauración.
+
+**Remedio.** Actions → `ttl-demo` → *Run workflow*. Sin marcar "aplicar" muestra el plan: qué claves
+encontró, cuáles están archivadas y cuánto le queda a cada una. Marcándolo, crea una cuenta
+desechable, la fondea con friendbot, restaura lo archivado y extiende todo hasta el objetivo (45
+días por defecto; el máximo de la red son 180). En local es lo mismo:
+
+```bash
+npm run ttl:demo                        # plan, no envía nada
+npm run ttl:demo -- --apply --dias 45   # restaura y extiende
+```
+
+Las claves no salen de una lista fija: el script simula las lecturas reales de los contratos
+(territorios, comercios, propuestas, ejecuciones, premios, posiciones) y cuida las que esas
+simulaciones declaran en su huella, más la instancia y el Wasm de cada contrato y los contadores
+que solo tocan las escrituras. No enumera las entradas por persona (credencial, voto, puntos): son
+pequeñas y se restauran solas cuando su dueña las usa. Es todo o nada: si falla una lectura no
+envía nada, al terminar relee todo y sale con código 1 si algo quedó por debajo del objetivo, y
+repetirlo no rehace lo ya hecho.
+
+**Cuánto cuesta** (testnet, 8 de diciembre de 2026, [evidencia](docs/evidencia/ttl_demo_2026-12-08.md)):
+restaurar 60 entradas y extender 82 a 45 días, 70,78 XLM. Casi todo es el Wasm de los cinco
+contratos (72,5 KB): mantenerlo vivo cuesta del orden de 1,5 XLM al día.
 
 ---
 

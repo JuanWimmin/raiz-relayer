@@ -18,9 +18,6 @@ on:
       dias:
         description: "TTL objetivo, en días"
         default: "45"
-  # TEMPORAL (se retira antes de fusionar): permite correrlo desde la rama.
-  push:
-    branches: ["ops/demo-ttl"]
 
 permissions:
   contents: read
@@ -48,7 +45,7 @@ jobs:
         env:
           TTL_OUT: ttl-demo.json
           TTL_DIAS: ${{ inputs.dias || '45' }}
-          APLICAR: ${{ inputs.aplicar == true || contains(github.event.head_commit.message, '[ttl-apply]') }}
+          APLICAR: ${{ inputs.aplicar }}
         run: |
           if [ "$APLICAR" = "true" ]; then npm run ttl:demo -- --apply; else npm run ttl:demo; fi
 
