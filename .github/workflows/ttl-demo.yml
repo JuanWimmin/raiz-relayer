@@ -1,0 +1,60 @@
+# Restaura y extiende el estado en cadena de la demo pública (los contratos de
+# config/deployments.testnet.json), sin la clave del admin: RestoreFootprint y
+# ExtendFootprintTTL los puede enviar cualquier cuenta. Con "aplicar", el job
+# crea una cuenta desechable, la fondea con friendbot y firma con ella.
+# Ver scripts/ttl-demo.ts y el runbook del README.
+#
+# Solo a mano. El workflow `sonda` avisa a diario si a algo le quedan menos de
+# 7 días; este es el remedio.
+name: ttl-demo
+
+on:
+  workflow_dispatch:
+    inputs:
+      aplicar:
+        description: "Enviar las transacciones (sin marcar: solo el plan)"
+        type: boolean
+        default: false
+      dias:
+        description: "TTL objetivo, en días"
+        default: "45"
+  # TEMPORAL (se retira antes de fusionar): permite correrlo desde la rama.
+  push:
+    branches: ["ops/demo-ttl"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ttl-demo
+  cancel-in-progress: false
+
+jobs:
+  ttl:
+    name: ttl de la demo (sin secretos)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: plan o aplicación
+        env:
+          TTL_OUT: ttl-demo.json
+          TTL_DIAS: ${{ inputs.dias || '45' }}
+          APLICAR: ${{ inputs.aplicar == true || contains(github.event.head_commit.message, '[ttl-apply]') }}
+        run: |
+          if [ "$APLICAR" = "true" ]; then npm run ttl:demo -- --apply; else npm run ttl:demo; fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ttl-demo
+          path: ttl-demo.json
+          if-no-files-found: ignore
