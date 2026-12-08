@@ -121,6 +121,13 @@ mostrando saldos y comercios porque, desde el Protocolo 23, la simulación resta
 archivado; pero la primera transacción real que toque cada contrato pagará su restauración, y lo
 restaurado vuelve con el TTL mínimo de la red, que en testnet son 7 días (`minPersistentTtl =
 120960`; el máximo son 180 días, `maxEntryTtl = 3110400`; cadencia medida, 5,000 s por ledger).
+
+Cuánto es "pagar": la simulación de `Pool.list_barrios()`, la lectura más simple del Pool, declara
+3 entradas por restaurar (instancia, código y la lista de territorios) y una tarifa de recursos de
+33 282 297 stroops, 3,33 XLM
+([ejecución 47958342046](https://github.com/JuanWimmin/raiz-relayer/actions/runs/47958342046)).
+Un pago toca además Rewards, el comercio y el territorio, así que el primero costaría más.
+
 No lo causa ni lo arregla este cambio: restaurar y extender es una tarea aparte, que no necesita la
 clave del admin porque `RestoreFootprint` y `ExtendFootprintTTL` los puede enviar cualquier cuenta.
 
