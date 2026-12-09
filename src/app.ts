@@ -20,10 +20,26 @@
  * Flujo común de las rutas POST (`relay`):
  *   parseBody → [idempotencia] → check cupos (429 temprano, sin consumir)
  *   → service.X(input, { afterPreflight }) → 200 { ok:true, txHash, ledger, … }
- * El cupo se consume en `afterPreflight`: tras las validaciones/lecturas del
- * servicio y justo antes de encolar el submit. Así un 400/404/422 no quema
- * cupo, y un submit que sale (aunque acabe en TX_TIMEOUT) sí. Todos los cupos de
- * una petición se consumen en una sola unidad: o todos o ninguno.
+ * `afterPreflight` corre tras las validaciones/lecturas del servicio y justo
+ * antes de encolar el submit. En una sola unidad (una transacción de la base)
+ * revisa todos los cupos, los consume y registra la tarea en el diario: o queda
+ * todo, o nada. Así un 400/404/422 no quema cupo ni deja tarea, y un submit que
+ * sale (aunque acabe en TX_TIMEOUT) sí.
+ *
+ * Idempotencia (cabecera `idempotency-key`). La llave, el cuerpo y el resultado
+ * viven en el diario de tareas (src/journal/store.ts) y sobreviven a un
+ * reinicio:
+ *  - misma llave y mismo cuerpo, con la petición original todavía en curso en
+ *    este proceso: se comparte su promesa y el servicio se invoca una vez;
+ *  - la tarea terminó bien: se devuelve el resultado guardado;
+ *  - la tarea quedó en vuelo (se agotó el tiempo, o el relayer se reinició con
+ *    un sobre firmado): no se firma nada; se le pregunta a la red y se responde
+ *    lo que pasó en la cadena;
+ *  - misma llave con otro cuerpo: IDEMPOTENCY_MISMATCH;
+ *  - la tarea falló de forma definitiva: la llave quedó libre y el reintento
+ *    vuelve a ejecutar;
+ *  - no se pudo determinar qué pasó (`needs_review`): TX_OUTCOME_UNKNOWN, y la
+ *    llave no se libera hasta que la cierre quien opera.
  */
 import Fastify, {
   type FastifyBaseLogger,
@@ -35,7 +51,8 @@ import rateLimit from "@fastify/rate-limit";
 import { createClientIpResolver } from "./clientIp.js";
 import type { Config } from "./config.js";
 import { RelayerError, isRelayerError } from "./errors.js";
-import { IdempotencyCache, hashBody } from "./idempotency.js";
+import { InFlightRequests, hashBody, idempotencyMismatch } from "./idempotency.js";
+import { type Job, type TaskJournal, encodePayload, fromStoredError, inFlightError } from "./journal/store.js";
 import type { Logger } from "./logger.js";
 import { ClientPseudonyms } from "./pseudonym.js";
 import { makeLimits, RateLimiter, type LimitHandle, type Limits } from "./rateLimit.js";
@@ -79,10 +96,13 @@ export interface AppDeps {
 }
 
 export interface RelayOptions<T> {
-  /** Ámbito de la idempotencia (= nombre de la ruta). */
+  /** Ámbito de la idempotencia (= nombre de la ruta). También es el tipo de la tarea en el diario. */
   scope: string;
+  /** La entrada ya validada: lo que se guarda de la tarea. Nunca un código ni un secreto. */
+  payload: unknown;
   /**
-   * Cupos que la request debe respetar; se consumen todos en `afterPreflight`.
+   * Cupos que la request debe respetar; se consumen todos en `afterPreflight`,
+   * en la misma unidad que registra la tarea.
    * Si hay varios agotados, el 429 nombra el primero de la lista: las rutas
    * ponen el diario global antes que el de la IP (si no queda cupo para nadie,
    * el mensaje no debe sugerir que cambiar de red lo arregla).
@@ -97,7 +117,8 @@ export interface RouteContext {
   config: Config;
   service: StellarService;
   limits: Limits;
-  idempotency: IdempotencyCache;
+  /** Diario de tareas y resto del estado durable. */
+  state: RelayerState;
   /** Flujo común de los POST (ver cabecera del archivo). */
   relay<T>(req: FastifyRequest, opts: RelayOptions<T>): Promise<T>;
 }
@@ -164,13 +185,13 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   });
 
   const limits = makeLimits(config, new RateLimiter({ store: state.quotas, now }));
-  const idempotency = new IdempotencyCache({ ttlMs: config.idempotencyTtlMs });
+  const relayDeps: RelayDeps = { state, service, inFlight: new InFlightRequests(), ttlMs: config.idempotencyTtlMs };
   const ctx: RouteContext = {
     config,
     service,
     limits,
-    idempotency,
-    relay: (req, opts) => relay(limits, idempotency, req, opts),
+    state,
+    relay: (req, opts) => relay(relayDeps, req, opts),
   };
 
   app.setErrorHandler((err: unknown, req, reply) => {
@@ -259,41 +280,125 @@ function idempotencyKeyOf(req: FastifyRequest): string | undefined {
   return key;
 }
 
-async function relay<T>(
-  limits: Limits,
-  idempotency: IdempotencyCache,
-  req: FastifyRequest,
-  opts: RelayOptions<T>,
-): Promise<T> {
+interface RelayDeps {
+  state: RelayerState;
+  service: StellarService;
+  /** Peticiones con llave que están en curso en este proceso. */
+  inFlight: InFlightRequests;
+  /** Cuánto responde una tarea terminada por su llave (`IDEMPOTENCY_TTL_MS`). */
+  ttlMs: number;
+}
+
+/** La tarea existe pero nadie la está corriendo y no tiene ningún sobre pendiente. No debería pasar. */
+function stillOpen(): RelayerError {
+  return new RelayerError(
+    "TX_TIMEOUT",
+    "La operación sigue en curso. Reintenta en unos segundos con la misma idempotency-key.",
+    { txHash: null },
+  );
+}
+
+async function relay<T>(deps: RelayDeps, req: FastifyRequest, opts: RelayOptions<T>): Promise<T> {
+  const { state, service } = deps;
+  const journal = state.journal;
+  const key = idempotencyKeyOf(req);
+  const requestHash = hashBody(req.body);
+
   const execute = async (): Promise<T> => {
     /* 429 temprano: sin tocar la red y sin consumir. */
     for (const handle of opts.limits) {
       const decision = handle.check();
       if (!decision.allowed) throw rateLimited(handle, decision.retryAfterMs);
     }
-    return opts.run({
-      afterPreflight: () => {
-        /* Todo o nada, en una sola unidad (una transacción, con la base): se
-         * re-chequean todos antes de consumir ninguno y, si algo falla a
-         * medias, no queda consumido ninguno. */
-        limits.atomic(() => {
-          for (const handle of opts.limits) {
-            const decision = handle.check();
-            if (!decision.allowed) throw rateLimited(handle, decision.retryAfterMs);
-          }
-          for (const handle of opts.limits) {
-            const decision = handle.consume();
-            if (!decision.allowed) throw rateLimited(handle, decision.retryAfterMs);
-          }
-        });
-      },
-    });
+
+    let jobId: number | undefined;
+    let attempts: TaskJournal | undefined;
+    let result: T;
+    try {
+      result = await opts.run({
+        afterPreflight: (task) => {
+          /* Todo o nada, en una sola unidad (una transacción, con la base): se
+           * re-chequean todos los cupos antes de consumir ninguno, se consumen
+           * y se registra la tarea. Si algo falla a medias no queda nada. */
+          const id = state.atomic(() => {
+            for (const handle of opts.limits) {
+              const decision = handle.check();
+              if (!decision.allowed) throw rateLimited(handle, decision.retryAfterMs);
+            }
+            for (const handle of opts.limits) {
+              const decision = handle.consume();
+              if (!decision.allowed) throw rateLimited(handle, decision.retryAfterMs);
+            }
+            return journal.accept({
+              kind: opts.scope,
+              scope: opts.scope,
+              idempotencyKey: key,
+              requestHash,
+              payload: encodePayload(opts.payload, task?.resultExtras),
+              ttlMs: deps.ttlMs,
+            });
+          });
+          jobId = id;
+          attempts = journal.forJob(id);
+          return attempts;
+        },
+      });
+    } catch (e) {
+      /* La petición termina aquí, pero su trabajo puede seguir: si la cola la
+       * dio por perdida (JOB_TIMEOUT_MS), continúa en segundo plano sin que
+       * nadie lo espere. Desde ahora no puede firmar nada más por esta tarea,
+       * y de lo que avise solo cuenta lo que es un hecho de la cadena. */
+      attempts?.release();
+      /* Sin tarea registrada (un 4xx de preflight, un 429, la cola llena) no
+       * hay nada que cerrar. Con tarea: si falló de forma definitiva se cierra
+       * y su llave queda libre; si dejó un sobre sin resultado sigue en vuelo,
+       * y lo que se responde es eso, diga lo que diga el error original. */
+      if (jobId === undefined || journal.fail(jobId, e)) throw e;
+      const pending = journal.pendingAttempt();
+      req.log.warn(
+        { jobId, txHash: pending?.txHash, code: isRelayerError(e) ? e.code : "INTERNAL" },
+        "la tarea sigue en vuelo: su sobre todavía puede aplicarse",
+      );
+      throw pending === undefined ? stillOpen() : inFlightError(pending.txHash);
+    }
+    if (jobId !== undefined) journal.succeed(jobId, result);
+    return result;
   };
 
-  /* La idempotencia envuelve TODO el flujo (incluido el check de cupos): una
-   * repetición con la misma key devuelve la misma respuesta aunque el cupo
-   * por address ya se haya consumido con la primera. */
-  const key = idempotencyKeyOf(req);
+  /** Responde por una tarea que ya consta en el diario, sin ejecutar nada. */
+  const replay = async (known: Job): Promise<T> => {
+    let job = known;
+    if (job.state === "accepted" || job.state === "in_flight") {
+      /* Quedó abierta y en este proceso ya no la corre nadie: lo que pasó con
+       * su sobre lo sabe la red. */
+      try {
+        await service.settlePending?.();
+      } catch (e) {
+        req.log.warn({ jobId: job.id, err: e }, "no se pudo resolver ahora el sobre pendiente");
+      }
+      job = journal.get(job.id) ?? job;
+    }
+    switch (job.state) {
+      case "succeeded":
+        return JSON.parse(job.result ?? "null") as T;
+      case "failed":
+      case "aborted":
+      case "needs_review":
+        throw job.error === null ? stillOpen() : fromStoredError(job.error);
+      default: {
+        const pending = journal.pendingAttempt();
+        throw pending?.jobId === job.id ? inFlightError(pending.txHash) : stillOpen();
+      }
+    }
+  };
+
   if (key === undefined) return execute();
-  return idempotency.run(opts.scope, key, hashBody(req.body), execute);
+  /* Lo que sigue corre de forma síncrona hasta el primer `await`: entre mirar
+   * si la llave ya tiene tarea y empezar a ejecutar no se cuela otra petición. */
+  return deps.inFlight.run(opts.scope, key, requestHash, async () => {
+    const known = journal.findByKey(opts.scope, key);
+    if (known === undefined) return execute();
+    if (known.requestHash !== requestHash) throw idempotencyMismatch(key);
+    return replay(known);
+  });
 }

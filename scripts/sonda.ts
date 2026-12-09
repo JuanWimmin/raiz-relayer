@@ -15,7 +15,9 @@
  *   3. getLatestLedger() DECODIFICANDO el ledger   → canario de XDR del SDK
  *   4. GET /v1/health por HTTP (app real, en memoria, firmante desechable)
  *   5. get_merchant por simulación                 → canario del camino de simulación
- *   6. TTL de las instancias y del código de los contratos de deployments,
+ *   6. las lecturas con las que la recuperación decide qué pasó con un sobre
+ *      (src/journal/resolve.ts): los tests las fingen; aquí responde la red
+ *   7. TTL de las instancias y del código de los contratos de deployments,
  *      y qué tendría que restaurar (y cuánto costaría) una llamada real
  *
  * No firma ni envía nada. `loadConfig` exige una clave: se usa una ALEATORIA
@@ -23,18 +25,20 @@
  * health de la sonda dice `signerAuthorized: false` (esperado).
  *
  * Código de salida: 1 si falla cualquier comprobación (el relayer no podría
- * operar, o no se pudo leer el estado). El TTL del punto 6 se informa y, si a
+ * operar, o no se pudo leer el estado). El TTL del punto 7 se informa y, si a
  * alguna entrada le quedan menos de 14 días, se marca como aviso sin fallar;
  * con SONDA_TTL_MIN_DIAS > 0 sí falla por debajo de esos días (así el job
  * programado avisa ANTES de que el estado se archive).
  */
+import { randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { BASE_FEE, Contract, Keypair, TransactionBuilder, rpc as sdkRpc, scValToNative, xdr } from "@stellar/stellar-sdk";
 import { buildApp } from "../src/app.js";
 import { loadConfig, type Config } from "../src/config.js";
+import { RETENTION_MARGIN_SECONDS, historyCovers } from "../src/journal/resolve.js";
 import { createLogger } from "../src/logger.js";
 import { createClients } from "../src/stellar/client.js";
-import { VERIFIED_PROTOCOL, merchantExists, networkInfo } from "../src/stellar/reads.js";
+import { VERIFIED_PROTOCOL, chainHistory, merchantExists, networkInfo } from "../src/stellar/reads.js";
 import { createStellarService } from "../src/stellar/service.js";
 
 /** Versión INSTALADA del SDK (el paquete no exporta su package.json: se lee del disco). */
@@ -219,6 +223,68 @@ async function main(): Promise<void> {
     return exists
       ? { status: "aviso", detail: "la simulación pide restaurar entradas del Pool (estado archivado): revisa el TTL" }
       : { detail: "simulate + eventos de diagnóstico decodificados; Pool responde MerchantNotFound (#4)" };
+  });
+
+  await check("recuperacion.lecturas", "las lecturas con las que la recuperación decide qué pasó con un sobre", async () => {
+    const positive = (value: unknown): number | undefined => {
+      const n = typeof value === "string" || typeof value === "number" ? Number(value) : Number.NaN;
+      return Number.isFinite(n) && n > 0 ? n : undefined;
+    };
+    const problems: string[] = [];
+    const warnings: string[] = [];
+    const history = chainHistory(server, clients.horizon);
+    const unknownHash = randomBytes(32).toString("hex");
+
+    // Reglas 2 y 3: de un hash que la red no conoce, NOT_FOUND con la hora del último ledger y la del más antiguo.
+    const got = await retrying(() => server.getTransaction(unknownHash));
+    const latestClose = positive(got.latestLedgerCloseTime);
+    const oldestClose = positive(got.oldestLedgerCloseTime);
+    if (got.status !== sdkRpc.Api.GetTransactionStatus.NOT_FOUND) problems.push(`getTransaction de un hash al azar dijo ${String(got.status)}`);
+    if (latestClose === undefined) problems.push("getTransaction no trae la hora del último ledger (latestLedgerCloseTime)");
+    if (oldestClose === undefined) problems.push("getTransaction no trae la hora del ledger más antiguo (oldestLedgerCloseTime): la regla 3 no podría aplicarse nunca");
+    if (positive(got.latestLedger) === undefined) problems.push("getTransaction no trae el número del último ledger (latestLedger)");
+
+    // El respaldo de la hora, cuando la respuesta anterior no la trae.
+    const health = (await retrying(() => server.getHealth())) as { latestLedgerCloseTime?: unknown };
+    if (positive(health.latestLedgerCloseTime) === undefined) warnings.push("getHealth no trae latestLedgerCloseTime: no hay respaldo para la hora de la red");
+
+    // ¿La historia del RPC cubriría un sobre firmado ahora mismo?
+    const retentionDays = latestClose !== undefined && oldestClose !== undefined ? Math.round(((latestClose - oldestClose) / 86_400) * 10) / 10 : undefined;
+    if (oldestClose !== undefined && !historyCovers(oldestClose, { createdAt: Date.now() })) {
+      warnings.push(`la historia del RPC empieza hace menos de ${RETENTION_MARGIN_SECONDS} s: la regla 3 no se aplicaría a un sobre de ahora`);
+    }
+    // El reloj de ESTA máquina contra el de la red (la regla 3 tolera una hora de adelanto).
+    const skewSeconds = latestClose === undefined ? undefined : Math.round(Date.now() / 1000 - latestClose);
+    if (skewSeconds !== undefined && Math.abs(skewSeconds) > 300) warnings.push(`el reloj de esta máquina se aleja ${skewSeconds} s del último cierre de la red`);
+
+    // Regla 4: la secuencia de la cuenta admin, con el ledger de la misma respuesta.
+    const account = await retrying(() => history.accountSequence(config.adminPublicKey));
+    if (account.sequence === undefined || !/^\d+$/.test(account.sequence)) problems.push("getLedgerEntries no devolvió la secuencia de la cuenta admin");
+    if (!Number.isSafeInteger(account.ledger) || account.ledger <= 0) problems.push("getLedgerEntries no dice de qué ledger es la lectura (latestLedger)");
+
+    // Reglas 4 y 5: Horizon no conoce un hash al azar (404 → "no la conozco") y sí una transacción real de la cuenta.
+    if ((await retrying(() => history.transaction(unknownHash))) !== undefined) problems.push("Horizon dice conocer un hash al azar");
+    const page = await retrying(() => clients.horizon.transactions().forAccount(config.adminPublicKey).order("desc").limit(1).call());
+    const realHash = page.records[0]?.hash;
+    let real: { successful: boolean; ledger: number } | undefined;
+    if (realHash === undefined) {
+      warnings.push("la cuenta admin no tiene transacciones en Horizon: no se pudo probar la lectura por hash");
+    } else {
+      real = await retrying(() => history.transaction(realHash));
+      if (real === undefined) problems.push(`Horizon listó ${realHash.slice(0, 8)}… y después dijo no conocerla`);
+    }
+
+    const detail =
+      `getTransaction(hash al azar)=${String(got.status)} · historia del RPC: ${retentionDays ?? "?"} d · ` +
+      `reloj local − último cierre: ${skewSeconds ?? "?"} s\n` +
+      `secuencia de la cuenta admin leída en el ledger ${account.ledger} · Horizon: hash al azar → no la conoce` +
+      (real === undefined ? "" : `; ${realHash?.slice(0, 8)}… → ledger ${real.ledger}, ${real.successful ? "exitosa" : "fallida"}`);
+    const notes = [...problems, ...warnings];
+    return {
+      status: problems.length > 0 ? "fallo" : warnings.length > 0 ? "aviso" : "ok",
+      detail: notes.length > 0 ? `${detail}\n${notes.join("\n")}` : detail,
+      data: { status: got.status, retentionDays, skewSeconds, accountLedger: account.ledger, horizonTransaction: real ?? null },
+    };
   });
 
   await ttlReport(server, config, () => ({ latestLedger, secondsPerLedger }), (s) => (secondsPerLedger = s));

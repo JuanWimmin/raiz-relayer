@@ -38,6 +38,9 @@ export type ErrorCode =
   | "QUEUE_FULL"
   | "RESTORE_REQUIRED"
   | "TX_TIMEOUT"
+  | "TX_EXPIRED"
+  | "TX_OUTCOME_UNKNOWN"
+  | "RELAYER_RESTARTED"
   | "INTERNAL";
 
 export const HTTP_BY_CODE: Record<ErrorCode, number> = {
@@ -61,6 +64,9 @@ export const HTTP_BY_CODE: Record<ErrorCode, number> = {
   QUEUE_FULL: 503,
   RESTORE_REQUIRED: 503,
   TX_TIMEOUT: 503,
+  TX_EXPIRED: 503,
+  TX_OUTCOME_UNKNOWN: 503,
+  RELAYER_RESTARTED: 503,
   INTERNAL: 500,
 };
 
@@ -71,6 +77,12 @@ const RETRYABLE: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   "QUEUE_FULL",
   "TX_TIMEOUT",
   "RESTORE_REQUIRED",
+  // La transacción caducó sin aplicarse, o el relayer se reinició antes de
+  // enviarla: en los dos casos no pasó nada en la cadena.
+  "TX_EXPIRED",
+  "RELAYER_RESTARTED",
+  // TX_OUTCOME_UNKNOWN no está aquí a propósito: no se sabe si se aplicó, y
+  // reintentar podría ejecutarla dos veces. La cierra quien opera el relayer.
 ]);
 
 export type ErrorDetails = Record<string, string | number | boolean | null>;

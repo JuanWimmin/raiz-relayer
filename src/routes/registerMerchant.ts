@@ -16,6 +16,7 @@ export function registerRegisterMerchantRoute(app: FastifyInstance, ctx: RouteCo
     const input = parseBody(registerMerchantBody, req.body);
     const result = await ctx.relay(req, {
       scope: "register-merchant",
+      payload: input,
       limits: [ctx.limits.registerDaily(), ctx.limits.registerPerIpDaily(req.clientKey)],
       run: (hooks) => ctx.service.registerMerchant(input, hooks),
     });

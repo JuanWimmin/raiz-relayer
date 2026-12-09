@@ -18,9 +18,10 @@
  * solo `{ stage }` en details —más un `reason` de lista cerrada en
  * `networkInfo`— y el texto del error va al log.
  */
-import { BASE_FEE, Contract, NotFoundError, TransactionBuilder, rpc as sdkRpc, type Horizon } from "@stellar/stellar-sdk";
+import { BASE_FEE, Contract, Keypair, NotFoundError, TransactionBuilder, rpc as sdkRpc, xdr, type Horizon } from "@stellar/stellar-sdk";
 import type { Config } from "../config.js";
 import { RelayerError, mapContractError, parseContractError } from "../errors.js";
+import type { ChainHistory } from "../journal/resolve.js";
 import type { Logger } from "../logger.js";
 import { addressToScVal } from "./encode.js";
 import { simulationErrorToRelayerError, type RpcLike } from "./submit.js";
@@ -161,6 +162,53 @@ export function decimalToStroops(s: string): bigint {
   const whole = BigInt(m[1]);
   const frac = BigInt((m[2] ?? "").padEnd(7, "0"));
   return whole * 10_000_000n + frac;
+}
+
+/** Lo que la recuperación le pregunta al RPC sobre una cuenta (ver `chainHistory`). */
+export interface AccountEntriesRpcLike {
+  getLedgerEntries(...keys: xdr.LedgerKey[]): Promise<{ entries: Array<{ val: xdr.LedgerEntryData }>; latestLedger: number }>;
+}
+
+/** Lo que la recuperación le pregunta a Horizon (ver `chainHistory`). */
+export interface HorizonHistoryLike {
+  transactions(): { transaction(hash: string): { call(): Promise<{ successful: boolean; ledger_attr: number }> } };
+}
+
+/**
+ * Las dos lecturas de respaldo de la recuperación (src/journal/resolve.ts),
+ * para cuando la historia de transacciones del RPC no alcanza.
+ *
+ * La secuencia de la cuenta se lee en el RPC con `getLedgerEntries`, no con
+ * `getAccount`: hace falta el `latestLedger` de esa misma respuesta, para saber
+ * de qué ledger es el dato, y `getAccount` además convierte cualquier fallo de
+ * red en "la cuenta no existe". La transacción se busca en Horizon, que
+ * conserva la historia más tiempo. "No existe" se devuelve como `undefined`;
+ * cualquier otro fallo se deja subir, porque de un servicio que no contesta no
+ * se puede concluir nada.
+ */
+export function chainHistory(rpc: AccountEntriesRpcLike, horizon: HorizonHistoryLike): ChainHistory {
+  return {
+    async accountSequence(account: string): Promise<{ sequence: string | undefined; ledger: number }> {
+      const key = xdr.LedgerKey.account(new xdr.LedgerKeyAccount({ accountId: Keypair.fromPublicKey(account).xdrPublicKey() }));
+      const res = await rpc.getLedgerEntries(key);
+      const data = res.entries[0]?.val;
+      return { sequence: data?.type === "account" ? data.value.seqNum.toString() : undefined, ledger: res.latestLedger };
+    },
+    async transaction(hash: string): Promise<{ successful: boolean; ledger: number } | undefined> {
+      try {
+        const tx = await horizon.transactions().transaction(hash).call();
+        const ledger = Number(tx.ledger_attr);
+        // Una respuesta que no se entiende no prueba nada: cuenta como una lectura fallida.
+        if (typeof tx.successful !== "boolean" || !Number.isSafeInteger(ledger) || ledger <= 0) {
+          throw new Error("Horizon devolvió una transacción sin `successful` o sin número de ledger.");
+        }
+        return { successful: tx.successful, ledger };
+      } catch (e) {
+        if (isHorizonNotFound(e)) return undefined;
+        throw e;
+      }
+    },
+  };
 }
 
 /**

@@ -11,6 +11,9 @@
  *    Borrada la sal de un día, sus seudónimos ya no se pueden ligar a una IP.
  *  - Se deja creada la sal de hoy y la de mañana, para que la primera petición
  *    después de medianoche solo tenga que leerla.
+ *  - Tareas del diario: las terminadas cuyo plazo de idempotencia ya venció
+ *    (`IDEMPOTENCY_TTL_MS`) se borran con sus sobres. Las que siguen abiertas o
+ *    en revisión no se borran nunca solas.
  *
  * Borrar una fila no basta para que el dato deje de estar en disco. La base
  * corre con `secure_delete=ON` (SQLite sobrescribe con ceros lo que borra), y
@@ -30,6 +33,8 @@ export interface MaintenanceResult {
   windowsPurged: number;
   /** Sales de más de dos días que se borraron. */
   saltsPurged: number;
+  /** Tareas terminadas y vencidas que se borraron del diario. */
+  jobsPurged: number;
   /** `true`: el WAL quedó vacío. `false`: otra conexión lo impidió, se reintenta en la próxima pasada. `null`: no hay base. */
   walTruncated: boolean | null;
 }
@@ -40,6 +45,7 @@ export function runMaintenance(state: RelayerState, now: number): MaintenanceRes
   state.salts.saltFor(today + 1);
   const windowsPurged = state.quotas.purgeExpired(now);
   const saltsPurged = state.salts.purgeBefore(today - SALT_RETENTION_DAYS + 1);
+  const jobsPurged = state.journal.purgeExpired(now);
 
   let walTruncated: boolean | null = null;
   if (state.db !== null) {
@@ -52,7 +58,7 @@ export function runMaintenance(state: RelayerState, now: number): MaintenanceRes
       walTruncated = false;
     }
   }
-  return { windowsPurged, saltsPurged, walTruncated };
+  return { windowsPurged, saltsPurged, jobsPurged, walTruncated };
 }
 
 export interface MaintenanceLoop {
@@ -77,8 +83,8 @@ export function scheduleMaintenance(state: RelayerState, logger: Pick<Logger, "i
       logger.warn("mantenimiento: la base está ocupada; la purga se reintenta en la próxima pasada");
       return;
     }
-    if (result.windowsPurged > 0 || result.saltsPurged > 0 || result.walTruncated === false) {
-      logger.info(result, "mantenimiento: purga de cupos y sales vencidos");
+    if (result.windowsPurged > 0 || result.saltsPurged > 0 || result.jobsPurged > 0 || result.walTruncated === false) {
+      logger.info(result, "mantenimiento: purga de cupos, sales y tareas vencidos");
     }
   }, MAINTENANCE_INTERVAL_MS);
   timer.unref();

@@ -1,0 +1,338 @@
+/**
+ * Una cadena de mentira con estado, para probar el diario de tareas con el
+ * servicio REAL (src/stellar) y la recuperación (src/journal/resolve.ts).
+ *
+ * A diferencia de un guion de respuestas, esta recuerda lo que pasó: la
+ * secuencia de la cuenta, qué sobres recibió, cuáles aplicó y en qué ledger. Así
+ * un test puede tirar el relayer en cualquier punto, levantar otro sobre la
+ * misma base y preguntarle a "la red" qué pasó de verdad.
+ *
+ * Reglas, las de Stellar que importan aquí:
+ *  - un sobre solo entra si su secuencia es la siguiente de la cuenta y el
+ *    último ledger cerró antes de su `maxTime`;
+ *  - al cerrar un ledger se aplican los sobres en espera; aplicado (bien o con
+ *    fallo), la secuencia de la cuenta avanza;
+ *  - un sobre en espera cuyo `maxTime` ya pasó se descarta: no se aplica nunca.
+ *
+ * `behavior` decide qué hace la red con lo que le llega:
+ *   ok      lo aplica con éxito en el siguiente ledger
+ *   fail    lo aplica con fallo en el siguiente ledger
+ *   never   no lo recibe: el envío falla como un corte de red
+ *   expire  lo acepta, pero no lo incluye nunca; acaba caducando
+ *
+ * La red cierra un ledger cada `ledgerEveryMs` (5 s), le pregunte alguien o no.
+ * Su reloj es `Date.now()`: con `vi.useFakeTimers` (incluidos `Date` y
+ * `setInterval`) el relayer y la red comparten reloj y el test lo adelanta.
+ *
+ * El RPC conserva las transacciones de los ledgers cerrados desde
+ * `oldestCloseTime`; de las anteriores dice NOT_FOUND, como un nodo real al que
+ * se le acabó la ventana de retención. Horizon las recuerda todas, salvo que
+ * `horizonKnowsTransactions` diga lo contrario.
+ *
+ * Vigila la regla de oro vista desde fuera: si alguien le manda un sobre NUEVO
+ * mientras otro anterior todavía podía aplicarse (en espera, o perdido por el
+ * camino sin que el remitente pueda saberlo), lo apunta en `violations`.
+ */
+import { Account, type Transaction, rpc as sdkRpc, xdr } from "@stellar/stellar-sdk";
+import { simOk } from "./sim.js";
+
+export type Behavior = "ok" | "fail" | "never" | "expire";
+/**
+ * Puntos donde una llamada se queda colgada hasta `release()`. Si el test no la
+ * suelta nunca, el proceso "murió" ahí; si la suelta más tarde, fue un RPC lento.
+ *   getAccount   antes de construir nada
+ *   send:before  el sobre no llega a salir
+ *   send:after   la red ya hizo con el sobre lo que fuera; la respuesta no vuelve
+ *   poll         la consulta por el hash llegó; la respuesta no vuelve
+ */
+export type FreezePoint = "getAccount" | "send:before" | "send:after" | "poll";
+type TxState = "lost" | "waiting" | "rejected" | "applied_ok" | "applied_fail" | "dropped";
+
+export interface ChainTx {
+  hash: string;
+  sequence: bigint;
+  maxTime: number;
+  state: TxState;
+  /** Ledger en que se aplicó y su hora de cierre (unix s), si se aplicó. */
+  ledger: number | undefined;
+  closedAt: number | undefined;
+}
+
+export interface FakeChainOptions {
+  behavior?: Behavior;
+  /** Emisor del USDC de las cuentas que muestra Horizon (para el faucet). */
+  usdcIssuer?: string;
+  /** Cada cuánto cierra un ledger. Por defecto 5 s. */
+  ledgerEveryMs?: number;
+}
+
+type SendRes = sdkRpc.Api.SendTransactionResponse;
+type GetRes = sdkRpc.Api.GetTransactionResponse;
+const GetTxStatus = sdkRpc.Api.GetTransactionStatus;
+
+const txResult = (r: xdr.TransactionResultResult): xdr.TransactionResult =>
+  new xdr.TransactionResult({ feeCharged: 100n, result: r, ext: xdr.TransactionResultExt.v0() });
+
+export const hashOf = (tx: Transaction): string => Buffer.from(tx.hash()).toString("hex");
+
+/** Lo que lanza Horizon cuando no conoce algo. */
+function notFound(): Error {
+  return Object.assign(new Error("Not Found"), { response: { status: 404 } });
+}
+
+export class FakeChain {
+  behavior: Behavior;
+  /** Si es `true`, ninguna llamada llega: todas fallan como un corte de red. */
+  down = false;
+  /** Hora de cierre (unix s) del ledger más antiguo cuyas transacciones conserva el RPC. */
+  oldestCloseTime = 1;
+  /** Si es `false`, Horizon no conoce ninguna transacción (su historia tampoco alcanza). */
+  horizonKnowsTransactions = true;
+  /** Se llama con el hash de cada sobre justo cuando alguien intenta enviarlo. */
+  onSend: ((hash: string) => void) | undefined;
+  /** Punto en el que la siguiente llamada se queda colgada. */
+  freezeAt: FreezePoint | undefined;
+  /** Hay una llamada colgada. */
+  frozen = false;
+  private readonly held: Array<() => void> = [];
+
+  ledger = 1_000;
+  sequence = 5_000n;
+  private closeTime: number;
+  /** Todo sobre que alguien intentó enviar, llegara o no. */
+  private readonly txs = new Map<string, ChainTx>();
+  /** Hash de cada intento de envío, en orden (reenvíos incluidos). */
+  readonly sendAttempts: string[] = [];
+  /** Veces que se pidió la cuenta para construir un sobre. Sin eso no se construye ninguno. */
+  accountReads = 0;
+  readonly violations: string[] = [];
+
+  private readonly usdcIssuer: string;
+  private readonly timer: ReturnType<typeof setInterval>;
+
+  constructor(opts: FakeChainOptions = {}) {
+    this.behavior = opts.behavior ?? "ok";
+    this.usdcIssuer = opts.usdcIssuer ?? "";
+    this.closeTime = this.now();
+    this.timer = setInterval(() => this.closeLedger(), opts.ledgerEveryMs ?? 5_000);
+    this.timer.unref();
+  }
+
+  /** La red deja de cerrar ledgers (fin del test). */
+  stop(): void {
+    clearInterval(this.timer);
+  }
+
+  now(): number {
+    return Math.floor(Date.now() / 1000);
+  }
+
+  /** Cierra un ledger: aplica, descarta o deja en espera cada sobre, según `behavior`. */
+  closeLedger(): void {
+    this.ledger += 1;
+    this.closeTime = Math.max(this.closeTime + 1, this.now());
+    for (const tx of this.txs.values()) {
+      if (tx.state !== "waiting") continue;
+      if (this.closeTime > tx.maxTime || tx.sequence !== this.sequence + 1n) {
+        tx.state = "dropped";
+        continue;
+      }
+      if (this.behavior === "expire" || this.behavior === "never") continue;
+      this.sequence = tx.sequence;
+      tx.state = this.behavior === "fail" ? "applied_fail" : "applied_ok";
+      tx.ledger = this.ledger;
+      tx.closedAt = this.closeTime;
+    }
+  }
+
+  /** Sobres distintos que alguien intentó enviar. */
+  seen(): ChainTx[] {
+    return [...this.txs.values()];
+  }
+
+  applied(state: "applied_ok" | "applied_fail" = "applied_ok"): ChainTx[] {
+    return this.seen().filter((tx) => tx.state === state);
+  }
+
+  get(hash: string): ChainTx | undefined {
+    return this.txs.get(hash);
+  }
+
+  /** Si toca colgarse en `point`, espera a `release()`. */
+  private async hold(point: FreezePoint): Promise<void> {
+    if (this.freezeAt !== point) return;
+    this.freezeAt = undefined;
+    this.frozen = true;
+    await new Promise<void>((resolve) => this.held.push(resolve));
+  }
+
+  /** Suelta las llamadas colgadas: el RPC lento por fin contesta. */
+  release(): void {
+    this.frozen = false;
+    for (const resume of this.held.splice(0)) resume();
+  }
+
+  private assertUp(): void {
+    if (this.down) throw new Error("ECONNREFUSED (red de mentira caída)");
+  }
+
+  // ─── RPC ───────────────────────────────────────────────────────────────────
+
+  async getAccount(address: string): Promise<Account> {
+    this.assertUp();
+    await this.hold("getAccount");
+    this.accountReads += 1;
+    return new Account(address, this.sequence.toString());
+  }
+
+  /** La cuenta tal como está en el último ledger cerrado, con el número de ese ledger. */
+  async getLedgerEntries(
+    ...keys: xdr.LedgerKey[]
+  ): Promise<{ entries: Array<{ key: xdr.LedgerKey; val: xdr.LedgerEntryData }>; latestLedger: number }> {
+    this.assertUp();
+    const key = keys[0];
+    if (key === undefined || key.type !== "account") return { entries: [], latestLedger: this.ledger };
+    const entry = new xdr.AccountEntry({
+      accountId: key.value.accountId,
+      balance: 1_000_000_000n,
+      seqNum: this.sequence,
+      numSubEntries: 0,
+      inflationDest: null,
+      flags: 0,
+      homeDomain: "",
+      thresholds: new Uint8Array([1, 0, 0, 0]),
+      signers: [],
+      ext: xdr.AccountEntryExt.v0(),
+    });
+    return { entries: [{ key, val: xdr.LedgerEntryData.account(entry) }], latestLedger: this.ledger };
+  }
+
+  async simulateTransaction(_tx: Transaction): Promise<sdkRpc.Api.SimulateTransactionResponse> {
+    this.assertUp();
+    return simOk();
+  }
+
+  async sendTransaction(tx: Transaction): Promise<SendRes> {
+    this.assertUp();
+    await this.hold("send:before");
+    const hash = hashOf(tx);
+    this.onSend?.(hash);
+    this.sendAttempts.push(hash);
+
+    let known = this.txs.get(hash);
+    if (known === undefined) {
+      for (const prev of this.txs.values()) {
+        if ((prev.state === "waiting" || prev.state === "lost") && this.closeTime <= prev.maxTime) {
+          this.violations.push(`llegó ${hash.slice(0, 8)} mientras ${prev.hash.slice(0, 8)} (${prev.state}) todavía podía aplicarse`);
+        }
+      }
+      known = {
+        hash,
+        sequence: BigInt(tx.sequence),
+        maxTime: Number(tx.timeBounds?.maxTime ?? 0),
+        state: "lost",
+        ledger: undefined,
+        closedAt: undefined,
+      };
+      this.txs.set(hash, known);
+    }
+
+    const base = { hash, latestLedger: this.ledger, latestLedgerCloseTime: this.closeTime };
+    const error = (code: xdr.TransactionResultResult): SendRes => ({ ...base, status: "ERROR", errorResult: txResult(code) });
+    let answer: SendRes | Error;
+    if (this.behavior === "never") {
+      answer = new Error("ECONNRESET (la red nunca recibe el sobre)");
+    } else if (known.state === "waiting") {
+      answer = { ...base, status: "DUPLICATE" };
+    } else if (known.state === "applied_ok" || known.state === "applied_fail") {
+      // Ya se aplicó: su secuencia está gastada.
+      answer = error(xdr.TransactionResultResult.txBadSeq());
+    } else if (this.closeTime > known.maxTime) {
+      if (known.state === "lost") known.state = "rejected";
+      answer = error(xdr.TransactionResultResult.txTooLate());
+    } else if (known.sequence !== this.sequence + 1n) {
+      if (known.state === "lost") known.state = "rejected";
+      answer = error(xdr.TransactionResultResult.txBadSeq());
+    } else {
+      known.state = "waiting";
+      answer = { ...base, status: "PENDING" };
+    }
+
+    await this.hold("send:after");
+    if (answer instanceof Error) throw answer;
+    return answer;
+  }
+
+  async getTransaction(hash: string): Promise<GetRes> {
+    this.assertUp();
+    await this.hold("poll");
+    const base = {
+      txHash: hash,
+      latestLedger: this.ledger,
+      latestLedgerCloseTime: this.closeTime,
+      oldestLedger: 1,
+      oldestLedgerCloseTime: this.oldestCloseTime,
+    };
+    const found = this.txs.get(hash);
+    // Lo que se aplicó antes de la ventana de retención, este RPC ya no lo tiene.
+    const tx = found?.closedAt !== undefined && found.closedAt >= this.oldestCloseTime ? found : undefined;
+    if (tx?.state === "applied_ok") {
+      return { ...base, status: GetTxStatus.SUCCESS, ledger: tx.ledger } as unknown as GetRes;
+    }
+    if (tx?.state === "applied_fail") {
+      return {
+        ...base,
+        status: GetTxStatus.FAILED,
+        ledger: tx.ledger,
+        resultXdr: txResult(xdr.TransactionResultResult.txFailed([])),
+      } as unknown as GetRes;
+    }
+    return { ...base, status: GetTxStatus.NOT_FOUND } as unknown as GetRes;
+  }
+
+  async getHealth(): Promise<{ status: string; latestLedger: number; latestLedgerCloseTime: string }> {
+    this.assertUp();
+    return { status: "healthy", latestLedger: this.ledger, latestLedgerCloseTime: String(this.closeTime) };
+  }
+
+  async getNetwork(): Promise<{ passphrase: string; protocolVersion: string }> {
+    this.assertUp();
+    return { passphrase: "Test SDF Network ; September 2015", protocolVersion: "28" };
+  }
+
+  async getContractInstance(_contractId: string): Promise<unknown> {
+    this.assertUp();
+    return { executable: { type: "contractExecutableWasm" } };
+  }
+
+  // ─── Horizon ───────────────────────────────────────────────────────────────
+
+  /** Horizon de la misma red: toda cuenta existe y tiene USDC; las transacciones, las que se aplicaron. */
+  readonly horizon = {
+    loadAccount: async (_account: string): Promise<{ balances: unknown[] }> => {
+      this.assertUp();
+      return {
+        balances: [
+          {
+            asset_type: "credit_alphanum4",
+            asset_code: "USDC",
+            asset_issuer: this.usdcIssuer,
+            balance: "1000000.0000000",
+            is_authorized: true,
+            is_authorized_to_maintain_liabilities: true,
+          },
+        ],
+      };
+    },
+    transactions: () => ({
+      transaction: (hash: string) => ({
+        call: async (): Promise<{ successful: boolean; ledger_attr: number }> => {
+          this.assertUp();
+          const tx = this.txs.get(hash);
+          if (!this.horizonKnowsTransactions || tx?.ledger === undefined) throw notFound();
+          return { successful: tx.state === "applied_ok", ledger_attr: tx.ledger };
+        },
+      }),
+    }),
+  };
+}

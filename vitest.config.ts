@@ -17,9 +17,11 @@ export default defineConfig({
         // El código que guarda estado se exige más que el resto: una rama sin
         // probar aquí es un caso de durabilidad sin probar.
         "src/db/**/*.ts": { branches: 90, functions: 90, lines: 90, statements: 90 },
-        // Lo mismo para los cupos, el seudónimo y el origen de la IP, la purga y lo
-        // que se escribe en los logs.
-        "src/{clientIp,pseudonym,quotaStore,rateLimit,maintenance,state,logger}.ts": {
+        // El diario de tareas: lo que decide si un sobre se aplicó, caducó o no se sabe.
+        "src/journal/**/*.ts": { branches: 90, functions: 90, lines: 90, statements: 90 },
+        // Lo mismo para los cupos, el seudónimo y el origen de la IP, la purga, las
+        // peticiones repetidas en curso y lo que se escribe en los logs.
+        "src/{clientIp,pseudonym,quotaStore,rateLimit,maintenance,state,logger,idempotency}.ts": {
           branches: 90,
           functions: 90,
           lines: 90,

@@ -18,6 +18,7 @@ export function registerFaucetRoute(app: FastifyInstance, ctx: RouteContext): vo
     const input = parseBody(faucetBody, req.body);
     const result = await ctx.relay(req, {
       scope: "faucet",
+      payload: input,
       limits: [
         ctx.limits.faucetAddress(input.address),
         ctx.limits.faucetDaily(),

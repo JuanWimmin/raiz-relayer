@@ -3,31 +3,16 @@
  * test: la cuenta admin existe, todo envío se acepta y se confirma, y las
  * simulaciones responden lo que diga el guion.
  */
-import { Account, type Horizon, Networks, SorobanDataBuilder, type Transaction, rpc as sdkRpc, xdr } from "@stellar/stellar-sdk";
+import { Account, type Horizon, Networks, type Transaction, rpc as sdkRpc } from "@stellar/stellar-sdk";
 import type { Config } from "../../src/config.js";
+import type { Journal } from "../../src/journal/store.js";
 import type { Logger } from "../../src/logger.js";
 import { createStellarService } from "../../src/stellar/service.js";
 import type { StellarService } from "../../src/types.js";
 import { testSigner } from "./app.js";
+import type { SimResponse } from "./sim.js";
 
-type SimResponse = sdkRpc.Api.SimulateTransactionResponse;
-
-export const simOk = (): SimResponse =>
-  ({
-    _parsed: true,
-    id: "1",
-    latestLedger: 100,
-    events: [],
-    transactionData: new SorobanDataBuilder(),
-    minResourceFee: "100",
-    result: { auth: [], retval: xdr.ScVal.scvVoid() },
-  }) as sdkRpc.Api.SimulateTransactionSuccessResponse;
-
-export const simFailed = (error: string): SimResponse =>
-  ({ _parsed: true, id: "1", latestLedger: 100, events: [], error }) as sdkRpc.Api.SimulateTransactionErrorResponse;
-
-/** Lo que responde `get_merchant` cuando el comercio no existe (Pool #4). */
-export const simMerchantNotFound = (): SimResponse => simFailed("HostError: Error(Contract, #4)\n\nEvent log (newest first):\n");
+export { simFailed, simMerchantNotFound, simOk } from "./sim.js";
 
 export class ScriptedRpc {
   /** Respuestas de `simulateTransaction`, en el orden en que se piden. */
@@ -58,9 +43,6 @@ export class ScriptedRpc {
       latestLedgerCloseTime: 1,
     } as unknown as sdkRpc.Api.GetTransactionResponse;
   }
-  async getLatestLedger(): Promise<sdkRpc.Api.GetLatestLedgerResponse> {
-    return { id: "x", sequence: 100, protocolVersion: "28", closeTime: "1" } as unknown as sdkRpc.Api.GetLatestLedgerResponse;
-  }
   async getNetwork(): Promise<{ passphrase: string; protocolVersion: string }> {
     return { passphrase: Networks.TESTNET, protocolVersion: "28" };
   }
@@ -72,9 +54,19 @@ export class ScriptedRpc {
   }
 }
 
-/** El servicio real sobre la red de mentira. Horizon no hace falta para registrar un comercio. */
-export function realService(config: Config, logger: Logger, rpc: ScriptedRpc): StellarService {
-  const horizon = {
+/**
+ * El servicio real sobre una red de mentira: `rpc` es cualquier objeto con los
+ * métodos del RPC que el test vaya a necesitar. Sin `horizon`, llamarlo es un
+ * error (no hace falta para registrar un comercio ni para acuñar). Con
+ * `journal`, el servicio escribe cada sobre en el diario antes de enviarlo.
+ */
+export function realService(
+  config: Config,
+  logger: Logger,
+  rpc: object,
+  opts: { journal?: Journal; horizon?: object } = {},
+): StellarService {
+  const horizon = opts.horizon ?? {
     loadAccount: async () => {
       throw new Error("Horizon de mentira: nadie debería llamarlo en este test");
     },
@@ -84,5 +76,6 @@ export function realService(config: Config, logger: Logger, rpc: ScriptedRpc): S
     signerKeypair: testSigner,
     logger,
     clients: { rpc: rpc as unknown as sdkRpc.Server, horizon: horizon as unknown as Horizon.Server },
+    journal: opts.journal,
   });
 }
