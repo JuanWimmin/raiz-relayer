@@ -123,6 +123,12 @@ anterior dejó tareas abiertas`, con cuántas abortó (`aborted`), el hash del s
   claves congeladas) solo engañarían si una actualización de la red la cambiara entre dos entregas
   del mismo POST: el relayer tomaría por rechazo la respuesta a la segunda, y un reintento con la
   misma llave firmaría otro sobre.
+- **Un reloj atrasado no se ve como tal.** Si la hora de la máquina va por detrás de la de la red
+  más que `TX_TIMEOUT_SECONDS`, cada sobre nace caducado y la red contesta `txTooLate`. Como esa
+  respuesta no prueba nada, el relayer espera a probar que el sobre caducó, y las peticiones acaban
+  en `TX_TIMEOUT` o `TX_EXPIRED` sin aplicarse nunca. El log lo dice: `send: ERROR` con
+  `txTooLate` y, después, `poll: la transacción expiró sin aplicarse`. Mantén la hora sincronizada
+  (NTP).
 - **La base no recuerda de qué red ni de qué cuenta es.** No reutilices un archivo de base en un
   despliegue con otra cuenta admin u otra red.
 - **Protege de la muerte del proceso, no de perder el disco.** Lo confirmado sobrevive a un
