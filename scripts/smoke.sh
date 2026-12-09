@@ -12,14 +12,14 @@
 #   SMOKE_BARRIO_ID hex de 64 chars de un barrio real (ver deployments / seed)
 #
 # OJO: los POST son reales y consumen cupos diarios, los de tu IP y los globales
-# (README § Límites y cupos). Con los placeholders por defecto nada llega a
+# (docs/api.md § Límites y cupos). Con los placeholders por defecto nada llega a
 # firmarse: el faucet y la validación se rechazan antes de consumir (404/400),
 # pero el registro y el vault se rechazan al simular (404) y cada pasada gasta
 # una unidad de su cupo (dos el vault). El canje con un código que nadie emitió
 # gasta uno de los diez rechazos por hora de tu IP.
 #
 # Este script no emite ni canjea invitaciones de verdad: para eso hace falta
-# una llave de operador (README § Invitaciones).
+# una llave de operador (docs/operations.md § Invitaciones).
 # ──────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 

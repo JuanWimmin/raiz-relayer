@@ -1,0 +1,526 @@
+# API de raiz-relayer
+
+> **Solo testnet, sin auditoría de seguridad, no apto para dinero real.**
+
+La API HTTP de la versión 0.4.0: rutas, respuestas, errores, idempotencia y cupos. Quien integra la
+app Android tiene además [`docs/SESION_B_APP.md`](SESION_B_APP.md), con lo que afecta al
+código Kotlin.
+
+| Ruta | Credenciales | Qué hace |
+|---|---|---|
+| [`GET /v1/live`](#get-v1live-público-sin-red) | ninguna | Dice que el proceso está vivo. No toca la red |
+| [`GET /v1/health`](#get-v1health-público-cache-10-s) | ninguna | Estado del relayer y de su cuenta en la red |
+| [`GET /v1/events`](#get-v1events-público-sin-red) | ninguna | Los pagos y las ejecuciones indexados, con los tramos en los que puede faltar algo |
+| [`POST /v1/register-merchant`](#post-v1register-merchant--poolregister_merchantmerchantdata) | ninguna | Registra un comercio en un barrio |
+| [`POST /v1/invites/redeem`](#post-v1invitesredeem--governancemint_residentbarrio_admin-resident-territorio) | el código de invitación | Emite la credencial de residente |
+| [`POST /v1/mint-resident`](#post-v1mint-resident-retirado-en-la-040) | — | Retirado: responde siempre `403 INVITE_REQUIRED` |
+| [`POST /v1/faucet`](#post-v1faucet--20-usdc-de-blend-faucet_amount_stroops) | ninguna | Envía 20 USDC de testnet a una cuenta |
+| [`POST /v1/vault/deposit` y `POST /v1/vault/redeem`](#post-v1vaultdeposit-y-post-v1vaultredeem-extensión-fuera-del-sow) | ninguna | Mueven el fondo ocioso de un barrio entre líquido y Blend |
+| [`POST /v1/operator/invites`, `GET /v1/operator/invites` y `POST /v1/operator/invites/revoke`](#rutas-del-operador-firmadas) | firma del operador | Emiten, consultan y revocan invitaciones |
+
+**Sin CORS en la 0.4.0.** No se emiten cabeceras `Access-Control-*`: una página de otro origen no
+puede leer esta API desde el navegador.
+
+## Endpoints
+
+Base: `/v1`. Todos JSON (`content-type: application/json`), body ≤ 8 KB (64 KB en las rutas del
+operador).
+
+**Sin autenticación para la app:** ningún endpoint de la app pide credenciales (no hay API key).
+Las únicas rutas con credenciales son las del operador, `/v1/operator/*`: van
+[firmadas](#rutas-del-operador-firmadas) y sin una firma válida responden `401`.
+Todas las rutas —también `GET /v1/live`, `GET /v1/health`, `GET /v1/events`, las del operador y las inexistentes: un
+404 cuenta— están bajo el limitador por IP y minuto, y cada `POST` de la app tiene además sus
+[cupos](#límites-y-cupos).
+
+**Idempotencia (opcional, durable):** header `idempotency-key` (≤ 64 chars). Cada operación que
+pasa la validación y los preflights queda registrada como una tarea en la base de datos
+([diario de tareas](operations.md#diario-de-tareas)), y reintentar con la misma key devuelve **lo que pasó con
+esa tarea**, no una ejecución nueva:
+
+| La tarea… | Reintento con la misma key |
+|---|---|
+| se aplicó | la misma respuesta `200`, durante 24 h (`IDEMPOTENCY_TTL_MS`) contadas desde que terminó |
+| está corriendo en este proceso | espera la misma promesa (no se firma dos veces) |
+| dejó un sobre firmado del que aún no se sabe el resultado | el relayer le pregunta a la red y responde lo que pasó: el `200` con ese hash si se aplicó, `502 TX_FAILED` si se aplicó con fallo, `503 TX_EXPIRED` si caducó sin aplicarse y, si sigue sin saberse, `503 TX_TIMEOUT` con el **mismo** `details.txHash`. Nunca re-firma |
+| falló de forma definitiva y no dejó nada en vuelo | la key queda libre: la operación se ejecuta de nuevo |
+| no se pudo determinar | `503 TX_OUTCOME_UNKNOWN`, no reintentable, hasta que quien opera la cierre ([runbook](operations.md#runbook-una-tarea-en-revisión)) |
+
+Misma key con body distinto → `422 IDEMPOTENCY_MISMATCH`. La key vale por endpoint. Todo esto sale
+de la base y no de la memoria: vale igual después de un reinicio, de un redeploy o de un `SIGKILL`.
+
+Un error deja la key libre (un `RPC_UNREACHABLE`, un `RATE_LIMITED`, un `TX_FAILED`… se pueden
+reintentar con la misma key y vuelven a ejecutarse), **salvo cuando hay un sobre firmado cuyo
+resultado no se conoce**. Ahí la respuesta es siempre `503 TX_TIMEOUT` con `details.txHash`, diga lo
+que diga el error que cortó la petición: el envelope puede aplicarse todavía, y re-firmar con una
+secuencia nueva sería doble gasto (p. ej. dos `deposit_idle_to_vault`). La app debe reintentar **con
+la misma key** al cabo de unos segundos —recibirá lo que pasó en la cadena— o consultar ese hash
+(RPC `getTransaction`); nunca repetir la operación con una key nueva. Un `TX_TIMEOUT` con
+`txHash: null` significa que no salió nada y sí es seguro reintentar: la cola venció antes de
+firmar, o (`details.stage: "pending"`) el relayer espera el resultado del sobre de otra operación y
+no firma ninguno más hasta tenerlo.
+
+Sin `idempotency-key` la tarea se registra igual —el diario es lo que impide el doble envío— pero
+el cliente no tiene con qué preguntar por ella: tras un `TX_TIMEOUT` con hash solo le queda consultar
+el hash.
+
+`POST /v1/invites/redeem` no lee esta cabecera: la llave de un canje es el par (código, dirección),
+y repetirlo devuelve siempre lo que pasó con ese canje.
+
+### Envelope
+
+```jsonc
+// éxito
+{ "ok": true, "txHash": "<hex64>", "ledger": 4365434, ...extras }
+// error (nunca se devuelve el sim.error crudo)
+{ "ok": false, "error": { "code": "…", "message": "…(español)", "retryable": false, "details": { … } } }
+```
+
+### HTTP ↔ `error.code`
+
+| HTTP | `error.code` | Cuándo |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | body inválido (`details` con el campo) |
+| 400 | `INVITE_MALFORMED` | el código de invitación no tiene la forma de uno o su símbolo de control no cuadra (un error de tecleo). No se busca ni cuenta como intento |
+| 401 | `OPERATOR_UNAUTHORIZED` | una ruta `/v1/operator/*` sin firma válida. Siempre con el mismo mensaje; el motivo va al log |
+| 403 | `INVITE_REQUIRED` | `POST /v1/mint-resident`: desde la 0.4.0 la credencial solo se emite canjeando una invitación |
+| 404 | `INVITE_NOT_FOUND` | código bien formado que nadie emitió |
+| 404 | `BARRIO_NOT_FOUND` | Pool #6 |
+| 404 | `BARRIO_ADMIN_NOT_SET` | Governance #4 |
+| 404 | `ACCOUNT_NOT_FOUND` | faucet a G… sin crear (Horizon 404 / SAC #6) → "usa friendbot primero"; faucet a C… cuyo contrato no está desplegado |
+| 404 | `NOT_FOUND` | ruta inexistente (o `/v1/vault/*` con `VAULT_ENDPOINTS_ENABLED=false`) |
+| 409 | `ALREADY_RESIDENT` | Governance #5: la dirección ya tiene credencial. En el canje lo detecta la lectura previa, y el código no se gasta |
+| 409 | `MERCHANT_EXISTS` | preflight `get_merchant`: ya registrado, no se sobrescribe |
+| 409 | `INVITE_ALREADY_REDEEMED` | el código ya lo canjeó otra dirección |
+| 409 | `INVITE_IN_USE` | otra dirección lo está canjeando ahora mismo. **Reintentable**: si ese canje no se completa, el código vuelve a quedar libre |
+| 409 | `INVITE_ALREADY_ISSUED` | (operador) alguno de los hashes del lote ya estaba emitido; no se emite ninguno (`details.alreadyIssued`) |
+| 410 | `INVITE_REVOKED` | el operador revocó el código |
+| 410 | `INVITE_EXPIRED` | el código venció |
+| 410 | `INVITE_ISSUER_RETIRED` | se retiró la llave del operador que lo emitió |
+| 413 | `PAYLOAD_TOO_LARGE` | body > 8 KB (> 64 KB en las rutas del operador) |
+| 422 | `NO_TRUSTLINE` | G… sin trustline USDC (preflight Horizon / `op_no_trust` / SAC #13) |
+| 422 | `TRUSTLINE_DEAUTHORIZED` | SAC #11 |
+| 422 | `IDEMPOTENCY_MISMATCH` | misma `idempotency-key`, body distinto |
+| 422 | `CONTRACT_ERROR` | otro error de contrato; `details.contract`, `details.contractCode`, `details.name?` |
+| 429 | `RATE_LIMITED` | `details.retryAfterSeconds` + header **`Retry-After`**. En los cupos de los `POST`, `details.limit` (y el mensaje) dicen cuál se agotó: `… de esta red/IP` (el diario de tu IP), `… global` (el diario de todos), `faucet por address` o `canjes rechazados desde esta red/IP` |
+| 502 | `UNAUTHORIZED_ADMIN` | El relayer no puede actuar como admin (mal configurado): #3 en Pool/Governance/adapter, o la red rechaza su firma (`txBadAuth` / `opBadAuth`) porque la clave de `RELAYER_ADMIN_SECRET` no está autorizada para firmar por la cuenta admin (`details.txResult`, `details.admin`, `details.signer`) → [rotación](operations.md#runbook-rotación-de-la-clave-del-admin) |
+| 502 | `TX_FAILED` | tx aplicada con fallo; `details.txResult` |
+| 503 | `FAUCET_EMPTY` | balance USDC del admin < monto → [runbook](operations.md#runbook-re-fondear-el-faucet) |
+| 503 | `RPC_UNREACHABLE` | RPC/Horizon caídos o sin responder a tiempo (`/v1/health` corta a los 8 s; cada request al RPC a los `RPC_REQUEST_TIMEOUT_MS`). En `/v1/health`, `details.reason` dice por qué ([tabla](#get-v1health-público-cache-10-s)) |
+| 503 | `QUEUE_FULL` | cola > `QUEUE_CAP` (20) |
+| 503 | `RESTORE_REQUIRED` | TTL vencido en entradas de Blend (vault) |
+| 503 | `TX_TIMEOUT` | Hay un envelope firmado del que todavía no se sabe el resultado; `details.txHash` — **puede aplicarse después**. Reintentar con la misma `idempotency-key` devuelve lo que pasó en la cadena y nunca re-firma. Con `txHash: null` no salió nada: la cola venció antes de firmar, o (`details.stage: "pending"`) el relayer espera el resultado del sobre de otra operación |
+| 503 | `TX_EXPIRED` | El envelope caducó sin aplicarse (`details.txHash`): no pasó nada en la cadena. Reintentable, también con la misma key |
+| 503 | `TX_OUTCOME_UNKNOWN` | No se pudo determinar si el envelope se aplicó (`details.txHash`, `details.jobId`). **No reintentable**: la tarea queda en revisión hasta que quien opera la cierre ([runbook](operations.md#runbook-una-tarea-en-revisión)) |
+| 503 | `RELAYER_RESTARTED` | El relayer se reinició antes de firmar nada por esa operación. Es el código con el que la tarea queda anotada en el diario (`jobs list`); hoy ninguna respuesta HTTP lo lleva, porque su key queda libre y el reintento se ejecuta de nuevo |
+| 500 | `INTERNAL` | error no clasificado, o relayer mal desplegado: la cuenta admin no existe en la red, o `RPC_URL` es de otra red que `NETWORK` (`details.reason: "network_mismatch"`) |
+
+`retryable: true` solo en `RATE_LIMITED`, `RPC_UNREACHABLE`, `QUEUE_FULL`, `TX_TIMEOUT`, `RESTORE_REQUIRED`,
+`TX_EXPIRED`, `RELAYER_RESTARTED` e `INVITE_IN_USE`. `TX_OUTCOME_UNKNOWN` es un 503 **no** reintentable: no se sabe
+si se aplicó, y repetir la operación podría ejecutarla dos veces.
+
+### `GET /v1/live` (público, sin red)
+
+```jsonc
+200 { "ok": true, "uptimeSeconds": 123 }
+```
+
+**Liveness**: "el proceso responde". No consulta Stellar, no tiene caché y nunca devuelve 503.
+Es lo que sondean el `[[http_service.checks]]` de `fly.toml` y el `HEALTHCHECK` del Dockerfile.
+**No lo use la app** como feature-flag: no dice nada del estado de la red.
+
+### `GET /v1/health` (público, cache 10 s)
+
+```jsonc
+200 { "ok": true, "network": "testnet", "protocolVersion": 30, "protocolVerified": true, "admin": "GBLS7PL5…",
+      "signer": "GB42NCO6…", "signerAuthorized": true,
+      "contracts": { "pool": "…", "governance": "…", "treasury": "…", "rewards": "…", "yield_adapter": "…", "usdc_sac": "…" },
+      "faucet": { "enabled": true, "amountStroops": "200000000", "adminUsdcStroops": "3412750000", "remainingToday": 50 },
+      "limits": { "faucetPerAddressMinutes": 10, "faucetDaily": 50, "registerDaily": 20, "mintDaily": 20, "vaultDaily": 20,
+                  "faucetPerIpDaily": 10, "registerPerIpDaily": 10, "vaultPerIpDaily": 20, "redeemFailuresPerIpPerHour": 10 },
+      "vaultEndpoints": true, "queue": { "pending": 0 }, "jobs": { "inFlight": 0, "needsReview": 0 },
+      "invites": { "enabled": true, "audience": "testnet:GBLS7PL5…", "rejected": { "malformed": 0, "unknown": 0 } },
+      "audit": { "count": 42, "head": "<hex64>" },
+      "events": { "enabled": true, "throughLedger": 6155229, "gaps": 0 },
+      "version": "0.4.0", "uptimeSeconds": 123 }
+503 { "ok": false, "error": { "code": "RPC_UNREACHABLE", "message": "…", "retryable": true,
+                              "details": { "stage": "networkInfo", "reason": "network" } } }
+```
+
+**Feature-flag** de la app: `ok` (relayer + Stellar operativos), `faucet.enabled` y
+`vaultEndpoints` para mostrar u ocultar botones. Devuelve **503 `RPC_UNREACHABLE` cuando RPC/Horizon
+fallan o tardan más de 8 s** (el error no se cachea; el siguiente GET reintenta). Por eso el proxy
+NO sondea esta ruta: una caída de Stellar debe verse como `ok:false`, no como "relayer muerto".
+
+**Cómo lee la red** (desde la 0.3.1). Con dos llamadas al RPC cuya respuesta es JSON plano,
+`getHealth` y `getNetwork`, más la cuenta admin en Horizon. A propósito **no** usa
+`getLatestLedger`: el SDK decodifica ahí la cabecera y los metadatos del ledger, y un SDK anterior
+al protocolo de la red lanza al encontrar un tipo que no conoce. Así dejó de responder este endpoint
+cuando testnet pasó al Protocolo 30 ([incidente](evidencia/incidente_health_protocolo30.md)).
+Cuando la lectura de red falla, `details.reason` dice por qué, sin texto crudo de la red (ese va al
+log):
+
+| `details.reason` | HTTP · `code` | Qué pasó | Qué hacer |
+|---|---|---|---|
+| `network` | 503 · `RPC_UNREACHABLE` | El RPC no contestó: red, timeout o HTTP ≠ 2xx | Esperar; si dura, revisar `RPC_URL` y el estado del proveedor |
+| `rpc_error` | 503 · `RPC_UNREACHABLE` | Contestó con un error JSON-RPC o no se declara `healthy` (nodo atrasado o arrancando) | Esperar; el log lleva el código y el mensaje del nodo |
+| `unexpected_response` | 503 · `RPC_UNREACHABLE` | Contestó algo que esta versión no entiende | No se arregla sola: correr `npm run sonda` y actualizar el relayer |
+| `network_mismatch` | 500 · `INTERNAL` | `RPC_URL` pertenece a otra red que `NETWORK` | Corregir el despliegue: en esa red todas las firmas serían inválidas |
+
+Un fallo de Horizon llega como `details.stage: "horizon.loadAccount"`, sin `reason`.
+
+`protocolVerified` dice si esta versión está **verificada** contra el protocolo que anuncia la red
+(`VERIFIED_PROTOCOL` en `src/stellar/reads.ts`; hoy, 30). `false` no apaga nada —`ok` sigue en
+`true`, porque la mayoría de los upgrades no rompe a los clientes— pero avisa a quien opera, también
+con una línea `warn` en el log por cada protocolo nuevo, de que toca correr [la sonda](../README.md#tests) y,
+si falla, actualizar `@stellar/stellar-sdk`. La app no usa este campo.
+
+`limits` son los cupos configurados (no lo que queda): los tres `*PerIpDaily` son los diarios por
+IP, y `redeemFailuresPerIpPerHour`, los canjes de invitación rechazados que se le admiten a una IP
+en una hora. `mintPerIpDaily` salió en la 0.4.0, con el endpoint que acotaba; `mintDaily` son ahora
+las credenciales que se emiten al día, por canje. Todos sus valores son **enteros**, y así deben
+seguir: la app los lee como `Map<String, Int>` (admite claves nuevas y que falte alguna, no otros
+tipos). `faucet.remainingToday` es lo que queda hoy del cupo **global** del faucet.
+
+`invites` y `audit` son para quien opera (la app no los usa). `invites.enabled` dice si hay alguna
+llave de operador activa: sin ninguna no se emiten códigos y los ya emitidos no se canjean.
+`invites.audience` es la audiencia que el operador firma en cada petición: la red y la cuenta por
+la que firma el relayer (la de `admin`, no la clave de `signer`). `invites.rejected` cuenta, desde que arrancó el proceso, los canjes rechazados que no
+dejan evento de auditoría: códigos mal formados y códigos que nadie emitió. `audit` es el punto de
+control del [registro de auditoría](operations.md#auditoría): cuántos eventos tiene y el hash del último. Quien
+lo guarde fuera puede comprobar más tarde que nadie recortó ni reescribió la cadena.
+
+`jobs` cuenta las tareas abiertas del [diario](operations.md#diario-de-tareas) (para quien opera; la app no usa
+este campo): `inFlight`, las que tienen un sobre firmado del que aún no se sabe el resultado —lo
+normal es 0, o 1 durante unos segundos—, y `needsReview`, las que el relayer no pudo determinar.
+**`needsReview` distinto de cero pide una persona** ([runbook](operations.md#runbook-una-tarea-en-revisión)). Se
+leen de la base en cada llamada, sin caché y sin red.
+
+`events` resume el [índice de eventos](operations.md#índice-de-eventos) (para quien opera; la app no usa este
+campo): `enabled` dice si este proceso lo está leyendo (`EVENT_INDEX_ENABLED`); `throughLedger`,
+hasta qué ledger están leídas todas las fuentes —`null` mientras alguna no haya leído nada—; y
+`gaps`, cuántos tramos hay anotados en los que puede faltar algo. Con el índice encendido,
+`throughLedger` sube cada pocos segundos: **si se queda quieto, el índice no está leyendo**
+([qué mirar](operations.md#cuando-una-fuente-se-detiene)). El detalle está en
+[`GET /v1/events`](#get-v1events-público-sin-red). Se lee de la base en cada llamada, sin caché.
+
+**Quién firma** (para quien opera; la app no usa estos campos): `admin` es la **cuenta** admin
+(`deployments.admin`: origen de las transacciones y dueña del USDC del faucet). `signer` es la
+clave pública con la que firma el relayer —la que deriva de `RELAYER_ADMIN_SECRET`: la maestra de
+esa cuenta o un firmante suyo— y `signerAuthorized` dice si esa clave puede firmar por la cuenta
+según el ledger:
+
+| `signerAuthorized` | Significado |
+|---|---|
+| `true` | `signer` está entre los `signers` de la cuenta con peso suficiente |
+| `false` | no lo está: p. ej. se retiró la clave con el relayer en marcha, sin redesplegar. Los POST responden `502 UNAUTHORIZED_ADMIN` |
+| `null` | aún no se pudo verificar: Horizon no ha respondido a esa comprobación, ni al arrancar ni después |
+
+Se comprueba [al arrancar](deployment.md#verificación-del-firmante-al-arrancar) y se repite con cada lectura de
+salud (misma caché de 10 s), así que sigue al ledger aunque los firmantes cambien con el relayer en
+marcha. Una comprobación que falla no borra el último resultado verificado.
+
+| | `/v1/live` | `/v1/health` |
+|---|---|---|
+| Quién la usa | Fly / Docker (proceso vivo) | La app (feature-flag) |
+| Toca la red | No | Sí (RPC + Horizon, cache 10 s, tope 8 s) |
+| 503 posible | Nunca | Sí, cuando cae Stellar |
+
+### `GET /v1/events` (público, sin red)
+
+Los pagos (`payment`, del Pool) y las ejecuciones de propuestas (`execution`, del Treasury) que el
+relayer tiene en su [índice de eventos](operations.md#índice-de-eventos). Son datos que ya están en la cadena:
+aquí salen decodificados, y siguen disponibles cuando el RPC, que conserva unos siete días, ya no
+los tiene. Responde desde la base, sin ir a la red, así que contesta también cuando Stellar no lo
+hace.
+
+```jsonc
+GET /v1/events?kind=payment&territoryId=ce4712…0001&limit=100
+
+200 { "ok": true,
+      "events": [
+        { "id": "00231650…-0000000003", "kind": "payment", "schemaVersion": 1, "contractId": "CD775D33…",
+          "ledger": 5393540, "closedAt": 1792991287, "txHash": "41619717…e559", "eventIndex": 3,
+          "territoryId": "ce4712…0001",
+          "payload": { "merchant": "GA7CDZDQ…", "amount": "7500000", "tip": "150000" } } ],
+      "nextAfter": null,
+      "throughLedger": 6155229, "complete": true,
+      "sources": [ { "kind": "payment", "contractId": "CD775D33…", "schemaVersion": 1, "active": true,
+                     "startLedger": 5380000, "lastLedger": 6155229, "updatedAt": 1796799796 } ],
+      "gaps": [], "gapCount": 0 }
+```
+
+| Parámetro | Valores | Qué hace |
+|---|---|---|
+| `kind` | `payment` o `execution` | Solo ese tipo. `sources`, `gaps`, `throughLedger` y `complete` pasan a hablar solo de sus fuentes |
+| `territoryId` | 64 caracteres hex | Solo los eventos de ese territorio (en v1, el barrio) |
+| `after` | el `id` de un evento | Solo los posteriores a ese, en el orden de la cadena |
+| `limit` | de 1 a 200 (por defecto, 100) | Cuántos eventos como mucho |
+
+Los cuatro son opcionales. Un parámetro que no esté en la tabla, o con otro formato, es un
+`400 VALIDATION_ERROR`.
+
+**De cada evento:** `id` es el que le da el RPC —19 dígitos con el ledger, la transacción y la
+operación, un guion y 10 dígitos con el número del evento— y ordena los eventos como la cadena.
+`closedAt` es el cierre de su ledger, en segundos Unix, y `eventIndex`, su posición entre los
+eventos de su transacción. `payload` depende del tipo:
+
+| `kind` | `payload` |
+|---|---|
+| `payment` | `merchant` (el comercio que cobró), `amount` y `tip` |
+| `execution` | `proposalId`, `amount` y `recipient` (quien recibió los fondos) |
+
+Los montos van en stroops y, como todos los enteros de 64 bits o más, en un string decimal: igual
+que en el resto de la API. **La dirección de quien pagó no está**: el evento de la cadena la trae y
+el relayer no la guarda ni la sirve ([qué guarda](operations.md#qué-guarda)).
+
+**Para leerlo todo y seguir al día:** pedir sin `after`; mientras `nextAfter` no sea `null`, repetir
+con `after=<nextAfter>`; y más tarde, para ver lo nuevo, repetir con `after` igual al `id` del
+último evento recibido. Así no se pierde ni se repite ninguno, porque solo se sirven eventos de
+ledgers hasta `throughLedger`, que es hasta donde están leídas **todas** las fuentes de la consulta.
+Lo que una fuente ya tenga de ledgers posteriores no sale hasta que las demás lleguen ahí, de modo
+que nunca aparece más tarde un evento con un `id` anterior a uno ya servido. `throughLedger` es
+`null` —y `events` viene vacío— mientras alguna fuente no haya leído nada.
+
+**¿Está todo?** `sources` dice desde qué ledger responde cada fuente (`startLedger`) y hasta cuál
+lleva leído (`lastLedger`). De antes de `startLedger` el índice no tiene nada, y no dice tenerlo.
+`complete: true` significa que entre el `startLedger` de cada fuente y `throughLedger` no consta que
+falte nada. Si falta, `complete` es `false` y `gaps` trae los tramos, con su motivo:
+
+```jsonc
+"complete": false, "gapCount": 1,
+"gaps": [ { "kind": "payment", "contractId": "CD775D33…", "fromLedger": 5380000, "toLedger": 6034357,
+            "reason": "retention", "detectedAt": 1796799796 } ]
+```
+
+`reason` es `retention` (el RPC ya no conservaba esos ledgers cuando el relayer fue a leerlos) o
+`undecodable` (en ese ledger hay un evento que esta versión no supo leer); el detalle está en
+[Huecos](operations.md#huecos). `gaps` trae como mucho 100, del ledger más antiguo al más reciente, y `gapCount`
+es el total. `active: false` en una fuente dice que es de un despliegue anterior: lo que tiene se
+sigue sirviendo, y ya no se lee. **Quien use estos datos para dar una cifra debe mirar `complete` y
+`sources` antes de presentarla como un total.**
+
+Público, como `/v1/health`, y solo bajo el limitador por IP y minuto. Sin caché: cada llamada lee
+la base. **Sin CORS en la 0.4.0**: una página de otro origen todavía no puede leerlo desde el
+navegador.
+
+### `POST /v1/register-merchant` → `Pool.register_merchant(MerchantData)`
+
+```jsonc
+req  { "address": "G…|C…", "name": "Cafe Don Aurelio" /* 2..40 */, "barrioId": "<hex64>",
+       "latE6": 10421500 /* [-90e6, 90e6] */, "lngE6": -75547800 /* [-180e6, 180e6] */,
+       "category": "cafe|restaurante|artesania|tienda|cultura|hospedaje|otro" }
+200  { "ok": true, "txHash": "…", "ledger": n, "merchant": { "address": "…", "barrioId": "…" } }
+409  MERCHANT_EXISTS · 404 BARRIO_NOT_FOUND · 502 UNAUTHORIZED_ADMIN · 429 RATE_LIMITED
+```
+
+`verified = true` se fija server-side (como hacía la app). El contrato sobrescribe sin comprobar
+existencia, por eso el preflight `get_merchant` devuelve `409` (re-registrar = intervención manual
+del admin). Cupo: 10/día por IP · 20/día global.
+
+### `POST /v1/invites/redeem` → `Governance.mint_resident(barrio_admin, resident, territorio)`
+
+```jsonc
+req  { "code": "04HMA-SW9NF-6YY09-38NKM", "address": "G…|C…" }
+200  { "ok": true, "txHash": "…", "ledger": n, "territoryId": "<hex64>" }
+400  INVITE_MALFORMED · 404 INVITE_NOT_FOUND · 410 INVITE_REVOKED | INVITE_EXPIRED | INVITE_ISSUER_RETIRED
+409  INVITE_ALREADY_REDEEMED | INVITE_IN_USE (reintentable) | ALREADY_RESIDENT
+404  BARRIO_ADMIN_NOT_SET · 502 UNAUTHORIZED_ADMIN · 429 RATE_LIMITED
+```
+
+Desde la 0.4.0 es la única forma de obtener la credencial de residente. **El territorio sale de la
+invitación**, no de la petición: quien canjea no elige barrio. El relayer actúa como
+`barrio_admin = GBLS7PL5…` (la cuenta admin; el seed la configura como admin de los 3 barrios).
+Soulbound: nunca hay `transfer`.
+
+- **El código se acepta como lo teclea una persona**: con o sin guiones y espacios, en mayúsculas o
+  minúsculas, y con `I` o `L` por `1` y `O` por `0` ([formato](invite-code.md)). Si no tiene la forma
+  de un código, o su símbolo de control no cuadra, responde `400 INVITE_MALFORMED` sin buscarlo y
+  sin contarlo como intento.
+- **Repetir es seguro.** El mismo código con la misma dirección devuelve el resultado de ese canje,
+  también después de un reinicio y sin `idempotency-key`. Con otra dirección: `409 INVITE_IN_USE`
+  mientras el primer canje está en curso (reintentable: si no se completa, el código vuelve a quedar
+  libre) y `409 INVITE_ALREADY_REDEEMED` después.
+- **Un código, una credencial.** Con peticiones simultáneas para el mismo código, una sola llega a
+  la red.
+- **Si la dirección ya es residente**, responde `409 ALREADY_RESIDENT` antes de reservar nada: el
+  código no se gasta y sirve para otra persona.
+- **El código es al portador.** Quien lo tiene elige la dirección. El relayer no comprueba que quien
+  canjea controle esa dirección, ni que sea la persona a quien se le dio el código.
+- **Sin llaves de operador.** En un relayer que nunca tuvo una llave en `OPERATOR_KEYS` esta ruta
+  responde `404 NOT_FOUND`, como cualquier ruta que no existe.
+
+Cupos: 20 credenciales al día en total (`RATE_MINT_DAILY`) y 10 canjes **rechazados** por IP y hora
+(`REDEEM_FAILURES_PER_IP_PER_HOUR`); los canjes que salen bien no gastan el segundo. Ver
+[Límites y cupos](#límites-y-cupos).
+
+### `POST /v1/mint-resident` (retirado en la 0.4.0)
+
+Responde siempre `403 INVITE_REQUIRED`, llegue lo que llegue, con un mensaje que la app 0.4.0
+muestra tal cual. La ruta se conserva, en vez de dar 404, por esa app, que la sigue llamando. No
+hay configuración que la reabra: con llaves de operador o sin ellas, la emisión anónima de
+credenciales está cerrada.
+
+### Rutas del operador (firmadas)
+
+```jsonc
+POST /v1/operator/invites          req { "territoryId": "<hex64>", "expiresAt": 1798761600, "codeHashes": ["<hex64>", …] }
+                                   200 { "ok": true, "batchId": "<hex16>", "count": n }     409 INVITE_ALREADY_ISSUED
+GET  /v1/operator/invites          ?batchId= &issuerKeyId= &status=issued|reserved|redeemed|revoked &after= &limit=
+                                   200 { "ok": true, "invites": [ { "id", "batchId", "territoryId", "issuerKeyId", "issuerActive",
+                                         "status", "expired", "issuedAt", "expiresAt", "residentAddress", "redeemedAt",
+                                         "txHash", "ledger", "revokedAt", "revokedBy" }, … ],
+                                         "counts": { "issued", "reserved", "redeemed", "revoked", "expired" }, "nextAfter": n | null }
+POST /v1/operator/invites/revoke   req { "ids": [n, …] } | { "batchId": "…" } | { "issuerKeyId": "…" } | { "all": true }
+                                   200 { "ok": true, "revoked": n, "inFlight": n, "unchanged"?: [n, …] }
+401  OPERATOR_UNAUTHORIZED         sin firma válida; siempre el mismo cuerpo
+```
+
+Lo normal es no llamarlas a mano: las usa [`raiz-relayer invites`](operations.md#invitaciones).
+
+- **La emisión recibe hashes, nunca códigos.** Los códigos se generan en la máquina del operador
+  y aquí sube `SHA-256("raiz-invite-v1\0" || código)` de cada uno: hasta 500 por lote, con
+  `expiresAt` entre 5 minutos y 90 días. El cuerpo es estricto —un campo de más se rechaza—, así
+  que la API no tiene dónde poner un código en claro. Repetir exactamente el mismo lote devuelve la
+  misma respuesta sin emitir dos veces; cualquier otro solapamiento es `409` y no se emite nada.
+- **La consulta devuelve metadatos**: nunca un código, que el relayer no tiene, ni su hash.
+  `counts` cuenta todo lo que cumple el filtro de lote y de llave, no solo la página; `expired`,
+  cuántas de las `issued` ya vencieron.
+- **Revocar** afecta a lo que no esté canjeado. `inFlight` son las que tenían un canje en curso:
+  quedan revocadas si ese canje no llega a aplicarse. `unchanged` (solo con `ids`) son las que no
+  cambiaron: no existen, ya estaban canjeadas o ya estaban revocadas.
+- Las fechas de estas rutas van en **segundos Unix**.
+
+**La firma.** Cada petición lleva cuatro cabeceras:
+
+| Cabecera | Contenido |
+|---|---|
+| `x-raiz-key-id` | el id de la llave, como está en `OPERATOR_KEYS` |
+| `x-raiz-timestamp` | segundos Unix |
+| `x-raiz-nonce` | 16 bytes al azar en base64url, sin relleno |
+| `x-raiz-signature` | la firma, en base64 |
+
+Lo que se firma, como mensaje de Stellar
+([SEP-53](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0053.md): lleva su
+prefijo de dominio y no sirve como firma de una transacción), son siete líneas separadas por `\n`:
+
+```
+raiz-relayer-operator-v1
+<audiencia>              <red>:<cuenta admin>; la que publica /v1/health en invites.audience
+<MÉTODO>
+<ruta con su query>
+<timestamp>
+<nonce>
+<SHA-256 en hex del cuerpo exacto>
+```
+
+El relayer comprueba, en este orden: que la llave conste, esté activa y sea para invitaciones; que
+el timestamp esté a menos de 120 segundos de su reloj; la firma; y que ese nonce no se haya usado
+(el nonce se guarda solo después de verificar la firma: una petición sin autenticar no llena la
+tabla). La audiencia impide reusar una petición en otro despliegue; el método, la ruta y el hash
+del cuerpo, usar la firma para otra cosa; el timestamp y el nonce, repetirla. Como la firma cubre
+los bytes exactos del cuerpo, estas rutas no lo interpretan hasta haberla verificado. Vector de
+referencia: `test/operator/auth.test.ts`.
+
+### `POST /v1/faucet` → 20 USDC de Blend (`FAUCET_AMOUNT_STROOPS`)
+
+```jsonc
+req  { "address": "G…|C…" }
+200  { "ok": true, "txHash": "…", "ledger": n, "amountStroops": "200000000",
+       "asset": "USDC:GATALTGTWIOT6BUDBCZM3Q4OQ4BO2COLOAZ7IYSKPLC2PMSOPPGF5V56", "method": "payment|sac_transfer" }
+404  ACCOUNT_NOT_FOUND · 422 NO_TRUSTLINE · 422 TRUSTLINE_DEAUTHORIZED · 503 FAUCET_EMPTY · 429 RATE_LIMITED
+```
+
+- `G…` → op **`payment` clásica** (aparece en Horizon `/payments`, que es lo que lee el historial de la app).
+- `C…` → **SAC `transfer(admin, C…, i128)`** sobre `usdc_sac`, **solo si la smart account está
+  desplegada** (el preflight comprueba que el contrato existe en la red; si no, `404
+  ACCOUNT_NOT_FOUND`). Una C… derivada pero aún no desplegada no recibe faucet: la app debe
+  desplegar la smart account primero.
+
+Cupo: 1 por address cada 10 min · 10/día por IP · 50/día global.
+
+### `POST /v1/vault/deposit` y `POST /v1/vault/redeem` (extensión fuera del SOW)
+
+Necesarios para la pantalla Yield (`YieldViewModel`), que también firmaba como admin.
+`VAULT_ENDPOINTS_ENABLED=true` por defecto; con `false` responden `404 NOT_FOUND`.
+
+```jsonc
+deposit req { "barrioId": "<hex64>", "amountStroops": "20000000" }  → Pool.deposit_idle_to_vault(admin, barrio_id, amount)
+redeem  req { "barrioId": "<hex64>", "shares": "12345" }            → Pool.redeem_from_vault(admin, barrio_id, shares)
+200 { "ok": true, "txHash": "…", "ledger": n }
+422 CONTRACT_ERROR  // details.contract ∈ { pool, yield_adapter, blend_pool }; details.name ∈
+                    //   pool: INSUFFICIENT_LIQUIDITY(#10) | ADAPTER_NOT_CONFIGURED(#9) | INVALID_AMOUNT(#7) | INVALID_BPS(#12)
+                    //   yield_adapter: INVALID_AMOUNT(#4) | INSUFFICIENT_SHARES(#5) | UNAUTHORIZED(#3)
+                    //   blend_pool: código crudo
+404 BARRIO_NOT_FOUND · 503 RESTORE_REQUIRED
+```
+
+Montos como **string decimal** (i128, stroops con 7 decimales). Solo mueven fondos Pool ↔ adapter
+(sin pérdida posible). Cupo (deposit + redeem juntos): 20/día por IP · 20/día global.
+
+## Límites y cupos
+
+| Recurso | Límite | Ámbito |
+|---|---|---|
+| Cualquier ruta (incluidos 404 y `/v1/live`) | 60 req/min | por IP ([de dónde sale](data-inventory.md#la-ip-del-cliente)) |
+| `POST /v1/faucet` | 1 cada 10 min | por `address` |
+| `POST /v1/faucet` | 10/día (UTC) | por IP |
+| `POST /v1/faucet` | 50/día (UTC) | global |
+| `POST /v1/register-merchant` | 10/día (UTC) | por IP |
+| `POST /v1/register-merchant` | 20/día (UTC) | global |
+| `POST /v1/invites/redeem` | 20 credenciales/día (UTC) | global |
+| `POST /v1/invites/redeem` | 10 canjes rechazados/hora | por IP; los canjes que salen bien no cuentan |
+| `POST /v1/vault/*` | 20/día (UTC) conjunto | por IP |
+| `POST /v1/vault/*` | 20/día (UTC) conjunto | global |
+| Cola | 20 jobs en espera | global (`503 QUEUE_FULL`) |
+| Body | 8 KB (64 KB en `/v1/operator/*`) | por request |
+
+Todos son configurables por entorno ([variables](deployment.md#variables-de-entorno)); los de la tabla son los
+valores por defecto.
+
+Aclaraciones:
+
+- **Cupos por IP (desde la 0.3.0).** Como ya no hay API key, cualquiera puede llamar; sin ellos una
+  sola IP podría agotar el cupo global del día y dejar sin servicio a los demás. Usan la misma clave
+  que el limitador por minuto ([el seudónimo del día de la IP](data-inventory.md#la-ip-del-cliente), IPv6 agrupado
+  por /64) y la misma ventana que los globales (día UTC). El `429` dice cuál se agotó:
+  `Cupo agotado (faucet diario de esta red/IP)…`
+  frente a `Cupo agotado (faucet diario global)…` (el nombre va también en `details.limit`). Con
+  los dos agotados se nombra el global: cambiar de red ya no serviría.
+- **Eventos y redes compartidas.** Todos los teléfonos que salen por la misma IP pública —el wifi
+  de un evento, la NAT de una operadora— comparten el cupo por IP. Antes de una demo con muchos
+  dispositivos en la misma red, súbelo (`FAUCET_PER_IP_DAILY`, `REGISTER_PER_IP_DAILY`,
+  `VAULT_PER_IP_DAILY`) y, si hace falta, también el global.
+- **Canjes de invitación.** No tienen cupo diario por IP: los canjes aceptados ya están acotados
+  por los códigos que emitió el operador y por el global del día (`RATE_MINT_DAILY`), y así una
+  jornada de inscripción detrás de una sola red no se bloquea. Lo que se limita por IP son los
+  **rechazos**: 10 por hora (`REDEEM_FAILURES_PER_IP_PER_HOUR`). Cuenta todo rechazo por el estado
+  del código —no existe, revocado, vencido, de una llave retirada, ya canjeado o en uso por otra
+  dirección—. No cuentan un código mal formado (un error de tecleo: `400`), `ALREADY_RESIDENT` (el
+  problema es la dirección), un fallo de la red ni un cupo. Agotado el límite, esa IP recibe `429`
+  también con códigos buenos, hasta una hora después de su primer rechazo.
+- **Vault:** por defecto el cupo por IP (20) es igual al global (20), así que ahí una sola IP sí
+  puede gastar el cupo del día. Baja `VAULT_PER_IP_DAILY` si quieres el mismo reparto que en los
+  demás.
+- El SOW dice "20/día global" para register/mint; se implementa como **20 por endpoint**
+  (contadores independientes), que es la lectura más útil operativamente.
+- Los cupos se guardan **en la base de datos**: un reinicio o un redeploy no los devuelve. La
+  ventana de 10 minutos de una dirección sigue contando desde su primer uso y los diarios, hasta las
+  00:00 UTC. Hasta la 0.3.1 vivían en memoria y un reinicio los ponía a cero. El limitador de 60
+  por minuto sí sigue en memoria: su ventana dura menos que un reinicio.
+- Los cupos de una petición (por address, por IP y global) se **consumen juntos, después de la
+  validación y los preflights y justo antes de entrar en la cola de envío**, en una sola transacción:
+  o quedan consumidos todos o ninguno, también si el proceso muere en ese momento. Lo que se detecta antes
+  no quema cupo: un `400` y los errores de preflight (`ACCOUNT_NOT_FOUND`, `NO_TRUSTLINE`,
+  `TRUSTLINE_DEAUTHORIZED` y `FAUCET_EMPTY` en el faucet; `MERCHANT_EXISTS` en el registro;
+  `ALREADY_RESIDENT` y `BARRIO_ADMIN_NOT_SET` en el canje). Un código rechazado tampoco gasta el
+  cupo de credenciales; lo que gasta es uno de los rechazos por hora de esa IP. Lo que solo aparece
+  al simular la transacción —ya dentro del envío— **sí** consume cupo: `BARRIO_NOT_FOUND`, los
+  `CONTRACT_ERROR` del vault; y también un `TX_TIMEOUT` (la tx puede aplicarse después y no debe
+  poder repetirse gratis).
+- Los cupos **no se devuelven** cuando la tarea termina sin aplicarse (un `RPC_UNREACHABLE` a mitad
+  del envío, un `TX_EXPIRED`, un reinicio antes de firmar): reintentar consume otra vez. Reintentar
+  **con la misma `idempotency-key`** una operación que sí se aplicó, o que sigue en vuelo, no
+  consume nada: la respuesta sale del [diario](operations.md#diario-de-tareas). En el canje pasa lo mismo sin
+  cabecera: el código que no llegó a canjearse vuelve a quedar libre, pero la credencial del cupo
+  del día que gastó ese intento no vuelve.

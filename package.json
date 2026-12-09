@@ -1,6 +1,6 @@
 {
   "name": "raiz-relayer",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Admin relayer de RAÍZ: firma server-side los flujos admin (registro de comercios, soulbound de residentes, faucet USDC, vault) en Stellar testnet.",
   "license": "Apache-2.0",
   "private": true,
@@ -10,7 +10,7 @@
   },
   "main": "dist/index.js",
   "scripts": {
-    "dev": "tsx watch src/index.ts",
+    "dev": "tsx watch --env-file-if-exists=.env src/index.ts",
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
@@ -23,7 +23,8 @@
     "e2e": "tsx scripts/e2e-redeem.ts",
     "fixture": "tsx scripts/make-db-fixture.ts",
     "cli": "tsx src/cli.ts",
-    "test:ci": "vitest run --coverage --reporter=default --reporter=junit --outputFile.junit=reports/junit.xml"
+    "test:ci": "vitest run --coverage --reporter=default --reporter=junit --outputFile.junit=reports/junit.xml",
+    "claims": "node scripts/claims-report.mjs"
   },
   "dependencies": {
     "@fastify/rate-limit": "^11.3.0",

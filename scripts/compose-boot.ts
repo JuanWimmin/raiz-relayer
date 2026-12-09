@@ -6,6 +6,7 @@
  *   BOOT_DIR=… RELAYER_IMAGE=… npm run boot -- check
  *   docker compose restart relayer
  *   BOOT_DIR=… RELAYER_IMAGE=… npm run boot -- recheck
+ *   BOOT_DIR=… RELAYER_IMAGE=… npm run boot -- restore   (respalda y restaura; para y arranca el relayer)
  *
  * Es lo que corre el workflow `compose-boot` en cada push, con
  * COMPOSE_FILE=compose.yaml:.github/compose.boot.yaml. Qué comprueba cada paso
@@ -19,9 +20,7 @@
  * contra un relayer que corre aquí mismo (BOOT_RELAYER_LOG=<archivo> le dice
  * dónde está su log).
  */
-import { bootSettings, runPhase, summaryMarkdown } from "./deploy/boot.js";
-
-const PHASES = ["prepare", "check", "recheck"] as const;
+import { PHASES, bootSettings, runPhase, summaryMarkdown } from "./deploy/boot.js";
 
 const phase = PHASES.find((name) => name === process.argv[2]);
 if (process.argv[2] === "summary" && process.argv.length === 3) {

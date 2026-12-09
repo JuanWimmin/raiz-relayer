@@ -1,0 +1,599 @@
+# Despliegue de raiz-relayer
+
+> **Solo testnet, sin auditoría de seguridad, no apto para dinero real.**
+
+Cómo poner en marcha la versión 0.4.0 y mantenerla: el despliegue de referencia con Docker Compose,
+sus puertos, volúmenes y secretos, las variables, la base de datos, el respaldo y la restauración,
+la actualización, las llaves del operador y, al final, las notas de Fly.io.
+
+Lo que se prueba y lo que no:
+
+- **Se prueba en cada push** (workflow [`compose-boot`](../.github/workflows/compose-boot.yml), sin
+  secretos): `compose.yaml` tal cual, con la imagen de ese commit, contra testnet. Arranque,
+  migración, restricciones del contenedor, un respaldo con el relayer encendido, una restauración y
+  un reinicio.
+- **Se prueba al etiquetar** (workflow [`testnet-e2e`](../.github/workflows/testnet-e2e.yml)): un canje
+  real con la imagen publicada.
+- **No se ha probado:** pasar de una imagen a otra con una base ya en uso, poner un proxy delante
+  del puerto de Compose, y la 0.4.0 en Fly.io. Donde este documento habla de eso, lo dice.
+
+## Requisitos
+
+- Una máquina Linux con Docker Engine y Docker Compose v2. En CI corre con Docker Compose 5.1.3
+  sobre `ubuntu-26.04`. La imagen publicada es `linux/amd64`.
+- **Disco local** para el volumen: la base no funciona sobre NFS ni sobre carpetas compartidas.
+- Salida HTTPS hacia el RPC y el Horizon de testnet (`RPC_URL`, `HORIZON_URL`).
+- El reloj en hora: la firma del operador solo vale con menos de 120 segundos de desfase.
+- La clave con la que firma el relayer (`RELAYER_ADMIN_SECRET`): la maestra de la cuenta admin o un
+  firmante autorizado de ella.
+- La entrada pública de la llave del operador (`OPERATOR_KEYS`), si se van a emitir invitaciones:
+  [puesta en marcha](operations.md#puesta-en-marcha-una-vez).
+
+**Una sola instancia por cuenta firmante. Dos instancias con volúmenes distintos no se ven entre sí.**
+Hay una cuenta admin y, por tanto, un solo número de secuencia en la red: dos relayers con la misma
+cuenta se pisan la secuencia y cada uno lleva sus cupos, su diario y sus invitaciones.
+
+## Docker Compose: el despliegue de referencia
+
+[`compose.yaml`](../compose.yaml) levanta el relayer en una sola máquina, con la base en un volumen:
+
+```bash
+cp .env.example .env    # y dentro: RELAYER_ADMIN_SECRET, OPERATOR_KEYS y RELAYER_IMAGE
+docker compose up -d
+curl -s http://127.0.0.1:8080/v1/health | jq .
+```
+
+`RELAYER_IMAGE` es la imagen que se va a correr. No hay una por defecto: se dice siempre, y mejor
+por su digest (`ghcr.io/juanwimmin/raiz-relayer@sha256:…`, el que publica cada versión). Para
+probar una construida aquí: `docker build -t raiz-relayer:local .` y `RELAYER_IMAGE=raiz-relayer:local`.
+
+Qué hace:
+
+- **`migrate` y `relayer`.** `migrate` corre una vez, aplica las migraciones pendientes y termina;
+  `relayer` solo arranca si `migrate` terminó bien. Al cambiar de imagen pasa lo mismo: primero se
+  migra (con una instantánea previa en el volumen) y después arranca la versión nueva. `migrate` no
+  recibe el `.env`: para migrar no hace falta ninguna clave.
+- **La base** vive en el volumen con nombre `raiz-relayer-data`, montado en `/data`. No lo cambies
+  por una carpeta compartida de red ([Base de datos](#base-de-datos-sqlite)). `docker compose down`
+  lo conserva; `docker compose down --volumes` lo borra, con todo el estado.
+- **El puerto** se publica solo en `127.0.0.1:8080`. Para abrirlo a otras máquinas pon delante un
+  proxy con TLS y dile al relayer de dónde sale la IP del cliente
+  ([La IP del cliente](data-inventory.md#la-ip-del-cliente)): sin eso, todos los clientes comparten cupo.
+- **El contenedor** corre como el usuario `node`, con la raíz de solo lectura, `/tmp` en memoria,
+  sin capacidades de Linux y sin poder ganar privilegios nuevos. Lo único que escribe es `/data`.
+- **Una sola instancia** por cuenta firmante: no subas réplicas de `relayer`. Dos procesos con la
+  misma cuenta se pisan el número de secuencia (más abajo, [por qué](#flyio)).
+- **Al parar** (`docker compose stop`), el relayer termina lo que tiene en la cola antes de salir;
+  Compose le da 120 s.
+
+Los valores de `.env` van **sin comillas** (`OPERATOR_KEYS=[{"id":…}]`, tal cual): así los leen
+igual Compose y `docker run --env-file`. `DATABASE_PATH`, `HOST` y `PORT` los fija `compose.yaml` y
+no se toman de `.env`: de ellos dependen el volumen, el puerto publicado y el `HEALTHCHECK` de la
+imagen.
+
+Los comandos de operación corren dentro del contenedor. La raíz es de solo lectura, así que lo que
+escriban va a `/data`:
+
+```bash
+docker compose logs -f relayer
+docker compose exec relayer node dist/cli.js audit verify
+docker compose exec relayer node dist/cli.js backup /data/respaldo.db
+docker compose cp relayer:/data/respaldo.db . && docker compose cp relayer:/data/respaldo.db.sha256 .
+```
+
+Respaldar, restaurar y actualizar tienen su sección más abajo. Este despliegue se prueba en cada
+push: ver [Tests del despliegue](../README.md#tests-del-despliegue).
+
+## Puertos
+
+| Puerto | Dónde | Para qué |
+|---|---|---|
+| `8080/tcp` | dentro del contenedor (`HOST=0.0.0.0` y `PORT=8080`, fijados en `compose.yaml`) | La API HTTP, sin TLS |
+| `127.0.0.1:8080` | en la máquina | Lo único que publica Compose. Desde otra máquina no se alcanza |
+
+Hacia fuera, el relayer solo abre conexiones HTTPS al RPC y al Horizon de testnet. No hay puerto de
+administración ni de métricas: quien opera tiene `/v1/health`, que es público, y el CLI dentro del
+contenedor.
+
+El relayer no habla TLS. Para abrirlo a otras máquinas va un proxy delante, en la misma máquina,
+que termine TLS y reenvíe a `127.0.0.1:8080`; y hay que decirle al relayer de dónde sale la IP del
+cliente ([más abajo](#detrás-de-un-proxy-de-dónde-sale-la-ip-del-cliente)).
+
+El `HEALTHCHECK` de la imagen sondea `/v1/live` dentro del contenedor. Un proxy o un orquestador
+debe sondear esa misma ruta y no `/v1/health`, que responde `503` cuando cae la red de Stellar.
+
+## Volúmenes
+
+| Qué | Dónde se monta | Qué hay |
+|---|---|---|
+| `raiz-relayer-data`, volumen con nombre | `/data` | La base (`relayer.db`, con `relayer.db-wal` y `relayer.db-shm`), las instantáneas automáticas (`relayer.db.pre-migrate-v…`, `relayer.db.pre-restore-…`, cada una con su `.sha256`) y los respaldos que se escriban ahí |
+| `tmpfs` | `/tmp` | En memoria. Se pierde al parar |
+| la imagen | `/` | Solo lectura |
+
+Todo lo que el relayer sabe está en ese volumen: cupos, diario de tareas, invitaciones, auditoría e
+índice de eventos ([inventario de datos](data-inventory.md)). Perderlo sin respaldo es perder
+las invitaciones que estaban sin canjear —dejan de existir para el relayer— y la auditoría; el
+índice de eventos solo se puede volver a llenar con lo que el RPC conserve, unos siete días.
+
+- `docker compose down` conserva el volumen. `docker compose down --volumes` lo borra.
+- Las instantáneas automáticas no se borran solas. Hay que vigilar el espacio y borrar las que ya
+  no hagan falta, después de copiarlas fuera si se quieren conservar.
+- La base y sus respaldos quedan con permisos solo para el usuario `node` del contenedor.
+
+## Secretos
+
+| Secreto | Dónde vive | Quién puede verlo |
+|---|---|---|
+| `RELAYER_ADMIN_SECRET` | El archivo `.env` de la máquina, y de ahí el entorno del contenedor `relayer` | Quien tenga acceso a esa máquina o a su Docker (`docker inspect` lo muestra) |
+| La clave secreta del operador | Un archivo en la máquina **del operador**, el que escribe `invites keygen --out` | Solo el operador. El relayer no la tiene y no la necesita |
+
+No hay más. `OPERATOR_KEYS` lleva claves públicas y no es un secreto; tampoco lo son
+`RELAYER_IMAGE` ni el resto de variables.
+
+- `.env` va con permisos solo para su dueño (`chmod 600 .env`). No entra en el repositorio
+  (`.gitignore`) ni en la imagen (`.dockerignore`), y el servicio `migrate` no lo recibe.
+- El relayer no escribe el secreto en ningún log, ni al arrancar ni en un error.
+- **La base no está cifrada.** No guarda secretos: guarda hashes de códigos, seudónimos de IP y
+  las sales de dos días con las que se calculan, y direcciones de Stellar, que son públicas. Los
+  respaldos llevan lo mismo. El detalle está en el [inventario de datos](data-inventory.md).
+- En GitHub, `RELAYER_ADMIN_SECRET` existe solo en el entorno protegido `testnet`, y solo lo
+  recibe el workflow `testnet-e2e`.
+- Si la clave del firmante se filtra, o toca cambiarla:
+  [rotación de la clave del admin](operations.md#runbook-rotación-de-la-clave-del-admin). Si es la del
+  operador: [si la llave del operador se compromete](operations.md#si-la-llave-del-operador-se-compromete).
+
+## Variables de entorno
+
+Copia `.env.example` a `.env`. Obligatorias:
+
+| Variable | Significado |
+|---|---|
+| `NETWORK` | Debe ser exactamente `testnet`. Cualquier otro valor → el proceso no arranca. |
+| `RELAYER_ADMIN_SECRET` | Clave `S…` con la que firma el relayer: la maestra de la cuenta admin o un firmante autorizado de ella. La **cuenta** es siempre `deployments.admin` (`GBLS7PL5…`) y no depende de esta variable. Si la clave no puede firmar por esa cuenta, el proceso no arranca ([verificación on-chain](#verificación-del-firmante-al-arrancar)). Nunca al repo ni a logs. |
+
+`RELAYER_APP_KEY` **ya no existe** (0.3.0). Si sigue definida —el secret de un despliegue anterior—
+se ignora, sin validarla, y el arranque escribe un único `warn`:
+
+```
+RELAYER_APP_KEY ya no se usa: el relayer es público con cupos; puedes borrar el secret
+```
+
+`MINT_PER_IP_DAILY` **tampoco existe ya** (0.4.0): acotaba el endpoint que se retiró. Si sigue
+definida se ignora y el arranque lo avisa con otro `warn`.
+
+Opcionales (default entre paréntesis):
+
+| Variable | Default | Significado |
+|---|---|---|
+| `RPC_URL` | `https://soroban-testnet.stellar.org` | Soroban RPC |
+| `HORIZON_URL` | `https://horizon-testnet.stellar.org` | Horizon (preflights de cuenta/trustline/balance) |
+| `PORT` / `HOST` | `8080` / `0.0.0.0` | Escucha HTTP |
+| `FAUCET_AMOUNT_STROOPS` | `200000000` | Monto del faucet (20 USDC, 7 decimales) |
+| `RATE_FAUCET_PER_ADDRESS_MINUTES` | `10` | Ventana por address del faucet |
+| `RATE_FAUCET_DAILY` | `50` | Cupo diario global del faucet |
+| `RATE_REGISTER_DAILY` | `20` | Cupo diario de `register-merchant` |
+| `RATE_MINT_DAILY` | `20` | Credenciales de residente que se emiten al día, en total (canjes de invitación aceptados) |
+| `RATE_VAULT_DAILY` | `20` | Cupo diario conjunto de `vault/*` |
+| `RATE_PER_IP_PER_MINUTE` | `60` | Limitador por IP y minuto, en memoria. Cubre también los 404. La clave es el seudónimo de [la IP del cliente](data-inventory.md#la-ip-del-cliente) |
+| `FAUCET_PER_IP_DAILY` | `10` | Cupo diario **por IP** del faucet (misma clave de IP que el limitador por minuto) |
+| `REGISTER_PER_IP_DAILY` | `10` | Cupo diario por IP de `register-merchant` |
+| `REDEEM_FAILURES_PER_IP_PER_HOUR` | `10` | Canjes de invitación **rechazados** que se le admiten a una IP en una hora. Los que salen bien no cuentan |
+| `OPERATOR_KEYS` | `[]` | Llaves del operador: un arreglo JSON de `{ "id", "publicKey", "purpose": "invites", "status": "active" \| "retired" }`, hasta 32. Solo claves **públicas** (`G…`); con una secreta el proceso no arranca. Ver [Invitaciones](operations.md#invitaciones) |
+| `VAULT_PER_IP_DAILY` | `20` | Cupo diario por IP conjunto de `vault/*` (deposit + redeem) |
+| `VAULT_ENDPOINTS_ENABLED` | `true` | `false` → `/v1/vault/*` responde 404 |
+| `LOG_LEVEL` | `info` | pino (`fatal…trace`, `silent`) |
+| `DEPLOYMENTS_FILE` | `config/deployments.testnet.json` | Copia literal del `deployments.json` del monorepo |
+| `QUEUE_CAP` | `20` | Jobs en espera antes de `503 QUEUE_FULL` |
+| `JOB_DEADLINE_MS` | `70000` | Deadline del pipeline por job (simulate → poll) |
+| `RPC_REQUEST_TIMEOUT_MS` | `15000` | Timeout de **cada** request HTTP al RPC/Horizon (un upstream colgado no bloquea la cola) |
+| `JOB_TIMEOUT_MS` | `90000` | Timeout duro del job. Regla validada al arrancar: `JOB_TIMEOUT_MS >= JOB_DEADLINE_MS + RPC_REQUEST_TIMEOUT_MS + 5000` (el deadline puede vencer en mitad de una request al RPC que aún tarda hasta `RPC_REQUEST_TIMEOUT_MS`) |
+| `SUBMIT_ATTEMPTS` | `5` | Reintentos de `sendTransaction` ante `TRY_AGAIN_LATER` / red |
+| `SUBMIT_BACKOFF_MS` | `3000` | Espera entre reintentos |
+| `TX_TIMEOUT_SECONDS` | `30` | `maxTime` de la transacción. Es también lo máximo que un sobre puede quedar «en vuelo»: pasado ese tiempo la red ya no lo aplica |
+| `IDEMPOTENCY_TTL_MS` | `86400000` | Cuánto responde una tarea terminada por su `idempotency-key`, **contado desde que terminó** (24 h). Pasado ese plazo se borra del diario. Tiene que ser más largo que cualquier caída razonable del relayer: con 10 min, un reintento tras media hora sin servicio ejecutaría la operación dos veces |
+| `HEALTH_CACHE_MS` | `10000` | Caché de `/v1/health` (la ida a RPC/Horizon se corta a los 8 s, fijo) |
+| `DATABASE_PATH` | `./data/relayer.db` | Archivo de la [base de datos](#base-de-datos-sqlite). En la imagen de contenedor, `/data/relayer.db`. Debe estar en un sistema de archivos local |
+| `MIGRATE_ON_START` | `false` | `true` → si faltan migraciones, el servidor las aplica al arrancar en vez de negarse. Para plataformas donde no se puede correr un paso previo con el volumen montado |
+| `EVENT_INDEX_ENABLED` | `true` | `false` → este proceso no lee eventos de la red. `GET /v1/events` sigue sirviendo lo que ya está guardado. Si pasa apagado más de lo que conserva el RPC (unos 7 días), al encenderlo queda un [hueco](operations.md#huecos) |
+| `EVENT_INDEX_POLL_MS` | `10000` | Cada cuánto se le pregunta al RPC por eventos nuevos, contado desde que termina la pasada anterior. Mínimo, 1000 |
+| `EVENT_INDEX_START_LEDGER` | — | Desde qué ledger responde el [índice de eventos](operations.md#índice-de-eventos): por ejemplo, el del despliegue de los contratos. Solo vale para una fuente que todavía no existe en la base. Sin ella, una fuente nueva empieza en lo más antiguo que conserve el RPC. Ver [Desde dónde empieza](operations.md#desde-dónde-empieza) |
+| `CLIENT_IP_SOURCE` | `socket` | De dónde sale [la IP del cliente](data-inventory.md#la-ip-del-cliente): `socket` (la dirección de la conexión; las cabeceras se ignoran) o `header` (una cabecera que escribe tu proxy). **Detrás de un proxy hay que poner `header`**: con `socket` todos los clientes comparten cupo |
+| `CLIENT_IP_HEADER` | — | Con `header`: la cabecera que escribe el proxy (en Fly, `fly-client-ip`). Obligatoria en ese modo |
+| `TRUSTED_PROXY_CIDRS` | — | Con `header`: bloques CIDR, separados por comas, desde los que se acepta la cabecera (en Fly, `172.16.0.0/12`). Obligatoria en ese modo. Desde cualquier otra dirección la cabecera se ignora |
+
+Consecuencia para el cliente (sesión B): el **timeout HTTP de la app debe ser ≥ 95 s**
+(`JOB_DEADLINE_MS` 70 s + `RPC_REQUEST_TIMEOUT_MS` 15 s + margen), porque una respuesta válida
+puede tardar hasta `JOB_TIMEOUT_MS`. Ver [`docs/SESION_B_APP.md`](SESION_B_APP.md).
+
+### Verificación del firmante al arrancar
+
+Hasta la 0.1.0 el proceso exigía que `RELAYER_ADMIN_SECRET` derivara exactamente a
+`deployments.admin`. Desde la 0.2.0 la clave puede ser un firmante de esa cuenta, así que la
+comprobación pasa a hacerse **contra el ledger**, con el mismo espíritu (nunca correr con una clave
+que no puede firmar por el admin): antes de escuchar, el proceso carga la cuenta admin de Horizon y
+busca la clave pública del secret entre sus `signers`.
+
+| Resultado | Cuándo | Qué hace el relayer |
+|---|---|---|
+| autorizado | la clave está en `signers` con peso ≥ umbral medio de la cuenta (y ≥ 1: con umbral 0 sigue haciendo falta una firma válida) | arranca; `signerAuthorized: true` |
+| no autorizado | no está en `signers`, tiene peso 0 (p. ej. la maestra ya deshabilitada), su peso no llega al umbral, o la cuenta no existe en la red | **no arranca**: log `fatal` con la cuenta, el firmante y el motivo, y `exit 1` |
+| sin verificar | Horizon no responde tras 3 intentos (esperas de 1 s y 2 s) | arranca igualmente con un `warn` —un parpadeo de Horizon no debe dejar la máquina en crash-loop— y queda *sin verificar* hasta la primera lectura correcta de `/v1/health`, que repite la comprobación |
+
+`payment` e `invoke_host_function` —lo único que envía el relayer— son operaciones de umbral
+**medio**; el alto (el de `set_options`) no cuenta. Si la cuenta tuviera el umbral bajo por encima
+del medio también se exige ese, porque la red valida la transacción contra el bajo. Si aun así la
+red rechaza una firma (`txBadAuth` / `opBadAuth`), el POST responde `502 UNAUTHORIZED_ADMIN`, no
+reintentable.
+
+## Base de datos (SQLite)
+
+La base guarda los **cupos** (`quota_windows`), las sales del seudónimo de IP (`daily_salts`), el
+**diario de tareas**, con la idempotencia (`jobs` y `job_attempts`), las **invitaciones**
+(`invites`), las llaves públicas del operador y los nonces de sus peticiones (`operator_keys`,
+`operator_nonces`), la **auditoría** (`audit_events`) y el **índice de eventos** (`event_sources`,
+`events`, `event_gaps`). El servidor la exige, ya migrada, al arrancar. Qué hay en cada tabla y
+cuánto dura: [inventario de datos](data-inventory.md).
+
+El relayer guarda su estado en un archivo de SQLite, con el módulo `node:sqlite` que trae Node 24:
+no hay addon nativo ni binario que se descargue al instalar. Ese módulo está en "release
+candidate" en Node 24, no estable; por eso la versión de Node va fijada y todo el acceso pasa por un
+solo archivo, `src/db/open.ts`.
+
+- **Durabilidad:** modo WAL con `synchronous=FULL` (fsync en cada commit). Lo confirmado sobrevive a
+  la muerte del proceso y a un corte de luz.
+- **Un sistema de archivos local.** WAL no funciona sobre NFS ni sobre carpetas compartidas; el
+  relayer lo comprueba al abrir y no arranca si SQLite no pudo activarlo.
+- **El archivo es del relayer.** Lleva una marca propia (`application_id`), y un archivo que no la
+  tenga —otra base de SQLite, o algo que no es una base— se rechaza sin tocarlo.
+- **Permisos:** la base, sus respaldos y la carpeta que el relayer crea quedan solo para el usuario
+  que lo corre (0600 y 0700).
+
+### Migraciones
+
+El esquema cambia solo con migraciones numeradas (`src/db/migrations/`), hacia adelante. Cada una
+corre en su propia transacción y deja su SHA-256 en la tabla `schema_migrations`.
+
+**El servidor no migra por su cuenta.** Al arrancar compara versión y checksums:
+
+| La base está… | Qué hace el servidor |
+|---|---|
+| al día | arranca |
+| vacía o atrasada | sale con código 1 y dice que hay que correr `raiz-relayer migrate` (con `MIGRATE_ON_START=true`, migra y arranca) |
+| más nueva que el código | sale con código 1: hay que arrancar la versión que la migró o restaurar un respaldo. No hay vuelta atrás automática |
+| con una migración que no coincide con la del código | sale con código 1 y no la toca |
+
+Antes de migrar una base que ya tenía un esquema anterior se guarda una instantánea al lado,
+`<base>.pre-migrate-v<versión>-<fecha>`, con su `.sha256`. Si esa instantánea no se puede escribir,
+no se migra. Las instantáneas no se borran solas.
+
+### Comandos
+
+```bash
+npm run cli -- migrate                 # en desarrollo (tsx)
+node dist/cli.js migrate               # compilado, y dentro de la imagen
+node dist/cli.js backup /ruta/relayer-2026-12-11.snapshot
+node dist/cli.js restore /ruta/relayer-2026-12-11.snapshot
+node dist/cli.js jobs list --state needs_review
+node dist/cli.js jobs settle 41 --applied --ledger 4365500
+node dist/cli.js audit verify --checkpoint 42:<hash>
+node dist/cli.js audit tail --limit 50
+```
+
+Estos leen `DATABASE_PATH` (o `--db <ruta>`) y nada más: no necesitan `RELAYER_ADMIN_SECRET` y
+ninguno toca la red. Salen con 0 si todo fue bien, con 1 si el comando falló (una línea
+`Error [CÓDIGO]: …`) y con 2 si el uso es incorrecto. Una opción que no va con el comando es uso
+incorrecto: no se acepta en silencio.
+
+Los de `invites` (`keygen`, `issue`, `list`, `revoke`) son de otra clase: corren en la máquina del
+operador, hablan con un relayer por HTTP y no abren ninguna base. Están en
+[Invitaciones](operations.md#invitaciones).
+
+- **`backup <archivo>`** escribe una instantánea consistente en un solo archivo y, al lado,
+  `<archivo>.sha256` (formato de `sha256sum`, se comprueba con `sha256sum -c`). Se puede correr
+  **con el relayer encendido**: trae lo confirmado hasta ese momento. Nunca sobrescribe.
+- **`restore <archivo>`** exige el `.sha256`. Sobre una copia de la instantánea comprueba el
+  checksum, la integridad de SQLite y que el archivo es del relayer; si es de una versión anterior
+  del esquema, la migra. Solo entonces sustituye la base, y **se niega si otra conexión la tiene
+  abierta**: hay que detener el relayer antes. Si la base que había tenía datos, queda guardada en
+  `<base>.pre-restore-<fecha>`. Si algo falla, la base queda como estaba.
+
+- **`jobs list`** muestra las tareas del [diario](operations.md#diario-de-tareas), las más recientes primero
+  (`--state <estado>`, `--limit <n>` —50 por defecto—, `--json`). De cada una, su estado, el código
+  de su error y sus sobres, con el hash y el número de secuencia. **No muestra** la entrada de la
+  operación, su `idempotency-key` ni el sobre firmado. Abre la base en solo lectura.
+- **`jobs settle <id>`** cierra a mano una tarea en revisión, después de comprobar su hash en un
+  explorador ([runbook](operations.md#runbook-una-tarea-en-revisión)): `--applied --ledger <n>` o
+  `--not-applied`. Solo actúa sobre tareas en `needs_review`. Se puede correr con el relayer
+  encendido. Si la tarea es el canje de una invitación, la invitación se cierra con ella, y la
+  decisión queda en la auditoría (`job.settled`); todo en una transacción.
+- **`audit verify`** recorre la cadena de [auditoría](operations.md#auditoría) y sale con 1 en la primera fila
+  alterada o que falte. Con `--checkpoint <n>:<hash>` la compara además con un punto de control
+  guardado fuera (el `audit.count` y el `audit.head` que publicó `/v1/health` en algún momento):
+  es lo que detecta una cadena recortada por el final o reescrita entera. Al terminar muestra el
+  punto de control de ese momento. Solo lectura.
+- **`audit tail`** muestra los últimos eventos (`--limit <n>` —20 por defecto—, `--json`). Solo
+  lectura.
+
+`jobs` y `audit` nunca crean ni migran una base: con una ruta mal escrita o un esquema atrasado,
+fallan y lo dicen.
+
+El checksum importa: SQLite no guarda uno por página, así que un byte cambiado dentro de un dato
+pasa su comprobación de integridad. Solo el SHA-256 lo detecta, y hay un test que lo demuestra.
+
+Es una herramienta local, no un servicio de respaldo: dónde se guardan las instantáneas, cada
+cuánto y cuántas se conservan lo decide quien opera el relayer.
+
+## Respaldo y restauración
+
+Con Compose, los comandos corren dentro del contenedor y lo que escriben va a `/data`.
+
+**Respaldar**, con el relayer encendido:
+
+```bash
+docker compose exec -T relayer node dist/cli.js backup /data/respaldo-2026-12-11.snapshot
+docker compose cp relayer:/data/respaldo-2026-12-11.snapshot .
+docker compose cp relayer:/data/respaldo-2026-12-11.snapshot.sha256 .
+sha256sum -c respaldo-2026-12-11.snapshot.sha256
+docker compose exec -T relayer rm /data/respaldo-2026-12-11.snapshot /data/respaldo-2026-12-11.snapshot.sha256
+```
+
+El archivo trae lo confirmado hasta ese momento. Hay que sacarlo de la máquina: un respaldo que
+se queda en el volumen se pierde con él. Lleva lo mismo que la base, también las sales y los
+seudónimos de ese día ([lo que eso implica](data-inventory.md#lo-que-esto-no-es)).
+
+**Restaurar** desde un archivo que está fuera del volumen:
+
+```bash
+docker compose stop relayer        # la restauración se niega mientras el relayer tenga la base abierta
+docker compose run --rm -T migrate sh -c 'cat > /data/respaldo-2026-12-11.snapshot' < respaldo-2026-12-11.snapshot
+docker compose run --rm -T migrate sh -c 'cat > /data/respaldo-2026-12-11.snapshot.sha256' < respaldo-2026-12-11.snapshot.sha256
+docker compose run --rm migrate node dist/cli.js restore /data/respaldo-2026-12-11.snapshot
+docker compose up -d
+curl -s http://127.0.0.1:8080/v1/health | jq '{ok, version, jobs, audit}'
+```
+
+Los dos `cat` meten el archivo en el volumen escrito por el usuario del contenedor.
+`docker compose cp` hacia el contenedor lo dejaría con dueño `root` y los permisos del respaldo,
+que son solo para su dueño: el relayer no podría leerlo. Se usa el servicio `migrate` porque tiene
+el volumen y no recibe el `.env`.
+
+`restore` comprueba el checksum y la integridad antes de tocar nada, migra la instantánea si es de
+un esquema anterior, y guarda la base que había en `/data/relayer.db.pre-restore-<fecha>`, con su
+`.sha256`. Cuando compruebes que todo está en su sitio, borra del volumen lo que ya no haga falta:
+la copia del respaldo y, más adelante, esa base anterior
+(`docker compose exec -T relayer rm /data/<archivo>`).
+
+Estos comandos, los de respaldar y los de restaurar, son los que corre el test de arranque en cada
+push, tal cual están escritos aquí: saca un respaldo, emite una invitación, restaura y comprueba
+que la base es la del respaldo. Un test compara este documento con lo que ejecuta.
+
+**Restaurar es volver atrás.** La cadena no vuelve con la base, así que después hay que mirar lo
+que pasó entre el respaldo y la restauración:
+
+- **Los cupos** vuelven a los de aquel momento.
+- **Las tareas** posteriores desaparecen del diario: un reintento con su `idempotency-key` ya no
+  encuentra la tarea y la operación se ejecuta otra vez.
+- **Las invitaciones emitidas después** dejan de existir (`404 INVITE_NOT_FOUND`): hay que emitir
+  otras. **Las canjeadas después vuelven a constar como libres**, aunque su credencial ya esté en
+  la cadena: quien conserve uno de esos códigos podría canjearlo para otra dirección. Hay que
+  revocar los lotes que estaban en circulación (`invites revoke --batch …`) y emitirlos de nuevo.
+- **La auditoría** es la de aquel momento: `audit verify --checkpoint` con un punto de control
+  posterior falla, que es justo lo que debe pasar con una cadena más corta.
+- **Un sobre que estaba en vuelo** al sacar el respaldo: al arrancar, el relayer le pregunta a la
+  red qué pasó con él; si la red ya no lo recuerda, la tarea queda
+  [en revisión](operations.md#runbook-una-tarea-en-revisión).
+- **El índice de eventos** retoma desde su cursor; si quedó más atrás de lo que conserva el RPC,
+  anota el [hueco](operations.md#huecos).
+
+## Actualización
+
+1. Lee las [notas de la versión](../README.md#notas-de-versión): variables que cambian y si trae migraciones.
+2. Comprueba la imagen nueva antes de usarla: [`docs/build.md`](build.md).
+3. Saca un [respaldo](#respaldo-y-restauración) y cópialo fuera.
+4. Pon en `.env` la imagen nueva, por su digest, y cambia de versión con el relayer parado:
+
+   ```bash
+   docker compose stop relayer     # termina lo que tiene en la cola, hasta 100 s
+   docker compose pull
+   docker compose up -d            # corre `migrate` con la imagen nueva y después arranca `relayer`
+   docker compose logs migrate     # qué migraciones aplicó
+   curl -s http://127.0.0.1:8080/v1/health | jq '{ok, version}'
+   docker compose exec -T relayer node dist/cli.js audit verify
+   ```
+
+Si hay migraciones, `migrate` guarda antes una instantánea en el volumen,
+`/data/relayer.db.pre-migrate-v<versión>-<fecha>`, con su `.sha256`.
+
+**Vuelta atrás.** Una base ya migrada no la abre la versión anterior: sale con código 1 y lo dice.
+Para volver hay que restaurar esa instantánea con la imagen anterior, y se pierde lo que pasara
+después de migrar (con las mismas consecuencias que cualquier restauración):
+
+```bash
+docker compose stop relayer
+# en .env, RELAYER_IMAGE vuelve a ser la imagen anterior
+docker compose run --rm migrate node dist/cli.js restore /data/relayer.db.pre-migrate-v<versión>-<fecha>
+docker compose up -d
+```
+
+Este paso de una imagen a otra, con una base en uso, **no se ha probado** en CI: el test de
+arranque parte siempre de una base vacía. Lo que sí tiene test es que una base de una versión
+anterior migra con sus filas y que una más nueva que el código se rechaza.
+
+**De la 0.3.1 a la 0.4.0** no hay nada que migrar: la 0.3.1 no tenía base y sus cupos vivían en
+memoria. Es una instalación nueva, con volumen. Lo que cambia para quien la opera y para la app
+está en las [notas de la versión](../README.md#notas-de-versión).
+
+Para cambiar una variable basta editar `.env` y correr `docker compose up -d`, que vuelve a crear
+el contenedor. `docker compose restart` **no** relee `.env`.
+
+## Rotación de la llave del operador
+
+Las llaves del operador firman la emisión y la revocación de invitaciones. Puede haber varias
+activas a la vez (hasta 32). Para cambiar una sin cortar a nadie:
+
+1. En la máquina del operador, crea la llave nueva: `node dist/cli.js invites keygen --out <archivo nuevo>`.
+2. Añade su entrada pública a `OPERATOR_KEYS` **dejando la anterior como `active`**, y aplica el
+   cambio (`docker compose up -d`). `curl -s http://127.0.0.1:8080/v1/health | jq .invites` debe
+   seguir diciendo `enabled: true`.
+3. El operador pasa a firmar con la nueva (`RAIZ_OPERATOR_KEY_ID` y `RAIZ_OPERATOR_SECRET_FILE`).
+4. Espera a que los códigos de la anterior se canjeen o venzan
+   (`invites list --issuer <id de la anterior> --status issued` vacío), o revócalos.
+5. Solo entonces marca la anterior como `"status": "retired"` y aplica el cambio.
+
+**Retirar una llave invalida sus códigos pendientes** (`410 INVITE_ISSUER_RETIRED`), y una llave
+retirada no vuelve: si `OPERATOR_KEYS` la trae otra vez como activa, o con otra clave pública bajo
+el mismo id, el relayer se niega a arrancar. Por eso el paso 5 va al final. No borres la entrada
+de una llave retirada: mientras siga ahí, el arranque comprueba que nadie la reactiva.
+
+Si la llave se filtró no hay que esperar a nada:
+[si la llave del operador se compromete](operations.md#si-la-llave-del-operador-se-compromete).
+
+## Detrás de un proxy: de dónde sale la IP del cliente
+
+Es configuración explícita: el cliente no elige su clave de IP.
+
+| `CLIENT_IP_SOURCE` | La IP del cliente es… | Para |
+|---|---|---|
+| `socket` (por defecto) | la dirección de la conexión. Las cabeceras se ignoran todas | un relayer que recibe a los clientes directamente |
+| `header` | el valor de la cabecera `CLIENT_IP_HEADER`, **solo** si la conexión viene de un proxy de `TRUSTED_PROXY_CIDRS`. Desde cualquier otra dirección la cabecera se ignora y vale la de la conexión | un relayer detrás de un proxy inverso |
+
+Con `header` hacen falta las otras dos variables, o el proceso no arranca. Si la cabecera trae
+varios valores vale el último, que es el que añadió el proxy; los anteriores los pudo escribir el
+cliente. Se admite un solo salto: con varios proxies encadenados, el más cercano al relayer tiene
+que escribir una cabecera de un solo valor con la IP del cliente.
+
+**Detrás de un proxy, el valor por defecto no sirve:** con `socket` todas las peticiones llegan con
+la dirección del proxy y comparten un único cupo. Pasa lo mismo si publicas el puerto de un
+contenedor a través de un NAT que no conserva el origen. El error contrario se avisa: si en modo `header`
+llega la cabecera desde una conexión que no está en `TRUSTED_PROXY_CIDRS`, el relayer la ignora y
+escribe un `warn` (una vez por proceso), porque lo más probable es que la lista esté mal.
+
+En Fly.io, `fly.toml` declara lo que se midió el 2026-12-08 en la app desplegada: fly-proxy llega a
+la máquina desde `172.16.0.0/12` y escribe `Fly-Client-IP`, pisando lo que mande el cliente.
+
+```toml
+CLIENT_IP_SOURCE = "header"
+CLIENT_IP_HEADER = "fly-client-ip"
+TRUSTED_PROXY_CIDRS = "172.16.0.0/12"
+```
+
+Antes de calcular nada la IP se normaliza: una IPv6 se agrupa por su /64 (si no, un solo cliente
+tendría 2^64 claves) y una IPv4 escrita como IPv6 (`::ffff:a.b.c.d`) es la misma clave que la IPv4.
+Una petición sin dirección reconocible cae siempre en la misma clave; nunca estrena una.
+
+**Con Compose y un proxy en la misma máquina** (sin probar): el relayer no ve llegar las
+peticiones desde `127.0.0.1`, sino desde la puerta de enlace de la red de Docker. Ese es el bloque
+que va en `TRUSTED_PROXY_CIDRS`:
+
+```bash
+docker network inspect raiz-relayer_default --format '{{ (index .IPAM.Config 0).Subnet }}'
+```
+
+Si el bloque está mal no se abre ningún hueco: el relayer ignora la cabecera, lo avisa en el log
+(«llegó la cabecera de IP…») y, mientras tanto, todos los clientes comparten cupo.
+
+## Sin Compose
+
+```bash
+docker build -t raiz-relayer .
+docker volume create raiz-relayer-data
+# 1) Migrar: la primera vez, y en cada actualización que traiga migraciones.
+docker run --rm -v raiz-relayer-data:/data raiz-relayer node dist/cli.js migrate
+# 2) Arrancar, con el mismo volumen.
+docker run --rm -p 8080:8080 -v raiz-relayer-data:/data -e NETWORK=testnet \
+  -e RELAYER_ADMIN_SECRET="$(stellar keys show raiz-admin-signer)" raiz-relayer
+```
+
+La base vive en `/data/relayer.db`. Usa un volumen con nombre, no una carpeta compartida de red: ver
+[Base de datos](#base-de-datos-sqlite). Sin el paso 1 el contenedor sale con código 1 y lo dice en
+el log.
+
+Para que alguien pueda obtener la credencial de residente hace falta además `OPERATOR_KEYS`, con
+la clave pública del operador ([Invitaciones](operations.md#invitaciones)). Sin ella el relayer arranca y todo
+lo demás funciona, pero no se emiten códigos y nadie puede canjear.
+
+## Fly.io
+
+> **Lo que sigue describe la app `raiz-relayer` de Fly, que corre la 0.3.1** contra los contratos
+> v1 y no usa base de datos. No despliegues la 0.4.0 en ella: desde que el estado va a SQLite hace
+> falta un volumen, que ese `fly.toml` todavía no declara. La 0.4.0 va a otra app, con volumen:
+> [más abajo](#la-040-en-flyio).
+
+Fly.io (región `iad` — Ashburn; `bog` y `mia` están deprecadas en Fly y no admiten máquinas nuevas — `fly.toml` incluido):
+
+```bash
+fly launch --no-deploy            # usa el fly.toml existente; no crees Postgres ni Redis
+fly secrets set NETWORK=testnet \
+  RELAYER_ADMIN_SECRET="$(stellar keys show raiz-admin-signer)"
+fly deploy --ha=false             # ← SIEMPRE con --ha=false
+```
+
+`raiz-admin-signer` es la identidad del firmante vigente de la cuenta admin (la cuenta sigue siendo
+la de `deployments.admin`). Si el secret no puede firmar por esa cuenta la máquina no arranca: mira
+`fly logs` (línea `fatal` con el motivo) y el [runbook de rotación](operations.md#runbook-rotación-de-la-clave-del-admin).
+
+**De la 0.3.0 a la 0.3.1** no cambia ninguna variable ni ningún secret: `fly deploy --ha=false` y
+comprobar en `/v1/health` que `version` es `"0.3.1"`, `ok` es `true` y `protocolVersion` es el de la
+red (30 en testnet desde noviembre de 2026).
+
+**Al pasar de la 0.2.0 a la 0.3.0** el secret `RELAYER_APP_KEY` deja de usarse. El orden importa:
+
+1. Despliega la 0.3.0 (`fly deploy --ha=false`) **sin tocar el secret** y comprueba `version: "0.3.0"`
+   en `/v1/health`. Mientras siga definido, el relayer lo ignora y escribe un `warn` en cada arranque.
+2. Solo cuando des la 0.3.0 por buena, bórralo: `fly secrets unset RELAYER_APP_KEY` (Fly reinicia la
+   máquina; en la 0.3.x los contadores viven en memoria y vuelven a cero).
+
+Al revés no: la 0.2.0 exige ese secret y no arranca sin él, así que borrarlo con ella en marcha —o
+volver a ella después de borrarlo— deja la máquina en crash-loop. Para una vuelta atrás hay que
+reponerlo con el **mismo valor** que llevan los APK publicados.
+
+Los cupos por IP se cambian sin tocar código, como cualquier otra variable (`[env]` de `fly.toml` o
+`fly secrets set FAUCET_PER_IP_DAILY=40`): ver [Límites y cupos](api.md#límites-y-cupos).
+
+**Por qué una sola máquina:** el relayer mantiene **una cola serializada por cuenta admin**. Hay una
+única cuenta admin y, por tanto, un único sequence number en la red. Con dos máquinas cada una
+lleva su propia cola y se pisan la secuencia: `txBadSeq` intermitentes, reintentos que no arreglan
+nada y cupos diarios duplicados (cada máquina lleva los suyos, en su propia base). `fly deploy` sin `--ha=false`
+crea dos máquinas por defecto. `fly.toml` fija `min_machines_running = 1`,
+`auto_stop_machines = "off"` y `kill_timeout = 120` para que el `SIGTERM` pueda drenar la cola.
+
+**Apagado ordenado:** ante `SIGTERM`, el proceso cierra el servidor HTTP y drena la cola con un
+**tope total de 100 s** para las dos fases (Fastify 5 espera a las respuestas en vuelo, y esas
+esperan a la cola, así que `app.close()` solo no bastaría como límite). Si al vencer quedan
+conexiones abiertas se cortan (`closeAllConnections`) antes de salir, siempre por debajo de los
+120 s de `kill_timeout`.
+
+**Health check del proxy:** `[[http_service.checks]]` apunta a **`/v1/live`** (proceso vivo, sin
+red), no a `/v1/health`. Si sondeara `/v1/health`, una caída de Stellar (503) haría que Fly
+sacara al relayer de servicio justo cuando la app necesita leer `ok:false` para desactivar el
+flujo admin. El `HEALTHCHECK` del Dockerfile sigue el mismo criterio.
+
+### La 0.4.0 en Fly.io
+
+**Sin probar.** La 0.4.0 no se ha desplegado en Fly: lo que sigue es lo que hace falta según la
+documentación de Fly y lo que exige el relayer, y hay que comprobarlo en una app nueva antes de
+darle tráfico.
+
+- **Volumen.** La base necesita uno, montado en `/data`:
+
+  ```toml
+  [mounts]
+    source = "raiz_relayer_data"
+    destination = "/data"
+  ```
+
+  Un volumen de Fly vive en un solo servidor y se monta en una sola máquina. Fly saca una
+  instantánea diaria y la conserva cinco días por defecto; su propia documentación dice que no sea
+  el único respaldo. El de `raiz-relayer backup` sigue haciendo falta.
+- **Una sola máquina.** `fly deploy --ha=false`, siempre. Con dos máquinas habría dos volúmenes y
+  dos bases que no se ven entre sí, además de la secuencia pisada.
+- **Migración al arrancar.** El `release_command` de Fly corre en una máquina temporal **sin
+  volúmenes**, así que no puede migrar la base. En Fly va `MIGRATE_ON_START = "true"` en `[env]`:
+  el relayer migra al arrancar, con su instantánea previa en el volumen.
+- **El dueño del volumen.** La imagen corre como el usuario `node`. No está comprobado que un
+  volumen recién creado en Fly le deje escribir en `/data`: es lo primero que hay que mirar en
+  `fly logs` al arrancar la app nueva. Si no puede abrir la base, el relayer sale con código 1 y
+  lo dice.
+- **`OPERATOR_KEYS`** puede ir en `[env]`, entre comillas simples: son claves públicas.
+- **La IP del cliente**, el `kill_timeout` y el sondeo de `/v1/live` son los del `fly.toml` de
+  este repositorio.

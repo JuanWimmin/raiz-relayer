@@ -29,19 +29,26 @@ jobs:
       # Puerta: ninguna vulnerabilidad alta o crítica en las dependencias de producción.
       - run: npm audit --omit=dev --audit-level=high
       - run: npm run typecheck
-      # Tests con cobertura (umbral del 90 % en src/db, ver vitest.config.ts) y reporte JUnit.
+      # Tests con cobertura (umbrales del 90 %, ver vitest.config.ts) y reporte JUnit.
       - run: npm run test:ci
+      # Cada afirmación del modelo de amenazas (docs/threat-model.md) tiene que tener
+      # un test con nombre que pase, y ninguno saltado. El resumen queda en el run.
+      - name: Informe de afirmaciones
+        run: npm run claims
 
-      - name: Guardar el reporte de tests y la cobertura
+      - name: Guardar el reporte de tests, el informe de afirmaciones y la cobertura
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reportes-de-tests
           path: |
             reports/junit.xml
+            reports/claims-report.json
             coverage/coverage-summary.json
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 90
+          # Si se repite un job que falló, lo que subió antes se sustituye.
+          overwrite: true
 
   docker:
     name: docker build

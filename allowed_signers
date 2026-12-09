@@ -1,0 +1,12 @@
+# Llaves SSH que firman las versiones de raiz-relayer (los tags vX.Y.Z).
+#
+# Lo leen `git verify-tag` y scripts/verify-tag.sh, siempre de la rama principal:
+# un tag no puede traer consigo la llave que lo da por bueno.
+#
+# Una línea por llave, con el formato de ssh-keygen (ALLOWED SIGNERS):
+#
+#   <quién, sin espacios> namespaces="git" ssh-ed25519 AAAA…
+#
+# Solo claves PÚBLICAS. Mientras no haya ninguna, ningún tag pasa la comprobación
+# y no se publica ninguna versión. Cómo se crea la llave y cómo se comprueba un
+# tag: docs/build.md.

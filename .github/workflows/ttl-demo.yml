@@ -2,7 +2,7 @@
 # config/deployments.testnet.json), sin la clave del admin: RestoreFootprint y
 # ExtendFootprintTTL los puede enviar cualquier cuenta. Con "aplicar", el job
 # crea una cuenta desechable, la fondea con friendbot y firma con ella.
-# Ver scripts/ttl-demo.ts y el runbook del README.
+# Ver scripts/ttl-demo.ts y el runbook de docs/operations.md.
 #
 # Solo a mano. El workflow `sonda` avisa a diario si a algo le quedan menos de
 # 7 días; este es el remedio.

@@ -1,17 +1,29 @@
 # Publicación de una versión: al empujar un tag `v*`.
 #
-#  1. `image`: construye la imagen del commit etiquetado y la publica en GHCR
+#  1. `tag`: el tag tiene la forma debida, es la versión de package.json, lo
+#     firma una llave de `allowed_signers` (el de la rama principal) y su commit
+#     está en la rama principal. Es scripts/verify-tag.sh, el mismo que corre
+#     quien recibe la versión.
+#  2. `test`: los tests del commit etiquetado y el informe de afirmaciones.
+#  3. `image`: construye la imagen y la publica en GHCR
 #     (ghcr.io/<dueño>/raiz-relayer:<versión>) con procedencia y SBOM de
 #     BuildKit, y genera la atestación de procedencia firmada (Sigstore), que
 #     queda en el registro junto a la imagen. Lo que identifica a la imagen es
-#     su digest, no el tag: el digest sale en el resumen del run.
-#        gh attestation verify oci://ghcr.io/<dueño>/raiz-relayer@sha256:… --repo <dueño>/raiz-relayer
-#  2. `e2e`: el canje real contra testnet (`testnet-e2e`) con ESA imagen, traída
+#     su digest, no el tag.
+#  4. `e2e`: el canje real contra testnet (`testnet-e2e`) con ESA imagen, traída
 #     por su digest.
+#  5. `draft`: un Release EN BORRADOR con el informe de afirmaciones, el JUnit,
+#     el SBOM, el digest de la imagen, compose.yaml, la evidencia del canje y
+#     los checksums. Lo publica una persona.
 #
 # El tag tiene que ser el de la versión de package.json: `v0.4.0`, o un ensayo
 # `v0.4.0-rc.1`. No hay tag `latest`: una imagen se pide por su versión o, mejor,
 # por su digest.
+#
+# La firma del tag no es una barrera contra quien puede empujar tags a este
+# repositorio: un tag trae su propia copia de este archivo. Evita publicar por
+# descuido un tag sin firmar o firmado con otra llave, y deja a quien recibe la
+# versión una comprobación que puede repetir sin GitHub (docs/build.md).
 name: release
 
 on:
@@ -26,8 +38,85 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  tag:
+    name: el tag está firmado y es el de la versión
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.verify.outputs.tag }}
+      commit: ${{ steps.verify.outputs.commit }}
+      prerelease: ${{ steps.verify.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # El checkout de un tag puede dejarlo apuntando al commit, sin el objeto del
+      # tag: aquí se trae el objeto, que es donde va la firma, y la rama principal.
+      - name: Traer el tag con su firma y la rama principal
+        env:
+          MAIN: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git fetch --force --no-tags origin \
+            "+refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}" \
+            "+refs/heads/${MAIN}:refs/remotes/origin/${MAIN}"
+
+      - name: Comprobar el tag
+        id: verify
+        env:
+          MAIN: ${{ github.event.repository.default_branch }}
+        run: bash scripts/verify-tag.sh "$GITHUB_REF_NAME" "origin/${MAIN}"
+
+      # Los demás jobs trabajan sobre el commit de esta pasada (GITHUB_SHA). Si el
+      # tag ya no apunta ahí, alguien lo movió después de empujarlo: no se publica.
+      - name: El commit comprobado es el de esta pasada
+        env:
+          COMMIT: ${{ steps.verify.outputs.commit }}
+        run: |
+          if [ "$COMMIT" != "$GITHUB_SHA" ]; then
+            echo "::error::El tag $GITHUB_REF_NAME apunta a $COMMIT y esta pasada es de $GITHUB_SHA: el tag se movió después de empujarlo"
+            exit 1
+          fi
+
+  test:
+    name: tests e informe de afirmaciones del commit etiquetado
+    needs: tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm run typecheck
+      - run: npm run test:ci
+      - name: Informe de afirmaciones
+        run: npm run claims
+
+      - name: Guardar el JUnit y el informe de afirmaciones
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: informe
+          path: |
+            reports/junit.xml
+            reports/claims-report.json
+          if-no-files-found: error
+          retention-days: 90
+          # Si se repite un job que falló, lo que subió antes se sustituye.
+          overwrite: true
+
   image:
     name: imagen en GHCR, con procedencia y SBOM
+    needs: [tag, test]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -43,23 +132,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: El tag es el de la versión de package.json
-        id: version
-        run: |
-          set -euo pipefail
-          if ! printf '%s' "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'; then
-            echo "::error::El tag $GITHUB_REF_NAME no tiene la forma vX.Y.Z ni vX.Y.Z-rc.N"
-            exit 1
-          fi
-          tag="${GITHUB_REF_NAME#v}"
-          version="$(jq -r .version package.json)"
-          if [ "${tag%%-rc.*}" != "$version" ]; then
-            echo "::error::El tag $GITHUB_REF_NAME no corresponde a la versión $version de package.json"
-            exit 1
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          # GHCR solo admite minúsculas en el nombre.
-          echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Nombre de la imagen
+        id: name
+        # GHCR solo admite minúsculas en el nombre.
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -76,28 +152,28 @@ jobs:
         with:
           context: .
           push: true
-          tags: ${{ steps.version.outputs.name }}:${{ steps.version.outputs.tag }}
+          tags: ${{ steps.name.outputs.name }}:${{ needs.tag.outputs.tag }}
           build-args: |
             SOURCE=${{ github.server_url }}/${{ github.repository }}
-            REVISION=${{ github.sha }}
-            VERSION=${{ steps.version.outputs.tag }}
+            REVISION=${{ needs.tag.outputs.commit }}
+            VERSION=${{ needs.tag.outputs.tag }}
           provenance: mode=max
           sbom: true
 
       - name: Atestación de procedencia
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-name: ${{ steps.version.outputs.name }}
+          subject-name: ${{ steps.name.outputs.name }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
           # Los registros de almacenamiento son solo para repositorios de una organización.
           create-storage-record: false
 
-      - name: Imagen publicada
+      - name: Imagen publicada, su digest y su SBOM
         id: published
         env:
-          NAME: ${{ steps.version.outputs.name }}
-          TAG: ${{ steps.version.outputs.tag }}
+          NAME: ${{ steps.name.outputs.name }}
+          TAG: ${{ needs.tag.outputs.tag }}
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           set -euo pipefail
@@ -105,18 +181,48 @@ jobs:
             echo "::error::La construcción no devolvió el digest de la imagen"
             exit 1
           fi
-          echo "image=$NAME@$DIGEST" >> "$GITHUB_OUTPUT"
+          image="$NAME@$DIGEST"
+          out="$RUNNER_TEMP/release"
+          mkdir -p "$out"
+          echo "$image" > "$out/image-digest.txt"
+
+          # El SBOM que BuildKit dejó en el registro junto a la imagen, como archivo.
+          is_spdx() { jq -e '(.spdxVersion // "") | startswith("SPDX-")' "$1" > /dev/null 2>&1; }
+          docker buildx imagetools inspect "$image" --format '{{ json .SBOM.SPDX }}' > "$out/sbom.spdx.json" || true
+          if ! is_spdx "$out/sbom.spdx.json"; then
+            docker buildx imagetools inspect "$image" --format '{{ json (index .SBOM "linux/amd64").SPDX }}' > "$out/sbom.spdx.json"
+          fi
+          if ! is_spdx "$out/sbom.spdx.json" || ! jq -e '(.packages | length) > 0' "$out/sbom.spdx.json" > /dev/null; then
+            echo "::error::No se pudo leer del registro el SBOM de $image"
+            exit 1
+          fi
+
+          echo "image=$image" >> "$GITHUB_OUTPUT"
           {
             echo "### Imagen publicada"
             echo
             echo "\`$NAME:$TAG\`"
             echo
-            echo "Digest: \`$NAME@$DIGEST\`"
+            echo "Digest: \`$image\`"
             echo
             echo "Para comprobar su procedencia:"
             echo
-            echo "\`gh attestation verify oci://$NAME@$DIGEST --repo $GITHUB_REPOSITORY\`"
+            echo "\`gh attestation verify oci://$image --repo $GITHUB_REPOSITORY\`"
+            echo
+            echo "SBOM: $(jq '.packages | length' "$out/sbom.spdx.json") paquetes ($(jq -r .spdxVersion "$out/sbom.spdx.json"))."
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Guardar el digest y el SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: imagen
+          path: |
+            ${{ runner.temp }}/release/image-digest.txt
+            ${{ runner.temp }}/release/sbom.spdx.json
+          if-no-files-found: error
+          retention-days: 90
+          # Si se repite un job que falló, lo que subió antes se sustituye.
+          overwrite: true
 
   e2e:
     name: canje real con la imagen publicada
@@ -129,3 +235,76 @@ jobs:
       image: ${{ needs.image.outputs.image }}
     secrets:
       RELAYER_ADMIN_SECRET: ${{ secrets.RELAYER_ADMIN_SECRET }}
+
+  draft:
+    name: Release en borrador, con su evidencia
+    needs: [tag, test, image, e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # crear el Release en borrador
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Traer el JUnit y el informe de afirmaciones
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: informe
+          path: ${{ runner.temp }}/release
+
+      - name: Traer el digest y el SBOM
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: imagen
+          path: ${{ runner.temp }}/release
+
+      - name: Traer la evidencia del canje
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: e1-redeem
+          path: ${{ runner.temp }}/release
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+
+      # Todo lo que se adjunta tiene que estar y tiene que hablar de lo mismo: el
+      # informe, de este commit y de ese JUnit; el canje, de esta imagen. Si no
+      # cuadra, no hay Release. Escribe SHA256SUMS y las notas.
+      - name: Reunir y comprobar los adjuntos
+        env:
+          IMAGE: ${{ needs.image.outputs.image }}
+          COMMIT: ${{ needs.tag.outputs.commit }}
+        run: |
+          set -euo pipefail
+          node scripts/release-assets.mjs --dir "$RUNNER_TEMP/release" --tag "$GITHUB_REF_NAME" \
+            --commit "$COMMIT" --image "$IMAGE" --notes "$RUNNER_TEMP/notas.md"
+          cat "$RUNNER_TEMP/notas.md" >> "$GITHUB_STEP_SUMMARY"
+
+      # Un borrador anterior de este mismo tag (una pasada repetida) se sustituye.
+      # Un Release ya publicado no se toca.
+      - name: Crear el Release en borrador
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.tag.outputs.tag }}
+          PRERELEASE: ${{ needs.tag.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release"
+          gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\") | \"\(.id) \(.draft)\"" > "$RUNNER_TEMP/existentes.txt"
+          while read -r id draft; do
+            if [ "$draft" != "true" ]; then
+              echo "::error::Ya hay un Release publicado para $GITHUB_REF_NAME: no se toca"
+              exit 1
+            fi
+            gh api -X DELETE "repos/$GH_REPO/releases/$id"
+          done < "$RUNNER_TEMP/existentes.txt"
+
+          flags=(--draft --verify-tag --title "raiz-relayer $TAG" --notes-file "$RUNNER_TEMP/notas.md")
+          if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" \
+            claims-report.json junit.xml sbom.spdx.json image-digest.txt compose.yaml e1-redeem.json SHA256SUMS
+          echo "Release en borrador creado. Lo publica una persona: $GITHUB_SERVER_URL/$GH_REPO/releases" >> "$GITHUB_STEP_SUMMARY"

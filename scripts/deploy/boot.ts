@@ -3,7 +3,7 @@
  * Sin secretos: la cuenta firmante se crea aquí, vale para esta pasada y no
  * guarda nada.
  *
- * Tres pasos, con `docker compose` entre uno y otro:
+ * Cuatro pasos, con `docker compose` entre uno y otro:
  *
  *   prepare   crea una cuenta de un solo uso y la fondea con friendbot, la pone
  *             como admin en un archivo de despliegue de CI, crea una llave de
@@ -18,11 +18,16 @@
  *   recheck   el proceso es otro y el estado sigue ahí: la invitación, la
  *             cadena de auditoría, las fuentes del índice y el esquema. Y se
  *             saca un respaldo con el relayer encendido.
+ *   restore   respalda y restaura con los comandos de docs/deployment.md, tal
+ *             cual están escritos ahí: saca el respaldo del volumen, emite otra
+ *             invitación, restaura, y comprueba que la base es la del respaldo
+ *             (lo de antes sigue, lo de después ya no está) y que la que había
+ *             quedó guardada.
  *
  * Lo que se guarda entre pasos (`state.json`) y la evidencia
  * (`compose-boot.json`) no llevan ninguna clave secreta.
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Keypair } from "@stellar/stellar-sdk";
 import { MIGRATIONS } from "../../src/db/migrations/index.js";
@@ -42,6 +47,7 @@ import {
   packageVersion,
   parseJsonLines,
   relayerEnvFile,
+  shell,
   waitFor,
   writeNewFile,
 } from "./common.js";
@@ -51,6 +57,30 @@ export const BOOT_TERRITORY = `c1${"0".repeat(62)}`;
 export const BOOT_OPERATOR_KEY_ID = "op-ci";
 /** Dónde monta el archivo de despliegue de CI .github/compose.boot.yaml. */
 export const BOOT_DEPLOYMENTS_FILE = "deployments.ci.json";
+/** El respaldo que saca y restaura la fase `restore`. Queda junto a compose.yaml y se borra al terminar. */
+export const BOOT_BACKUP_FILE = "respaldo-compose-boot.snapshot";
+
+/**
+ * Respaldar y restaurar con Compose: los comandos de docs/deployment.md
+ * § Respaldo y restauración, línea por línea. `test/deploy/boot.test.ts`
+ * comprueba que el documento trae exactamente estos, así que lo que corre el
+ * test de arranque es lo que alguien copiaría de ahí.
+ */
+export const backupCommands = (file: string): string[] => [
+  `docker compose exec -T relayer node dist/cli.js backup /data/${file}`,
+  `docker compose cp relayer:/data/${file} .`,
+  `docker compose cp relayer:/data/${file}.sha256 .`,
+  `sha256sum -c ${file}.sha256`,
+  `docker compose exec -T relayer rm /data/${file} /data/${file}.sha256`,
+];
+
+export const restoreCommands = (file: string): string[] => [
+  "docker compose stop relayer",
+  `docker compose run --rm -T migrate sh -c 'cat > /data/${file}' < ${file}`,
+  `docker compose run --rm -T migrate sh -c 'cat > /data/${file}.sha256' < ${file}.sha256`,
+  `docker compose run --rm migrate node dist/cli.js restore /data/${file}`,
+  "docker compose up -d",
+];
 
 export interface BootSettings {
   /** Carpeta de trabajo, fuera del repositorio (BOOT_DIR). */
@@ -122,7 +152,8 @@ interface BootState {
   before?: Snapshot;
 }
 
-type Phase = "prepare" | "check" | "recheck";
+export const PHASES = ["prepare", "check", "recheck", "restore"] as const;
+export type Phase = (typeof PHASES)[number];
 
 const statePath = (settings: BootSettings): string => join(settings.dir, "state.json");
 const evidencePath = (settings: BootSettings): string => join(settings.dir, "compose-boot.json");
@@ -551,6 +582,134 @@ export async function recheck(settings: BootSettings, checks: Checklist): Promis
   };
 }
 
+/* ── restore ───────────────────────────────────────────────────────────────── */
+
+/** Corre los comandos uno tras otro y se detiene en el primero que falla. Devuelve lo que imprimieron. */
+function runDocumented(checks: Checklist, name: string, commands: readonly string[]): string {
+  const outputs: string[] = [];
+  for (const command of commands) {
+    const run = shell(command);
+    if (run.code !== 0) {
+      checks.expect(name, false, `«${command}» salió con código ${run.code}: ${(run.stderr.trim() || run.stdout.trim()).slice(-400)}`);
+    }
+    outputs.push(run.stdout);
+  }
+  checks.expect(name, true, `${commands.length} comandos de docs/deployment.md, todos con código 0`);
+  return outputs.join("\n");
+}
+
+export async function restore(settings: BootSettings, checks: Checklist): Promise<Record<string, unknown>> {
+  const state = readState(settings);
+  const before = state.before;
+  if (before === undefined) throw new Error("state.json no trae lo que dejó `check`: corre antes ese paso.");
+  if (!settings.useDocker) throw new Error("La fase `restore` corre los comandos de Docker Compose de la documentación: no hay forma de hacerla sin Docker.");
+  const file = BOOT_BACKUP_FILE;
+
+  try {
+    /* Cómo está la base cuando se saca el respaldo. Nadie más le escribe: el índice avanza, la auditoría no. */
+    const atBackup = await healthWhenOk(settings);
+    const count = at(atBackup, "audit.count");
+    const head = at(atBackup, "audit.head");
+    const indexAtBackup = await indexBeyond(settings, "el índice de eventos tiene cursor", null);
+    if (typeof count !== "number" || typeof head !== "string") throw new Error("/v1/health no trae la auditoría: no hay con qué comparar después de restaurar.");
+
+    runDocumented(checks, "respaldo: con los comandos de la documentación, y el checksum cuadra fuera del volumen", backupCommands(file));
+
+    /* Algo que pasa después del respaldo y que la restauración tiene que deshacer. */
+    const later = await issueInvites(access(settings, state), state.territoryId, 1);
+    const afterIssue = await healthWhenOk(settings);
+    const laterCount = at(afterIssue, "audit.count");
+    const laterHead = at(afterIssue, "audit.head");
+    checks.expect(
+      "después del respaldo: otra invitación, y la auditoría crece",
+      typeof laterCount === "number" && laterCount > count && typeof laterHead === "string" && laterHead !== head,
+      `lote ${later.batchId}; audit.count: ${count} en el respaldo, ${String(laterCount)} ahora`,
+    );
+
+    const stoppedAt = Date.now();
+    const output = runDocumented(checks, "restauración: con los comandos de la documentación", restoreCommands(file));
+    const kept = /la base anterior quedó guardada en (\/data\/relayer\.db\.pre-restore-\S+)/.exec(output);
+    checks.expect(
+      "restauración: `restore` dice qué restauró y dónde guardó la base que había",
+      output.includes("Base restaurada en /data/relayer.db") && kept !== null,
+      kept !== null ? `Base restaurada en /data/relayer.db; la anterior, en ${kept[1]}` : `no lo dijo: ${output.trim().slice(-300)}`,
+    );
+
+    const startedAt = await waitFor(
+      "el relayer vuelve a contestar, y es un proceso nuevo",
+      async () => {
+        const start = await processStart(settings);
+        return start !== undefined && start >= stoppedAt - 2_000 ? start : undefined;
+      },
+      { timeoutMs: 240_000, everyMs: 3_000 },
+    );
+    checks.expect("restauración: el relayer arranca con la base restaurada", true, `nació ${Math.round((startedAt - stoppedAt) / 1_000)} s después de pararlo`);
+
+    const health = await healthWhenOk(settings);
+    expectHealth(checks, health, state);
+    checks.expect(
+      "restauración: la auditoría es la del respaldo",
+      at(health, "audit.count") === count && at(health, "audit.head") === head,
+      `audit.count: ${String(at(health, "audit.count"))} (en el respaldo ${count}; antes de restaurar ${String(laterCount)}); la cabeza ${at(health, "audit.head") === head ? "es la misma" : "es otra"}`,
+    );
+
+    const listed = await listBatch(access(settings, state), before.batchId);
+    const invite = listed[0];
+    checks.expect(
+      "restauración: la invitación de antes del respaldo sigue ahí",
+      listed.length === 1 && invite?.id === before.inviteId && invite.status === "issued",
+      `lote ${before.batchId}: ${listed.length} invitación, id ${String(invite?.id)}, estado ${String(invite?.status)}`,
+    );
+    const gone = await listBatch(access(settings, state), later.batchId);
+    checks.expect("restauración: la invitación emitida después del respaldo ya no está", gone.length === 0, `lote ${later.batchId}: ${gone.length} invitaciones`);
+
+    const verify = docker(["compose", "exec", "-T", "relayer", "node", "dist/cli.js", "audit", "verify", "--checkpoint", `${count}:${head}`]);
+    checks.expect(
+      "restauración: el punto de control del respaldo sigue en la cadena de auditoría",
+      verify.code === 0 && verify.stdout.includes("sigue en la cadena"),
+      verify.code === 0 ? `audit verify --checkpoint ${count}:${head}: íntegra` : `audit verify salió con código ${verify.code}: ${verify.stderr.trim().slice(0, 300)}`,
+    );
+    const verifyLater = docker(["compose", "exec", "-T", "relayer", "node", "dist/cli.js", "audit", "verify", "--checkpoint", `${String(laterCount)}:${String(laterHead)}`]);
+    checks.expect(
+      "restauración: un punto de control posterior al respaldo ya no cuadra, y se dice",
+      verifyLater.code === 1 && verifyLater.stderr.includes("NO cuadra con el punto de control"),
+      `audit verify --checkpoint ${String(laterCount)}:… salió con código ${verifyLater.code}: ${verifyLater.stderr.trim().split("\n")[0]?.slice(0, 200) ?? ""}`,
+    );
+
+    const files = dockerOk(["compose", "exec", "-T", "relayer", "ls", "/data"]).split("\n").map((name) => name.trim());
+    const saved = kept?.[1]?.replace("/data/", "") ?? "";
+    checks.expect(
+      "restauración: la base que había queda guardada en el volumen, con su checksum",
+      saved !== "" && files.includes(saved) && files.includes(`${saved}.sha256`),
+      `en /data: ${files.filter((name) => name.includes("pre-restore")).join(", ") || "(ninguna copia pre-restore)"}`,
+    );
+
+    const readyLines = expectLog(checks, settings, before.databaseReadyLines + 2);
+
+    const index = await indexBeyond(settings, "el cursor del índice avanza después de restaurar", indexAtBackup.throughLedger);
+    const same = before.sources.every((was) => index.sources.some((now) => now.kind === was.kind && now.contractId === was.contractId && now.startLedger === was.startLedger));
+    checks.expect(
+      "restauración: el índice retoma desde su cursor, con las mismas fuentes",
+      same && index.sources.length === before.sources.length && index.throughLedger > indexAtBackup.throughLedger,
+      `throughLedger: ${indexAtBackup.throughLedger} al respaldar, ${index.throughLedger} ahora`,
+    );
+
+    return {
+      backup: { file, audit: { count, head } },
+      afterBackup: { batchId: later.batchId, audit: { count: laterCount } },
+      restartedAfterSeconds: Math.round((startedAt - stoppedAt) / 1_000),
+      replacedDatabase: kept?.[1] ?? null,
+      audit: { count: at(health, "audit.count"), head: at(health, "audit.head") },
+      index: { throughLedger: index.throughLedger },
+      databaseReadyLines: readyLines,
+    };
+  } finally {
+    /* La copia del respaldo que quedó junto a compose.yaml: es la base de una pasada de CI y no se guarda. */
+    rmSync(file, { force: true });
+    rmSync(`${file}.sha256`, { force: true });
+  }
+}
+
 /** La evidencia, en Markdown: es lo que se ve en la página del run. */
 export function summaryMarkdown(settings: BootSettings): string {
   let evidence: Record<string, unknown>;
@@ -565,7 +724,7 @@ export function summaryMarkdown(settings: BootSettings): string {
     `Imagen \`${String(evidence.image)}\`, relayer ${String(evidence.relayerVersion)}, esquema ${String(evidence.schemaVersion)}, commit \`${String(evidence.commit)}\`.`,
     "",
   ];
-  for (const phase of ["prepare", "check", "recheck"] as const) {
+  for (const phase of PHASES) {
     const report = at(evidence, `phases.${phase}`);
     if (!isRecord(report)) {
       lines.push(`**${phase}**: no corrió`, "");
@@ -589,7 +748,8 @@ export async function runPhase(phase: Phase, settings: BootSettings): Promise<nu
     console.log(`compose-boot ${phase}`);
     if (phase === "prepare") await prepare(settings, checks);
     else if (phase === "check") values = await check(settings, checks);
-    else values = await recheck(settings, checks);
+    else if (phase === "recheck") values = await recheck(settings, checks);
+    else values = await restore(settings, checks);
     console.log(`compose-boot ${phase}: ${checks.results.length} comprobaciones, todas bien`);
     return 0;
   } catch (e) {

@@ -2,7 +2,7 @@
 
 Estas notas son para quien reemplace, en `Protocolo_Raiz/android`, las llamadas que hoy firman con
 `walletManager.demoAdminKeyPair()` por llamadas HTTP a `raiz-relayer`. El contrato completo de
-endpoints está en el [README](../README.md); aquí solo va lo que afecta al código Kotlin.
+endpoints está en [`docs/api.md`](api.md); aquí solo va lo que afecta al código Kotlin.
 
 ## 1. Cliente HTTP (`data/relayer/RelayerClient.kt`, Ktor)
 
