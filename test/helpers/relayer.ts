@@ -144,6 +144,7 @@ export async function bootRelayer(file: string, chain: FakeChain, opts: BootOpti
   ensureSchemaReady(db, { migrateOnStart: true });
   const state = sqliteState(db);
   runMaintenance(state, Date.now());
+  state.operatorKeys.sync(config.operatorKeys);
   const recovery = recoverAtStartup(state.journal, logger);
   const network = connect(chain);
   const service = realService(config, logger, network.rpc, { journal: state.journal, horizon: network.horizon });
@@ -173,14 +174,33 @@ export async function bootRelayer(file: string, chain: FakeChain, opts: BootOpti
 
 export const CLIENT = fromIp("203.0.113.10");
 
-/** POST /v1/mint-resident con llave de idempotencia. No espera: devuelve la promesa. */
-export function mint(relayer: Relayer, key: string | undefined, address: string): Promise<LightMyRequestResponse> {
+let amounts = 1_000_000;
+/** Un monto distinto cada vez, como texto decimal: dos depósitos con montos distintos son dos cuerpos distintos. */
+export const freshAmount = (): string => String((amounts += 1));
+
+/**
+ * POST /v1/vault/deposit con llave de idempotencia. No espera: devuelve la
+ * promesa. Es la operación de ejemplo de los tests del diario: una llamada a un
+ * contrato (simular, firmar, enviar) sin lecturas previas, así que cada vez que
+ * la red ve pedir la cuenta es porque se va a construir un sobre.
+ */
+export function deposit(relayer: Relayer, key: string | undefined, amountStroops: string): Promise<LightMyRequestResponse> {
   return relayer.app.inject({
     method: "POST",
-    url: "/v1/mint-resident",
+    url: "/v1/vault/deposit",
     headers: key === undefined ? CLIENT : { ...CLIENT, "idempotency-key": key },
-    payload: { address, barrioId: BARRIO },
+    payload: { barrioId: BARRIO, amountStroops },
   });
+}
+
+/** POST /v1/invites/redeem. No espera: devuelve la promesa. */
+export function redeem(
+  relayer: Relayer,
+  code: string,
+  address: string,
+  headers: Record<string, string> = CLIENT,
+): Promise<LightMyRequestResponse> {
+  return relayer.app.inject({ method: "POST", url: "/v1/invites/redeem", headers, payload: { code, address } });
 }
 
 /** POST /v1/faucet con llave de idempotencia. */

@@ -7,10 +7,14 @@
  * que genera el propio Fastify (404, 413, JSON malformado) y el plugin de
  * rate-limit por IP.
  *
- * No hay autenticación: desde la 0.3.0 el relayer es un servicio público de
- * testnet y los POST no piden API key (la cabecera `x-raiz-app-key` que aún
- * envían los APK antiguos se ignora). Lo que acota el abuso son los cupos:
- * por IP y minuto (plugin), por IP y día, por address y globales por día.
+ * Las rutas públicas no llevan autenticación: desde la 0.3.0 el relayer es un
+ * servicio público de testnet y los POST no piden API key (la cabecera
+ * `x-raiz-app-key` que aún envían los APK antiguos se ignora). Lo que acota el
+ * abuso son los cupos: por IP y minuto (plugin), por IP y día, por address y
+ * globales por día. Dos cosas ya no son públicas desde la 0.4.0: la credencial
+ * de residente, que solo se emite al canjear un código de invitación
+ * (src/routes/invites.ts), y las rutas del operador, que van firmadas
+ * (src/routes/operator.ts).
  *
  * La IP del cliente no se guarda ni se escribe en un log. De dónde sale lo
  * decide la configuración (src/clientIp.ts) y lo único que se usa de ella es su
@@ -40,6 +44,8 @@
  *    vuelve a ejecutar;
  *  - no se pudo determinar qué pasó (`needs_review`): TX_OUTCOME_UNKNOWN, y la
  *    llave no se libera hasta que la cierre quien opera.
+ * En el canje de una invitación la llave no la manda el cliente: es el par
+ * (invitación, dirección), y la pone la ruta (`RelayOptions.idempotencyKey`).
  */
 import Fastify, {
   type FastifyBaseLogger,
@@ -55,10 +61,13 @@ import { InFlightRequests, hashBody, idempotencyMismatch } from "./idempotency.j
 import { type Job, type TaskJournal, encodePayload, fromStoredError, inFlightError } from "./journal/store.js";
 import type { Logger } from "./logger.js";
 import { ClientPseudonyms } from "./pseudonym.js";
+import { OperatorAuth, operatorAudience } from "./operator/auth.js";
 import { makeLimits, RateLimiter, type LimitHandle, type Limits } from "./rateLimit.js";
 import { registerFaucetRoute } from "./routes/faucet.js";
 import { registerHealthRoute } from "./routes/health.js";
+import { registerInviteRoutes } from "./routes/invites.js";
 import { registerMintResidentRoute } from "./routes/mintResident.js";
+import { registerOperatorRoutes } from "./routes/operator.js";
 import { registerRegisterMerchantRoute } from "./routes/registerMerchant.js";
 import { registerVaultRoutes } from "./routes/vault.js";
 import { memoryState, type RelayerState } from "./state.js";
@@ -110,6 +119,19 @@ export interface RelayOptions<T> {
   limits: LimitHandle[];
   /** Llamada al servicio con los hooks ya montados. */
   run: (hooks: ServiceHooks) => Promise<T>;
+  /**
+   * Llave de idempotencia que pone la propia ruta. Con ella la cabecera
+   * `idempotency-key` no se lee, y la huella de la petición sale de `payload` y
+   * no del cuerpo: es para una ruta cuyo cuerpo trae algo que no debe dejar
+   * rastro (el canje, que recibe el código de invitación).
+   */
+  idempotencyKey?: string | undefined;
+  /**
+   * Corre dentro de la unidad que consume los cupos y registra la tarea, justo
+   * después de registrarla. Lo que escriba queda o no queda junto con ella, y
+   * si lanza no queda nada: ni tarea ni cupo consumido.
+   */
+  onAccepted?: ((jobId: number) => void) | undefined;
 }
 
 /** Lo que cada módulo de rutas recibe por closure (sin decorar la instancia). */
@@ -119,14 +141,18 @@ export interface RouteContext {
   limits: Limits;
   /** Diario de tareas y resto del estado durable. */
   state: RelayerState;
+  /** Quién puede firmar una petición de operador, para este despliegue. */
+  operatorAuth: OperatorAuth;
+  /** El reloj de la app (milisegundos Unix). */
+  now: () => number;
   /** Flujo común de los POST (ver cabecera del archivo). */
   relay<T>(req: FastifyRequest, opts: RelayOptions<T>): Promise<T>;
 }
 
 export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   const { config, service } = deps;
-  const state = deps.state ?? memoryState();
   const now = deps.now ?? Date.now;
+  const state = deps.state ?? memoryState({ now });
 
   const app: FastifyInstance = Fastify({
     /* Fastify 5: `loggerInstance` recibe un pino ya creado (con el redact
@@ -186,11 +212,20 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
 
   const limits = makeLimits(config, new RateLimiter({ store: state.quotas, now }));
   const relayDeps: RelayDeps = { state, service, inFlight: new InFlightRequests(), ttlMs: config.idempotencyTtlMs };
+  /* La audiencia ata cada petición firmada del operador a este despliegue: su
+   * red y la cuenta por la que firma el relayer (en v1, la cuenta admin). */
+  const operatorAuth = new OperatorAuth({
+    keys: state.operatorKeys,
+    audience: operatorAudience(config.network, config.adminPublicKey),
+    now,
+  });
   const ctx: RouteContext = {
     config,
     service,
     limits,
     state,
+    operatorAuth,
+    now,
     relay: (req, opts) => relay(relayDeps, req, opts),
   };
 
@@ -202,10 +237,9 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     const fastifyCode = typeof fe?.code === "string" ? fe.code : "unknown";
 
     if (status === 413) {
-      return sendRelayerError(
-        reply,
-        new RelayerError("PAYLOAD_TOO_LARGE", `El body supera el máximo de ${BODY_LIMIT_BYTES} bytes.`),
-      );
+      /* Cada ruta tiene su tope (las del operador, uno mayor). */
+      const limit = req.routeOptions.bodyLimit ?? BODY_LIMIT_BYTES;
+      return sendRelayerError(reply, new RelayerError("PAYLOAD_TOO_LARGE", `El body supera el máximo de ${limit} bytes.`));
     }
     if (status === 415) {
       return sendRelayerError(
@@ -242,8 +276,10 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerHealthRoute(app, ctx);
   registerRegisterMerchantRoute(app, ctx);
   registerMintResidentRoute(app, ctx);
+  registerInviteRoutes(app, ctx);
   registerFaucetRoute(app, ctx);
   registerVaultRoutes(app, ctx);
+  await app.register(async (scope) => registerOperatorRoutes(scope, ctx));
 
   return app;
 }
@@ -257,7 +293,7 @@ export function sendRelayerError(reply: FastifyReply, err: RelayerError): Fastif
   return reply.status(err.http).send(err.toBody());
 }
 
-function rateLimited(handle: LimitHandle, retryAfterMs: number): RelayerError {
+export function rateLimited(handle: LimitHandle, retryAfterMs: number): RelayerError {
   const retryAfterSeconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
   return new RelayerError(
     "RATE_LIMITED",
@@ -310,8 +346,8 @@ function neverSent(): RelayerError {
 async function relay<T>(deps: RelayDeps, req: FastifyRequest, opts: RelayOptions<T>): Promise<T> {
   const { state, service } = deps;
   const journal = state.journal;
-  const key = idempotencyKeyOf(req);
-  const requestHash = hashBody(req.body);
+  const key = opts.idempotencyKey ?? idempotencyKeyOf(req);
+  const requestHash = hashBody(opts.idempotencyKey === undefined ? req.body : opts.payload);
 
   const execute = async (): Promise<T> => {
     /* 429 temprano: sin tocar la red y sin consumir. */
@@ -338,7 +374,7 @@ async function relay<T>(deps: RelayDeps, req: FastifyRequest, opts: RelayOptions
               const decision = handle.consume();
               if (!decision.allowed) throw rateLimited(handle, decision.retryAfterMs);
             }
-            return journal.accept({
+            const accepted = journal.accept({
               kind: opts.scope,
               scope: opts.scope,
               idempotencyKey: key,
@@ -346,6 +382,8 @@ async function relay<T>(deps: RelayDeps, req: FastifyRequest, opts: RelayOptions
               payload: encodePayload(opts.payload, task?.resultExtras),
               ttlMs: deps.ttlMs,
             });
+            opts.onAccepted?.(accepted);
+            return accepted;
           });
           jobId = id;
           attempts = journal.forJob(id);

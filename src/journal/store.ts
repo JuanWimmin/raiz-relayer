@@ -34,6 +34,11 @@
  *      └─────────────┼───────▶ aborted       (ídem; el relayer se reinició)
  *                    └───────▶ needs_review  (la llave se conserva: falla cerrado)
  *
+ * Quien depende del resultado de una tarea (una invitación reservada por un
+ * canje, por ejemplo) se suscribe con `subscribe`. Se le avisa cada vez que una
+ * tarea termina o pasa a revisión, DENTRO de la transacción que lo anota: lo que
+ * escriba queda o no queda junto con ese cambio.
+ *
  * Todo el acceso es síncrono y con sentencias preparadas. Los métodos que
  * escriben más de una fila lo hacen en una transacción, o se unen a la que ya
  * tenga abierta quien los llama.
@@ -137,6 +142,13 @@ export interface JobCounts {
   inFlight: number;
   needsReview: number;
 }
+
+/**
+ * Recibe la tarea como quedó: `succeeded`, `failed`, `aborted` o
+ * `needs_review`. Corre dentro de la transacción que cambió su estado; si
+ * lanza, ese cambio se deshace.
+ */
+export type JobListener = (job: Job) => void;
 
 interface JobRow {
   id: number;
@@ -287,6 +299,7 @@ export function inFlightError(txHash: string): RelayerError {
 export class Journal {
   private readonly db: Db;
   private readonly now: () => number;
+  private readonly listeners: JobListener[] = [];
 
   private readonly qInsertJob: Statement;
   private readonly qReleaseExpiredKey: Statement;
@@ -376,6 +389,24 @@ export class Journal {
   /** Corre `fn` en una transacción, o dentro de la que ya esté abierta. */
   private unit<T>(fn: () => T): T {
     return this.db.inTransaction ? fn() : transaction(this.db, fn);
+  }
+
+  /** Suscribe a quien quiere enterarse de cada tarea que termina o pasa a revisión (ver `JobListener`). */
+  subscribe(listener: JobListener): void {
+    this.listeners.push(listener);
+  }
+
+  /** Avisa de que la tarea cambió de estado. Solo si la sentencia cambió de verdad una fila. */
+  private changed(jobId: number, changes: number): void {
+    if (changes !== 1 || this.listeners.length === 0) return;
+    const job = this.get(jobId);
+    if (job === undefined) return;
+    for (const listener of this.listeners) listener(job);
+  }
+
+  /** Cierra la tarea con su resultado, si seguía abierta. */
+  private closeOk(jobId: number, result: string, now: number): void {
+    this.changed(jobId, this.qSucceedJob.run([result, now, jobId]).changes);
   }
 
   // ─── Lecturas ──────────────────────────────────────────────────────────────
@@ -552,7 +583,7 @@ export class Journal {
       this.qSettleAttempt.run([o.state, ledger ?? null, o.txResult ?? null, now, hash]);
       if (o.state === "success" && ledger !== undefined) {
         const job = this.get(jobId);
-        if (job !== undefined) this.qSucceedJob.run([resultOf(job, hash, ledger), now, jobId]);
+        if (job !== undefined) this.closeOk(jobId, resultOf(job, hash, ledger), now);
       } else if (o.state === "failed" && orphan) {
         this.closeFailed(jobId, "failed", failedOnChainError(hash, o.txResult ?? "txFailed", ledger), now);
       }
@@ -586,7 +617,7 @@ export class Journal {
       if (job !== undefined) {
         switch (r.state) {
           case "success":
-            this.qSucceedJob.run([resultOf(job, hash, r.ledger), now, jobId]);
+            this.closeOk(jobId, resultOf(job, hash, r.ledger), now);
             break;
           case "failed":
             this.closeFailed(jobId, "failed", failedOnChainError(hash, r.txResult, ledger), now);
@@ -595,7 +626,7 @@ export class Journal {
             this.closeFailed(jobId, "failed", expiredError(hash), now);
             break;
           case "unknown":
-            this.qReviewJob.run([JSON.stringify(toStoredError(outcomeUnknownError(hash, jobId))), now, jobId]);
+            this.changed(jobId, this.qReviewJob.run([JSON.stringify(toStoredError(outcomeUnknownError(hash, jobId))), now, jobId]).changes);
             break;
         }
       }
@@ -605,7 +636,7 @@ export class Journal {
 
   /** La tarea terminó bien. No hace nada si ya estaba cerrada (la cerró `settled` con el mismo resultado). */
   succeed(jobId: number, result: unknown): void {
-    this.qSucceedJob.run([canonicalJson(result), this.now(), jobId]);
+    this.unit(() => this.closeOk(jobId, canonicalJson(result), this.now()));
   }
 
   /**
@@ -622,7 +653,7 @@ export class Journal {
   }
 
   private closeFailed(jobId: number, state: "failed" | "aborted", error: unknown, now: number): void {
-    this.qFailJob.run([state, JSON.stringify(toStoredError(error)), now, jobId]);
+    this.changed(jobId, this.qFailJob.run([state, JSON.stringify(toStoredError(error)), now, jobId]).changes);
   }
 
   // ─── Arranque, operador y limpieza ─────────────────────────────────────────
@@ -646,7 +677,7 @@ export class Journal {
         const last = this.qLastAttempt.get([row.id]);
         if (last?.state === "pending") continue;
         if (last?.state === "success" && last.ledger !== null) {
-          this.qSucceedJob.run([resultOf(toJob(row), last.tx_hash, last.ledger), now, row.id]);
+          this.closeOk(row.id, resultOf(toJob(row), last.tx_hash, last.ledger), now);
           completed += 1;
         } else {
           this.closeFailed(row.id, "aborted", restartedError(), now);
@@ -671,10 +702,13 @@ export class Journal {
       const now = this.now();
       if (outcome.applied) {
         this.qSettleUnknownAttempt.run(["success", outcome.ledger, now, jobId]);
-        this.qSettleReviewOk.run([resultOf(job, attempt.tx_hash, outcome.ledger), now, jobId]);
+        this.changed(jobId, this.qSettleReviewOk.run([resultOf(job, attempt.tx_hash, outcome.ledger), now, jobId]).changes);
       } else {
         this.qSettleUnknownAttempt.run(["expired", null, now, jobId]);
-        this.qSettleReviewFailed.run([JSON.stringify(toStoredError(expiredError(attempt.tx_hash))), now, jobId]);
+        this.changed(
+          jobId,
+          this.qSettleReviewFailed.run([JSON.stringify(toStoredError(expiredError(attempt.tx_hash))), now, jobId]).changes,
+        );
       }
       return true;
     });

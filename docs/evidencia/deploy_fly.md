@@ -23,6 +23,11 @@
 | `POST /v1/mint-resident` con `barrioId` inexistente | `404 BARRIO_ADMIN_NOT_SET`, `details.contract=governance`, `contractCode=4` (atribución al contrato que falló) |
 | `fly logs` | 0 cadenas con forma de seed (`S[A-Z0-9]{55}`); solo eventos `submit`/`send`/`poll` con `txHash` |
 
+Esta tabla es lo que se midió ese día, contra el relayer 0.1.0. Dos filas ya no se pueden repetir
+tal cual: la API key y su `401 UNAUTHORIZED_APP` se eliminaron en la 0.3.0, y `POST
+/v1/mint-resident` se retiró en la 0.4.0 (responde siempre `403 INVITE_REQUIRED`; la credencial se
+obtiene canjeando una invitación, README § Invitaciones).
+
 Nota operativa: `curl` de Windows (schannel) falla a veces el handshake TLS contra la IPv4
 compartida de Fly ("failed to receive handshake"); Node `fetch`, la app Android y `curl` en
 Linux no lo sufren. Reintentar la llamada basta.

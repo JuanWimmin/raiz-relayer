@@ -19,7 +19,7 @@ import {
   type Horizon,
 } from "@stellar/stellar-sdk";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { APP_KEY_UNUSED_WARNING, loadConfig, redactConfig, type Config } from "../src/config.js";
+import { APP_KEY_UNUSED_WARNING, ConfigError, MINT_PER_IP_UNUSED_WARNING, loadConfig, redactConfig, type Config } from "../src/config.js";
 import { RelayerError } from "../src/errors.js";
 import { Journal, encodePayload } from "../src/journal/store.js";
 import { createLogger } from "../src/logger.js";
@@ -391,27 +391,78 @@ describe("loadConfig — sin API key (RELAYER_APP_KEY ya no se usa) y cupos por 
     );
   });
 
-  it("cupos diarios por IP: defaults 10 / 10 / 10 / 20, configurables por entorno y nunca < 1", () => {
+  it("cupos diarios por IP: defaults 10 / 10 / 20, configurables por entorno y nunca < 1", () => {
     expect(config.rates).toMatchObject({
       faucetPerIpDaily: 10,
       registerPerIpDaily: 10,
-      mintPerIpDaily: 10,
       vaultPerIpDaily: 20,
     });
     const { rates } = loadConfig({
       ...baseEnv(),
       FAUCET_PER_IP_DAILY: "40",
       REGISTER_PER_IP_DAILY: "5",
-      MINT_PER_IP_DAILY: "6",
       VAULT_PER_IP_DAILY: "7",
     }).config;
-    expect(rates).toMatchObject({ faucetPerIpDaily: 40, registerPerIpDaily: 5, mintPerIpDaily: 6, vaultPerIpDaily: 7 });
+    expect(rates).toMatchObject({ faucetPerIpDaily: 40, registerPerIpDaily: 5, vaultPerIpDaily: 7 });
     // Los globales no se mueven.
     expect(rates).toMatchObject({ faucetDaily: 50, registerDaily: 20, mintDaily: 20, vaultDaily: 20, perIpPerMinute: 60 });
-    for (const name of ["FAUCET_PER_IP_DAILY", "REGISTER_PER_IP_DAILY", "MINT_PER_IP_DAILY", "VAULT_PER_IP_DAILY"]) {
+    for (const name of ["FAUCET_PER_IP_DAILY", "REGISTER_PER_IP_DAILY", "VAULT_PER_IP_DAILY"]) {
       expect(() => loadConfig({ ...baseEnv(), [name]: "0" }), name).toThrow(new RegExp(name));
       expect(() => loadConfig({ ...baseEnv(), [name]: "1.5" }), name).toThrow(new RegExp(name));
     }
+  });
+
+  it("[TM-INV-07] REDEEM_FAILURES_PER_IP_PER_HOUR: 10 por defecto, configurable y nunca < 1", () => {
+    expect(config.rates.redeemFailuresPerIpPerHour).toBe(10);
+    expect(loadConfig({ ...baseEnv(), REDEEM_FAILURES_PER_IP_PER_HOUR: "3" }).config.rates.redeemFailuresPerIpPerHour).toBe(3);
+    expect(() => loadConfig({ ...baseEnv(), REDEEM_FAILURES_PER_IP_PER_HOUR: "0" })).toThrow(/REDEEM_FAILURES_PER_IP_PER_HOUR/);
+  });
+
+  it("MINT_PER_IP_DAILY ya no existe: si sigue en el entorno no cambia nada y el arranque lo avisa", () => {
+    const loaded = loadConfig({ ...baseEnv(), MINT_PER_IP_DAILY: "6" });
+    expect(loaded.warnings).toEqual([MINT_PER_IP_UNUSED_WARNING]);
+    expect(redactConfig(loaded.config)).toEqual(redactConfig(loadConfig(baseEnv()).config));
+    expect(loaded.config.rates).not.toHaveProperty("mintPerIpDaily");
+    expect(MINT_PER_IP_UNUSED_WARNING).toContain("REDEEM_FAILURES_PER_IP_PER_HOUR");
+  });
+});
+
+describe("loadConfig — llaves del operador (OPERATOR_KEYS)", () => {
+  const baseEnv = () => ({
+    NETWORK: "testnet",
+    RELAYER_ADMIN_SECRET: signer.secret(),
+    DEPLOYMENTS_FILE: tmpDeployments,
+  });
+  const operator = Keypair.random();
+  const key = { id: "op-1", publicKey: operator.publicKey(), purpose: "invites", status: "active" };
+
+  it("sin OPERATOR_KEYS no hay llaves: las invitaciones quedan apagadas y no es un error", () => {
+    expect(loadConfig(baseEnv()).config.operatorKeys).toEqual([]);
+    expect(loadConfig({ ...baseEnv(), OPERATOR_KEYS: "" }).config.operatorKeys).toEqual([]);
+    expect(loadConfig({ ...baseEnv(), OPERATOR_KEYS: "[]" }).warnings).toEqual([]);
+  });
+
+  it("trae solo claves públicas, y van a la configuración tal cual", () => {
+    const { config: loaded } = loadConfig({ ...baseEnv(), OPERATOR_KEYS: JSON.stringify([key]) });
+    expect(loaded.operatorKeys).toEqual([key]);
+    expect(JSON.stringify(redactConfig(loaded))).toContain(operator.publicKey());
+  });
+
+  it("una clave SECRETA en OPERATOR_KEYS no arranca, y el mensaje no la repite", () => {
+    let message = "";
+    try {
+      loadConfig({ ...baseEnv(), OPERATOR_KEYS: JSON.stringify([{ ...key, publicKey: operator.secret() }]) });
+    } catch (e) {
+      expect(e).toBeInstanceOf(ConfigError);
+      message = (e as Error).message;
+    }
+    expect(message).toMatch(/Configuración inválida:\n  - OPERATOR_KEYS inválido: 0\.publicKey: publicKey debe ser una clave pública de Stellar/);
+    expect(message).not.toContain(operator.secret());
+  });
+
+  it("OPERATOR_KEYS mal escrito no arranca", () => {
+    expect(() => loadConfig({ ...baseEnv(), OPERATOR_KEYS: "{" })).toThrow(/OPERATOR_KEYS no es JSON válido/);
+    expect(() => loadConfig({ ...baseEnv(), OPERATOR_KEYS: JSON.stringify([key, key]) })).toThrow(/repite el id "op-1"/);
   });
 });
 

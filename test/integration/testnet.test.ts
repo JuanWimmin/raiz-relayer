@@ -14,6 +14,10 @@
  * no recibe nada: el relayer exige que el contrato exista (404 si no).
  * Escribe los hashes en RELAYER_IT_OUT (o <tmpdir>/raiz-relayer-it.json) para
  * la evidencia del SOW (D1).
+ *
+ * La credencial de residente se emite canjeando una invitación (0.4.0). El test
+ * crea su propia llave de operador, que vive solo en la memoria de este
+ * proceso, y emite los códigos por la API firmada, como haría el CLI.
  */
 import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
@@ -32,7 +36,10 @@ import type { Response as InjectResponse } from "light-my-request";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildApp } from "../../src/app.js";
 import { loadConfig, type Config } from "../../src/config.js";
+import { generateInviteCode, hashInviteCode } from "../../src/invites/code.js";
 import { createLogger } from "../../src/logger.js";
+import { operatorAudience, signOperatorRequest } from "../../src/operator/auth.js";
+import { memoryState } from "../../src/state.js";
 import { createStellarService } from "../../src/stellar/service.js";
 import { verifySignerAuthority } from "../../src/stellar/signer.js";
 
@@ -71,9 +78,29 @@ describeIt("relayer contra testnet (RELAYER_IT=1)", () => {
   const residentKp = Keypair.random(); // G… que recibe faucet + soulbound
   const merchantKp = Keypair.random(); // G… que se registra como comercio (no necesita fondos)
   const missingContract = StrKey.encodeContract(randomBytes(32)); // C… válido como strkey pero sin desplegar
+  // Llave de operador de este run: solo existe aquí.
+  const operatorKp = Keypair.random();
+  const OPERATOR_KEY_ID = "op-it";
 
   const post = async (url: string, body: unknown, headers: Record<string, string> = {}): Promise<InjectResponse> =>
     app.inject({ method: "POST", url, payload: body as Record<string, unknown>, headers });
+
+  /** Emite un código para ese territorio por la API del operador y lo devuelve. Al relayer solo llega su hash. */
+  const issueInvite = async (territoryId: string): Promise<string> => {
+    const code = generateInviteCode();
+    const path = "/v1/operator/invites";
+    const raw = JSON.stringify({ territoryId, expiresAt: Math.floor(Date.now() / 1000) + 3_600, codeHashes: [hashInviteCode(code).toString("hex")] });
+    const signed = signOperatorRequest(operatorKp, {
+      keyId: OPERATOR_KEY_ID,
+      audience: operatorAudience(config.network, config.adminPublicKey),
+      method: "POST",
+      path,
+      body: Buffer.from(raw, "utf8"),
+    });
+    const res = await app.inject({ method: "POST", url: path, headers: { ...signed, "content-type": "application/json" }, payload: raw });
+    expect(res.statusCode, res.body).toBe(200);
+    return code;
+  };
 
   const expert = (hash: string) => `https://stellar.expert/explorer/testnet/tx/${hash}`;
   const record = (name: string, body: { txHash: string; ledger: number }) => {
@@ -87,7 +114,9 @@ describeIt("relayer contra testnet (RELAYER_IT=1)", () => {
     evidence.signer = config.signerPublicKey;
     const logger = createLogger(process.env.LOG_LEVEL ?? "warn");
     const service = createStellarService({ config, signerKeypair: loaded.signerKeypair, logger });
-    app = await buildApp({ config, service, logger });
+    const state = memoryState();
+    state.operatorKeys.sync([{ id: OPERATOR_KEY_ID, publicKey: operatorKp.publicKey(), purpose: "invites", status: "active" }]);
+    app = await buildApp({ config, service, logger, state });
     horizon = new Horizon.Server(config.horizonUrl);
 
     // friendbot para el residente (XLM de reserva para la trustline)
@@ -197,12 +226,35 @@ describeIt("relayer contra testnet (RELAYER_IT=1)", () => {
     180_000,
   );
 
-  it("mint-resident → 200; repetido → 409 ALREADY_RESIDENT", async () => {
+  it("mint-resident ya no emite credenciales: 403 INVITE_REQUIRED, sin tocar la red", async () => {
     const res = await post("/v1/mint-resident", { address: residentKp.publicKey(), barrioId: BARRIO_CENTRO });
-    expect(res.statusCode, res.body).toBe(200);
-    record("mint_resident", res.json());
+    expect(res.statusCode, res.body).toBe(403);
+    expect(res.json().error.code).toBe("INVITE_REQUIRED");
+    evidence.checks.mintResidentClosed = "403 INVITE_REQUIRED";
+  });
 
-    const again = await post("/v1/mint-resident", { address: residentKp.publicKey(), barrioId: BARRIO_CENTRO });
+  it("canje de una invitación → 200 (Governance.mint_resident); repetido → lo mismo; otro código para esa dirección → 409 ALREADY_RESIDENT", async () => {
+    const code = await issueInvite(BARRIO_CENTRO);
+    const res = await post("/v1/invites/redeem", { code, address: residentKp.publicKey() });
+    expect(res.statusCode, res.body).toBe(200);
+    const body = res.json();
+    expect(body.territoryId).toBe(BARRIO_CENTRO);
+    expect(body.txHash).toMatch(/^[0-9a-f]{64}$/);
+    record("redeem_invite_mint_resident", body);
+
+    // El mismo código y la misma dirección: el resultado guardado, sin otra transacción.
+    const same = await post("/v1/invites/redeem", { code, address: residentKp.publicKey() });
+    expect(same.statusCode, same.body).toBe(200);
+    expect(same.json()).toEqual(body);
+    // Ese código, para otra dirección: ya está canjeado.
+    const taken = await post("/v1/invites/redeem", { code, address: Keypair.random().publicKey() });
+    expect(taken.statusCode).toBe(409);
+    expect(taken.json().error.code).toBe("INVITE_ALREADY_REDEEMED");
+    evidence.checks.inviteAlreadyRedeemed = "409 INVITE_ALREADY_REDEEMED";
+
+    // Otro código para quien ya es residente: lo dice la lectura previa, y el código no se gasta.
+    const second = await issueInvite(BARRIO_CENTRO);
+    const again = await post("/v1/invites/redeem", { code: second, address: residentKp.publicKey() });
     expect(again.statusCode).toBe(409);
     expect(again.json().error.code).toBe("ALREADY_RESIDENT");
     evidence.checks.alreadyResident = "409 ALREADY_RESIDENT";
@@ -228,8 +280,9 @@ describeIt("relayer contra testnet (RELAYER_IT=1)", () => {
     evidence.checks.merchantExists = "409 MERCHANT_EXISTS";
   }, 180_000);
 
-  it("mint-resident con barrio inexistente → 404 BARRIO_ADMIN_NOT_SET", async () => {
-    const res = await post("/v1/mint-resident", { address: Keypair.random().publicKey(), barrioId: "ff".repeat(32) });
+  it("canje de una invitación para un barrio inexistente → 404 BARRIO_ADMIN_NOT_SET", async () => {
+    const code = await issueInvite("ff".repeat(32));
+    const res = await post("/v1/invites/redeem", { code, address: Keypair.random().publicKey() });
     expect(res.statusCode, res.body).toBe(404);
     expect(res.json().error.code).toBe("BARRIO_ADMIN_NOT_SET");
     evidence.checks.barrioAdminNotSet = "404 BARRIO_ADMIN_NOT_SET";

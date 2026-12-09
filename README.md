@@ -7,9 +7,11 @@ USDC y movimientos del vault — para que el **APK release ya no lleve la clave 
 Es el entregable **D1 "Admin Relayer"** del SOW con Instaward. Solo funciona contra **testnet** y
 se niega a arrancar con cualquier otra red.
 
-Es un **servicio público de testnet**, como friendbot: no pide credenciales (desde la 0.3.0 no hay
-API key) y lo que acota el abuso son **cupos del lado del servidor** (ver
-[Límites y cupos](#límites-y-cupos)).
+Es un **servicio público de testnet**, como friendbot: la app no manda credenciales (desde la 0.3.0
+no hay API key) y lo que acota el abuso son **cupos del lado del servidor** (ver
+[Límites y cupos](#límites-y-cupos)). La excepción, desde la 0.4.0, es la credencial de residente:
+solo se emite al canjear un **código de invitación**, y los códigos los emite el operador con una
+llave propia (ver [Invitaciones](#invitaciones)).
 
 > **Sucesor previsto:** este relayer es un puente pragmático. En la fase **F3 (custodia comunal)**
 > del roadmap la autoridad admin pasa a un esquema multisig/comunitario y este servicio deja de ser
@@ -41,9 +43,9 @@ firmante (`GB42NCO6…`): la maestra —la que viajó en el APK 0.1.0— tiene p
 ## Arquitectura en 10 líneas
 
 1. **Node 24 + TypeScript ESM**, **Fastify 5**, **`@stellar/stellar-sdk` 17** (≥ 17.3 para el Protocolo 30; RPC + Horizon), zod, pino.
-2. **Sin autenticación**: `GET /v1/live`, `GET /v1/health` y los `POST` son públicos (desde la 0.3.0 no hay API key). El abuso se acota con los cupos del punto 4, no con credenciales.
+2. **Público, salvo el operador**: `GET /v1/live`, `GET /v1/health` y los `POST` de la app no piden credenciales (desde la 0.3.0 no hay API key); el abuso se acota con los cupos del punto 4. Las rutas `/v1/operator/*` —emitir, consultar y revocar [invitaciones](#invitaciones)— van firmadas con una llave del operador, de la que el relayer solo tiene la parte pública.
 3. Validación zod estricta de bodies (≤ 8 KB) → **preflights** (existencia de cuenta/contrato, trustline, `get_merchant`, balance del admin).
-4. **Cupos durables** (tabla `quota_windows` de SQLite): por IP y día en cada `POST`, por address (faucet 1/10 min) y diarios UTC globales por endpoint; sobreviven a un reinicio. El limitador por IP y minuto (60/min) sigue en memoria. La IP [no se guarda ni se escribe en un log](#la-ip-del-cliente): la clave es su seudónimo del día.
+4. **Cupos durables** (tabla `quota_windows` de SQLite): por IP y día en faucet, registro y vault; por IP y hora para los canjes de invitación rechazados; por address (faucet 1/10 min) y diarios UTC globales por endpoint; sobreviven a un reinicio. El limitador por IP y minuto (60/min) sigue en memoria. La IP [no se guarda ni se escribe en un log](#la-ip-del-cliente): la clave es su seudónimo del día.
 5. **Cola serializada** (`SerialQueue`): una transacción a la vez porque hay **una** cuenta admin = **un** sequence number.
 6. Pipeline único `submit()`: simulate → assemble → sign → send → poll, con deadline de 70 s (y 15 s por request al RPC) y reintentos ante propagación RPC. **Política anti doble gasto:** cada sobre firmado se escribe en el [diario de tareas](#diario-de-tareas) antes de enviarse, y mientras no se sepa qué pasó con él no se firma ningún otro. Como mucho hay un segundo sobre por tarea, y solo si consta que el primero no se aplicó: la red lo rechazó al recibirlo o lo cerró en un ledger con fallo.
 7. **Allowlist de 6 contratos** (`pool, governance, treasury, rewards, yield_adapter, usdc_sac` de `config/deployments.testnet.json`); cualquier otro `contractId` se rechaza.
@@ -55,12 +57,15 @@ firmante (`GB42NCO6…`): la maestra —la que viajó en el APK 0.1.0— tiene p
 
 ## Endpoints
 
-Base: `/v1`. Todos JSON (`content-type: application/json`), body ≤ 8 KB.
+Base: `/v1`. Todos JSON (`content-type: application/json`), body ≤ 8 KB (64 KB en las rutas del
+operador).
 
-**Sin autenticación:** ningún endpoint pide credenciales (no hay API key ni existe ya el `401`).
-Todas las rutas —también `GET /v1/live`, `GET /v1/health` y las inexistentes: un 404 cuenta— están
-bajo el limitador por IP y minuto, y cada `POST` tiene además sus [cupos](#límites-y-cupos): por IP
-y día, por address (faucet) y globales por día.
+**Sin autenticación para la app:** ningún endpoint de la app pide credenciales (no hay API key).
+Las únicas rutas con credenciales son las del operador, `/v1/operator/*`: van
+[firmadas](#rutas-del-operador-firmadas) y sin una firma válida responden `401`.
+Todas las rutas —también `GET /v1/live`, `GET /v1/health`, las del operador y las inexistentes: un
+404 cuenta— están bajo el limitador por IP y minuto, y cada `POST` de la app tiene además sus
+[cupos](#límites-y-cupos).
 
 **Idempotencia (opcional, durable):** header `idempotency-key` (≤ 64 chars). Cada operación que
 pasa la validación y los preflights queda registrada como una tarea en la base de datos
@@ -93,6 +98,9 @@ Sin `idempotency-key` la tarea se registra igual —el diario es lo que impide e
 el cliente no tiene con qué preguntar por ella: tras un `TX_TIMEOUT` con hash solo le queda consultar
 el hash.
 
+`POST /v1/invites/redeem` no lee esta cabecera: la llave de un canje es el par (código, dirección),
+y repetirlo devuelve siempre lo que pasó con ese canje.
+
 ### Envelope
 
 ```jsonc
@@ -107,18 +115,28 @@ el hash.
 | HTTP | `error.code` | Cuándo |
 |---|---|---|
 | 400 | `VALIDATION_ERROR` | body inválido (`details` con el campo) |
+| 400 | `INVITE_MALFORMED` | el código de invitación no tiene la forma de uno o su símbolo de control no cuadra (un error de tecleo). No se busca ni cuenta como intento |
+| 401 | `OPERATOR_UNAUTHORIZED` | una ruta `/v1/operator/*` sin firma válida. Siempre con el mismo mensaje; el motivo va al log |
+| 403 | `INVITE_REQUIRED` | `POST /v1/mint-resident`: desde la 0.4.0 la credencial solo se emite canjeando una invitación |
+| 404 | `INVITE_NOT_FOUND` | código bien formado que nadie emitió |
 | 404 | `BARRIO_NOT_FOUND` | Pool #6 |
 | 404 | `BARRIO_ADMIN_NOT_SET` | Governance #4 |
 | 404 | `ACCOUNT_NOT_FOUND` | faucet a G… sin crear (Horizon 404 / SAC #6) → "usa friendbot primero"; faucet a C… cuyo contrato no está desplegado |
 | 404 | `NOT_FOUND` | ruta inexistente (o `/v1/vault/*` con `VAULT_ENDPOINTS_ENABLED=false`) |
-| 409 | `ALREADY_RESIDENT` | Governance #5 |
+| 409 | `ALREADY_RESIDENT` | Governance #5: la dirección ya tiene credencial. En el canje lo detecta la lectura previa, y el código no se gasta |
 | 409 | `MERCHANT_EXISTS` | preflight `get_merchant`: ya registrado, no se sobrescribe |
-| 413 | `PAYLOAD_TOO_LARGE` | body > 8 KB |
+| 409 | `INVITE_ALREADY_REDEEMED` | el código ya lo canjeó otra dirección |
+| 409 | `INVITE_IN_USE` | otra dirección lo está canjeando ahora mismo. **Reintentable**: si ese canje no se completa, el código vuelve a quedar libre |
+| 409 | `INVITE_ALREADY_ISSUED` | (operador) alguno de los hashes del lote ya estaba emitido; no se emite ninguno (`details.alreadyIssued`) |
+| 410 | `INVITE_REVOKED` | el operador revocó el código |
+| 410 | `INVITE_EXPIRED` | el código venció |
+| 410 | `INVITE_ISSUER_RETIRED` | se retiró la llave del operador que lo emitió |
+| 413 | `PAYLOAD_TOO_LARGE` | body > 8 KB (> 64 KB en las rutas del operador) |
 | 422 | `NO_TRUSTLINE` | G… sin trustline USDC (preflight Horizon / `op_no_trust` / SAC #13) |
 | 422 | `TRUSTLINE_DEAUTHORIZED` | SAC #11 |
 | 422 | `IDEMPOTENCY_MISMATCH` | misma `idempotency-key`, body distinto |
 | 422 | `CONTRACT_ERROR` | otro error de contrato; `details.contract`, `details.contractCode`, `details.name?` |
-| 429 | `RATE_LIMITED` | `details.retryAfterSeconds` + header **`Retry-After`**. En los cupos de los `POST`, `details.limit` (y el mensaje) dicen cuál se agotó: `… de esta red/IP` (el diario de tu IP), `… global` (el diario de todos) o `faucet por address` |
+| 429 | `RATE_LIMITED` | `details.retryAfterSeconds` + header **`Retry-After`**. En los cupos de los `POST`, `details.limit` (y el mensaje) dicen cuál se agotó: `… de esta red/IP` (el diario de tu IP), `… global` (el diario de todos), `faucet por address` o `canjes rechazados desde esta red/IP` |
 | 502 | `UNAUTHORIZED_ADMIN` | El relayer no puede actuar como admin (mal configurado): #3 en Pool/Governance/adapter, o la red rechaza su firma (`txBadAuth` / `opBadAuth`) porque la clave de `RELAYER_ADMIN_SECRET` no está autorizada para firmar por la cuenta admin (`details.txResult`, `details.admin`, `details.signer`) → [rotación](#runbook-rotación-de-la-clave-del-admin) |
 | 502 | `TX_FAILED` | tx aplicada con fallo; `details.txResult` |
 | 503 | `FAUCET_EMPTY` | balance USDC del admin < monto → [runbook](#runbook-re-fondear-el-faucet) |
@@ -132,7 +150,7 @@ el hash.
 | 500 | `INTERNAL` | error no clasificado, o relayer mal desplegado: la cuenta admin no existe en la red, o `RPC_URL` es de otra red que `NETWORK` (`details.reason: "network_mismatch"`) |
 
 `retryable: true` solo en `RATE_LIMITED`, `RPC_UNREACHABLE`, `QUEUE_FULL`, `TX_TIMEOUT`, `RESTORE_REQUIRED`,
-`TX_EXPIRED` y `RELAYER_RESTARTED`. `TX_OUTCOME_UNKNOWN` es un 503 **no** reintentable: no se sabe
+`TX_EXPIRED`, `RELAYER_RESTARTED` e `INVITE_IN_USE`. `TX_OUTCOME_UNKNOWN` es un 503 **no** reintentable: no se sabe
 si se aplicó, y repetir la operación podría ejecutarla dos veces.
 
 ### `GET /v1/live` (público, sin red)
@@ -153,8 +171,10 @@ Es lo que sondean el `[[http_service.checks]]` de `fly.toml` y el `HEALTHCHECK` 
       "contracts": { "pool": "…", "governance": "…", "treasury": "…", "rewards": "…", "yield_adapter": "…", "usdc_sac": "…" },
       "faucet": { "enabled": true, "amountStroops": "200000000", "adminUsdcStroops": "3412750000", "remainingToday": 50 },
       "limits": { "faucetPerAddressMinutes": 10, "faucetDaily": 50, "registerDaily": 20, "mintDaily": 20, "vaultDaily": 20,
-                  "faucetPerIpDaily": 10, "registerPerIpDaily": 10, "mintPerIpDaily": 10, "vaultPerIpDaily": 20 },
+                  "faucetPerIpDaily": 10, "registerPerIpDaily": 10, "vaultPerIpDaily": 20, "redeemFailuresPerIpPerHour": 10 },
       "vaultEndpoints": true, "queue": { "pending": 0 }, "jobs": { "inFlight": 0, "needsReview": 0 },
+      "invites": { "enabled": true, "audience": "testnet:GBLS7PL5…", "rejected": { "malformed": 0, "unknown": 0 } },
+      "audit": { "count": 42, "head": "<hex64>" },
       "version": "0.3.1", "uptimeSeconds": 123 }
 503 { "ok": false, "error": { "code": "RPC_UNREACHABLE", "message": "…", "retryable": true,
                               "details": { "stage": "networkInfo", "reason": "network" } } }
@@ -188,10 +208,20 @@ Un fallo de Horizon llega como `details.stage: "horizon.loadAccount"`, sin `reas
 con una línea `warn` en el log por cada protocolo nuevo, de que toca correr [la sonda](#tests) y,
 si falla, actualizar `@stellar/stellar-sdk`. La app no usa este campo.
 
-`limits` son los cupos configurados (no lo que queda): los cuatro `*PerIpDaily` —desde la 0.3.0—
-son los diarios por IP. Todos sus valores son **enteros**, y así deben seguir: la app los lee como
-`Map<String, Int>` (admite claves nuevas, no otros tipos). `faucet.remainingToday` es lo que queda
-hoy del cupo **global** del faucet.
+`limits` son los cupos configurados (no lo que queda): los tres `*PerIpDaily` son los diarios por
+IP, y `redeemFailuresPerIpPerHour`, los canjes de invitación rechazados que se le admiten a una IP
+en una hora. `mintPerIpDaily` salió en la 0.4.0, con el endpoint que acotaba; `mintDaily` son ahora
+las credenciales que se emiten al día, por canje. Todos sus valores son **enteros**, y así deben
+seguir: la app los lee como `Map<String, Int>` (admite claves nuevas y que falte alguna, no otros
+tipos). `faucet.remainingToday` es lo que queda hoy del cupo **global** del faucet.
+
+`invites` y `audit` son para quien opera (la app no los usa). `invites.enabled` dice si hay alguna
+llave de operador activa: sin ninguna no se emiten códigos y los ya emitidos no se canjean.
+`invites.audience` es la audiencia que el operador firma en cada petición: la red y la cuenta por
+la que firma el relayer (la de `admin`, no la clave de `signer`). `invites.rejected` cuenta, desde que arrancó el proceso, los canjes rechazados que no
+dejan evento de auditoría: códigos mal formados y códigos que nadie emitió. `audit` es el punto de
+control del [registro de auditoría](#auditoría): cuántos eventos tiene y el hash del último. Quien
+lo guarde fuera puede comprobar más tarde que nadie recortó ni reescribió la cadena.
 
 `jobs` cuenta las tareas abiertas del [diario](#diario-de-tareas) (para quien opera; la app no usa
 este campo): `inFlight`, las que tienen un sobre firmado del que aún no se sabe el resultado —lo
@@ -235,16 +265,109 @@ req  { "address": "G…|C…", "name": "Cafe Don Aurelio" /* 2..40 */, "barrioId
 existencia, por eso el preflight `get_merchant` devuelve `409` (re-registrar = intervención manual
 del admin). Cupo: 10/día por IP · 20/día global.
 
-### `POST /v1/mint-resident` → `Governance.mint_resident(barrio_admin, resident, barrio_id)`
+### `POST /v1/invites/redeem` → `Governance.mint_resident(barrio_admin, resident, territorio)`
 
 ```jsonc
-req  { "address": "G…|C…", "barrioId": "<hex64>" }
-200  { "ok": true, "txHash": "…", "ledger": n }
-409  ALREADY_RESIDENT · 404 BARRIO_ADMIN_NOT_SET · 502 UNAUTHORIZED_ADMIN · 429 RATE_LIMITED
+req  { "code": "04HMA-SW9NF-6YY09-38NKM", "address": "G…|C…" }
+200  { "ok": true, "txHash": "…", "ledger": n, "territoryId": "<hex64>" }
+400  INVITE_MALFORMED · 404 INVITE_NOT_FOUND · 410 INVITE_REVOKED | INVITE_EXPIRED | INVITE_ISSUER_RETIRED
+409  INVITE_ALREADY_REDEEMED | INVITE_IN_USE (reintentable) | ALREADY_RESIDENT
+404  BARRIO_ADMIN_NOT_SET · 502 UNAUTHORIZED_ADMIN · 429 RATE_LIMITED
 ```
 
-El relayer actúa como `barrio_admin = GBLS7PL5…` (la cuenta admin; el seed la configura como admin
-de los 3 barrios). Soulbound: nunca hay `transfer`. Cupo: 10/día por IP · 20/día global.
+Desde la 0.4.0 es la única forma de obtener la credencial de residente. **El territorio sale de la
+invitación**, no de la petición: quien canjea no elige barrio. El relayer actúa como
+`barrio_admin = GBLS7PL5…` (la cuenta admin; el seed la configura como admin de los 3 barrios).
+Soulbound: nunca hay `transfer`.
+
+- **El código se acepta como lo teclea una persona**: con o sin guiones y espacios, en mayúsculas o
+  minúsculas, y con `I` o `L` por `1` y `O` por `0` ([formato](#el-código)). Si no tiene la forma
+  de un código, o su símbolo de control no cuadra, responde `400 INVITE_MALFORMED` sin buscarlo y
+  sin contarlo como intento.
+- **Repetir es seguro.** El mismo código con la misma dirección devuelve el resultado de ese canje,
+  también después de un reinicio y sin `idempotency-key`. Con otra dirección: `409 INVITE_IN_USE`
+  mientras el primer canje está en curso (reintentable: si no se completa, el código vuelve a quedar
+  libre) y `409 INVITE_ALREADY_REDEEMED` después.
+- **Un código, una credencial.** Con peticiones simultáneas para el mismo código, una sola llega a
+  la red.
+- **Si la dirección ya es residente**, responde `409 ALREADY_RESIDENT` antes de reservar nada: el
+  código no se gasta y sirve para otra persona.
+- **El código es al portador.** Quien lo tiene elige la dirección. El relayer no comprueba que quien
+  canjea controle esa dirección, ni que sea la persona a quien se le dio el código.
+- **Sin llaves de operador.** En un relayer que nunca tuvo una llave en `OPERATOR_KEYS` esta ruta
+  responde `404 NOT_FOUND`, como cualquier ruta que no existe.
+
+Cupos: 20 credenciales al día en total (`RATE_MINT_DAILY`) y 10 canjes **rechazados** por IP y hora
+(`REDEEM_FAILURES_PER_IP_PER_HOUR`); los canjes que salen bien no gastan el segundo. Ver
+[Límites y cupos](#límites-y-cupos).
+
+### `POST /v1/mint-resident` (retirado en la 0.4.0)
+
+Responde siempre `403 INVITE_REQUIRED`, llegue lo que llegue, con un mensaje que la app 0.4.0
+muestra tal cual. La ruta se conserva, en vez de dar 404, por esa app, que la sigue llamando. No
+hay configuración que la reabra: con llaves de operador o sin ellas, la emisión anónima de
+credenciales está cerrada.
+
+### Rutas del operador (firmadas)
+
+```jsonc
+POST /v1/operator/invites          req { "territoryId": "<hex64>", "expiresAt": 1798761600, "codeHashes": ["<hex64>", …] }
+                                   200 { "ok": true, "batchId": "<hex16>", "count": n }     409 INVITE_ALREADY_ISSUED
+GET  /v1/operator/invites          ?batchId= &issuerKeyId= &status=issued|reserved|redeemed|revoked &after= &limit=
+                                   200 { "ok": true, "invites": [ { "id", "batchId", "territoryId", "issuerKeyId", "issuerActive",
+                                         "status", "expired", "issuedAt", "expiresAt", "residentAddress", "redeemedAt",
+                                         "txHash", "ledger", "revokedAt", "revokedBy" }, … ],
+                                         "counts": { "issued", "reserved", "redeemed", "revoked", "expired" }, "nextAfter": n | null }
+POST /v1/operator/invites/revoke   req { "ids": [n, …] } | { "batchId": "…" } | { "issuerKeyId": "…" } | { "all": true }
+                                   200 { "ok": true, "revoked": n, "inFlight": n, "unchanged"?: [n, …] }
+401  OPERATOR_UNAUTHORIZED         sin firma válida; siempre el mismo cuerpo
+```
+
+Lo normal es no llamarlas a mano: las usa [`raiz-relayer invites`](#invitaciones).
+
+- **La emisión recibe hashes, nunca códigos.** Los códigos se generan en la máquina del operador
+  y aquí sube `SHA-256("raiz-invite-v1\0" || código)` de cada uno: hasta 500 por lote, con
+  `expiresAt` entre 5 minutos y 90 días. El cuerpo es estricto —un campo de más se rechaza—, así
+  que la API no tiene dónde poner un código en claro. Repetir exactamente el mismo lote devuelve la
+  misma respuesta sin emitir dos veces; cualquier otro solapamiento es `409` y no se emite nada.
+- **La consulta devuelve metadatos**: nunca un código, que el relayer no tiene, ni su hash.
+  `counts` cuenta todo lo que cumple el filtro de lote y de llave, no solo la página; `expired`,
+  cuántas de las `issued` ya vencieron.
+- **Revocar** afecta a lo que no esté canjeado. `inFlight` son las que tenían un canje en curso:
+  quedan revocadas si ese canje no llega a aplicarse. `unchanged` (solo con `ids`) son las que no
+  cambiaron: no existen, ya estaban canjeadas o ya estaban revocadas.
+- Las fechas de estas rutas van en **segundos Unix**.
+
+**La firma.** Cada petición lleva cuatro cabeceras:
+
+| Cabecera | Contenido |
+|---|---|
+| `x-raiz-key-id` | el id de la llave, como está en `OPERATOR_KEYS` |
+| `x-raiz-timestamp` | segundos Unix |
+| `x-raiz-nonce` | 16 bytes al azar en base64url, sin relleno |
+| `x-raiz-signature` | la firma, en base64 |
+
+Lo que se firma, como mensaje de Stellar
+([SEP-53](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0053.md): lleva su
+prefijo de dominio y no sirve como firma de una transacción), son siete líneas separadas por `\n`:
+
+```
+raiz-relayer-operator-v1
+<audiencia>              <red>:<cuenta admin>; la que publica /v1/health en invites.audience
+<MÉTODO>
+<ruta con su query>
+<timestamp>
+<nonce>
+<SHA-256 en hex del cuerpo exacto>
+```
+
+El relayer comprueba, en este orden: que la llave conste, esté activa y sea para invitaciones; que
+el timestamp esté a menos de 120 segundos de su reloj; la firma; y que ese nonce no se haya usado
+(el nonce se guarda solo después de verificar la firma: una petición sin autenticar no llena la
+tabla). La audiencia impide reusar una petición en otro despliegue; el método, la ruta y el hash
+del cuerpo, usar la firma para otra cosa; el timestamp y el nonce, repetirla. Como la firma cubre
+los bytes exactos del cuerpo, estas rutas no lo interpretan hasta haberla verificado. Vector de
+referencia: `test/operator/auth.test.ts`.
 
 ### `POST /v1/faucet` → 20 USDC de Blend (`FAUCET_AMOUNT_STROOPS`)
 
@@ -300,6 +423,9 @@ se ignora, sin validarla, y el arranque escribe un único `warn`:
 RELAYER_APP_KEY ya no se usa: el relayer es público con cupos; puedes borrar el secret
 ```
 
+`MINT_PER_IP_DAILY` **tampoco existe ya** (0.4.0): acotaba el endpoint que se retiró. Si sigue
+definida se ignora y el arranque lo avisa con otro `warn`.
+
 Opcionales (default entre paréntesis):
 
 | Variable | Default | Significado |
@@ -311,12 +437,13 @@ Opcionales (default entre paréntesis):
 | `RATE_FAUCET_PER_ADDRESS_MINUTES` | `10` | Ventana por address del faucet |
 | `RATE_FAUCET_DAILY` | `50` | Cupo diario global del faucet |
 | `RATE_REGISTER_DAILY` | `20` | Cupo diario de `register-merchant` |
-| `RATE_MINT_DAILY` | `20` | Cupo diario de `mint-resident` |
+| `RATE_MINT_DAILY` | `20` | Credenciales de residente que se emiten al día, en total (canjes de invitación aceptados) |
 | `RATE_VAULT_DAILY` | `20` | Cupo diario conjunto de `vault/*` |
 | `RATE_PER_IP_PER_MINUTE` | `60` | Limitador por IP y minuto, en memoria. Cubre también los 404. La clave es el seudónimo de [la IP del cliente](#la-ip-del-cliente) |
 | `FAUCET_PER_IP_DAILY` | `10` | Cupo diario **por IP** del faucet (misma clave de IP que el limitador por minuto) |
 | `REGISTER_PER_IP_DAILY` | `10` | Cupo diario por IP de `register-merchant` |
-| `MINT_PER_IP_DAILY` | `10` | Cupo diario por IP de `mint-resident` |
+| `REDEEM_FAILURES_PER_IP_PER_HOUR` | `10` | Canjes de invitación **rechazados** que se le admiten a una IP en una hora. Los que salen bien no cuentan |
+| `OPERATOR_KEYS` | `[]` | Llaves del operador: un arreglo JSON de `{ "id", "publicKey", "purpose": "invites", "status": "active" \| "retired" }`, hasta 32. Solo claves **públicas** (`G…`); con una secreta el proceso no arranca. Ver [Invitaciones](#invitaciones) |
 | `VAULT_PER_IP_DAILY` | `20` | Cupo diario por IP conjunto de `vault/*` (deposit + redeem) |
 | `VAULT_ENDPOINTS_ENABLED` | `true` | `false` → `/v1/vault/*` responde 404 |
 | `LOG_LEVEL` | `info` | pino (`fatal…trace`, `silent`) |
@@ -366,7 +493,9 @@ reintentable.
 
 > **Estado en `main`:** la base se crea, se migra, se respalda y se restaura, y el servidor la exige
 > al arrancar. Guarda los **cupos** (`quota_windows`), las sales del seudónimo de IP
-> (`daily_salts`) y el **diario de tareas**, con la idempotencia (`jobs` y `job_attempts`).
+> (`daily_salts`), el **diario de tareas**, con la idempotencia (`jobs` y `job_attempts`), y, desde
+> la migración 0002, las **invitaciones** (`invites`), las llaves públicas del operador y los nonces
+> de sus peticiones (`operator_keys`, `operator_nonces`) y la **auditoría** (`audit_events`).
 
 El relayer guarda su estado en un archivo de SQLite, con el módulo `node:sqlite` que trae Node 24:
 no hay addon nativo ni binario que se descargue al instalar. Ese módulo está en "release
@@ -409,11 +538,18 @@ node dist/cli.js backup /ruta/relayer-2026-12-11.snapshot
 node dist/cli.js restore /ruta/relayer-2026-12-11.snapshot
 node dist/cli.js jobs list --state needs_review
 node dist/cli.js jobs settle 41 --applied --ledger 4365500
+node dist/cli.js audit verify --checkpoint 42:<hash>
+node dist/cli.js audit tail --limit 50
 ```
 
-Todos leen `DATABASE_PATH` (o `--db <ruta>`) y nada más: no necesitan `RELAYER_ADMIN_SECRET` y
+Estos leen `DATABASE_PATH` (o `--db <ruta>`) y nada más: no necesitan `RELAYER_ADMIN_SECRET` y
 ninguno toca la red. Salen con 0 si todo fue bien, con 1 si el comando falló (una línea
-`Error [CÓDIGO]: …`) y con 2 si el uso es incorrecto.
+`Error [CÓDIGO]: …`) y con 2 si el uso es incorrecto. Una opción que no va con el comando es uso
+incorrecto: no se acepta en silencio.
+
+Los de `invites` (`keygen`, `issue`, `list`, `revoke`) son de otra clase: corren en la máquina del
+operador, hablan con un relayer por HTTP y no abren ninguna base. Están en
+[Invitaciones](#invitaciones).
 
 - **`backup <archivo>`** escribe una instantánea consistente en un solo archivo y, al lado,
   `<archivo>.sha256` (formato de `sha256sum`, se comprueba con `sha256sum -c`). Se puede correr
@@ -431,9 +567,18 @@ ninguno toca la red. Salen con 0 si todo fue bien, con 1 si el comando falló (u
 - **`jobs settle <id>`** cierra a mano una tarea en revisión, después de comprobar su hash en un
   explorador ([runbook](#runbook-una-tarea-en-revisión)): `--applied --ledger <n>` o
   `--not-applied`. Solo actúa sobre tareas en `needs_review`. Se puede correr con el relayer
-  encendido.
+  encendido. Si la tarea es el canje de una invitación, la invitación se cierra con ella, y la
+  decisión queda en la auditoría (`job.settled`); todo en una transacción.
+- **`audit verify`** recorre la cadena de [auditoría](#auditoría) y sale con 1 en la primera fila
+  alterada o que falte. Con `--checkpoint <n>:<hash>` la compara además con un punto de control
+  guardado fuera (el `audit.count` y el `audit.head` que publicó `/v1/health` en algún momento):
+  es lo que detecta una cadena recortada por el final o reescrita entera. Al terminar muestra el
+  punto de control de ese momento. Solo lectura.
+- **`audit tail`** muestra los últimos eventos (`--limit <n>` —20 por defecto—, `--json`). Solo
+  lectura.
 
-`jobs` nunca crea ni migra una base: con una ruta mal escrita o un esquema atrasado, falla y lo dice.
+`jobs` y `audit` nunca crean ni migran una base: con una ruta mal escrita o un esquema atrasado,
+fallan y lo dicen.
 
 El checksum importa: SQLite no guarda uno por página, así que un byte cambiado dentro de un dato
 pasa su comprobación de integridad. Solo el SHA-256 lo detecta, y hay un test que lo demuestra.
@@ -517,7 +662,9 @@ anterior dejó tareas abiertas`, con cuántas abortó (`aborted`), el hash del s
   una petición cortada por un reinicio gasta cupo otra vez al reintentarse.
 - **No sirve de historial.** Una tarea terminada se borra a las 24 h de terminar.
 - **No adivina.** Cuando ni el RPC ni Horizon pueden decir qué pasó, hace falta una persona.
-- **`jobs settle` confía en quien lo ejecuta** y todavía no deja registro de quién cerró qué.
+- **`jobs settle` confía en quien lo ejecuta.** Deja un evento en la [auditoría](#auditoría)
+  (`job.settled`, con la tarea, el hash y lo que se decidió), pero el evento no dice qué persona
+  fue: lo escribe quien tenga acceso a la máquina y al archivo de la base.
 - **La regla 3 supone que el reloj de la máquina no va más de una hora por delante del de la red**
   en el momento de firmar: compara la historia del RPC (reloj de la red) con el momento en que se
   firmó el sobre (reloj de la máquina). Con un reloj más adelantado que eso **y** el relayer caído
@@ -528,6 +675,188 @@ anterior dejó tareas abiertas`, con cuántas abortó (`aborted`), el hash del s
 - **Protege de la muerte del proceso, no de perder el disco.** Lo confirmado sobrevive a un
   `SIGKILL` (hay un test que mata el proceso de verdad); si se pierde el volumen, se pierde el
   diario, y con él la memoria de qué se firmó.
+
+---
+
+## Invitaciones
+
+Desde la 0.4.0 la credencial de residente se emite solo a quien trae un **código de invitación**.
+Los códigos los emite el **operador** —quien lleva el padrón de un territorio— desde su propia
+máquina y con una llave que el relayer no tiene: el relayer guarda la clave pública y verifica
+firmas.
+
+De un código, el relayer guarda su hash y nada más. El código en claro existe en dos sitios: la
+pantalla del operador en el momento de emitirlo, una sola vez, y el papel o el mensaje con el que
+llega a la persona.
+
+### El código
+
+Formato `raiz-invite-v1`: 20 símbolos del alfabeto Crockford base32
+(`0123456789ABCDEFGHJKMNPQRSTVWXYZ`: sin `I`, `L`, `O` ni `U`, que se confunden al leer o al
+dictar), en cuatro grupos de cinco. Por ejemplo, `04HMA-SW9NF-6YY09-38NKM`.
+
+- Diecinueve símbolos son azar de un generador criptográfico (95 bits). Adivinar uno no es viable,
+  y por eso el hash no necesita un secreto más en el servidor.
+- El último es un símbolo de control (Luhn mod 32). No protege de nadie: detecta el error de
+  tecleo antes de gastar un intento.
+- Antes de validar se normaliza lo tecleado: mayúsculas, sin guiones ni espacios, `I` y `L` pasan
+  a `1`, `O` pasa a `0`.
+- Lo que se guarda y se busca es `SHA-256("raiz-invite-v1\0" || código normalizado)`.
+
+Vectores de referencia, los mismos para el relayer y para la app:
+[`docs/vectors/raiz-invite-v1.json`](docs/vectors/raiz-invite-v1.json).
+
+### Puesta en marcha (una vez)
+
+El CLI corre en la máquina del operador, desde un clon de este repo (`npm ci && npm run build`).
+
+```bash
+# 1. Crear la llave. La clave secreta va a un archivo nuevo y no pasa por la pantalla;
+#    lo que se muestra es la entrada PÚBLICA para el relayer.
+node dist/cli.js invites keygen --out ~/raiz-operador.secret
+#   {"id":"op-2026-12","publicKey":"G…","purpose":"invites","status":"active"}
+
+# 2. En el relayer: poner esa entrada en la variable OPERATOR_KEYS, dentro de un arreglo JSON,
+#    y reiniciarlo. Con Docker, entre comillas simples para que el shell no toque el JSON:
+docker run … -e OPERATOR_KEYS='[{"id":"op-2026-12","publicKey":"G…","purpose":"invites","status":"active"}]' raiz-relayer
+
+# 3. Comprobar que el relayer la ve, y anotar su audiencia.
+curl -s https://<relayer>/v1/health | jq .invites
+#   { "enabled": true, "audience": "testnet:GBLS7PL5…", … }
+
+# 4. Decirle al CLI con quién habla y quién firma.
+export RAIZ_RELAYER_URL=https://<relayer>
+export RAIZ_OPERATOR_KEY_ID=op-2026-12
+export RAIZ_OPERATOR_AUDIENCE=testnet:GBLS7PL5…        # red y cuenta admin del despliegue
+export RAIZ_OPERATOR_SECRET_FILE=~/raiz-operador.secret
+```
+
+En PowerShell las variables se ponen con `$env:RAIZ_RELAYER_URL = "https://<relayer>"`, y así las
+demás. Cada una tiene su opción equivalente (`--url`, `--key-id`, `--audience`, `--secret-file`).
+
+`OPERATOR_KEYS` no es un secreto: lleva claves públicas. En una plataforma con archivo de
+configuración puede ir ahí, a la vista y con historial; en `fly.toml`, por ejemplo, dentro de
+`[env]` y entre comillas simples (`OPERATOR_KEYS = '[{"id":…}]'`), que en TOML dejan el JSON tal
+cual. Si prefieres pasarla en la línea de órdenes, cuidado con el shell: PowerShell 5 quita las
+comillas dobles de un argumento antes de dárselo al programa, y el JSON llega roto (el relayer no
+arranca y dice que `OPERATOR_KEYS` no es JSON válido).
+
+- **La clave secreta no se escribe en la orden.** Se lee de un archivo o, si no hay archivo, de
+  `RAIZ_OPERATOR_SECRET`. No hay opción para pasarla: quedaría en el historial del shell y en la
+  lista de procesos. El CLI no la muestra nunca, tampoco en los errores. `keygen` no sobrescribe un
+  archivo que ya existe. Guarda una copia de respaldo fuera de esa máquina: si se pierde, no se
+  recupera (se crea otra llave y se retira esta).
+- **La audiencia la escribes tú.** Es `<red>:<cuenta admin>` del despliegue que esperas
+  (`deployments.admin`), y `/v1/health` sirve para compararla, no para copiarla a ciegas de una URL
+  que no conoces: el CLI firma para la audiencia que le digas, y un relayer con otra audiencia
+  rechaza la petición.
+- **Solo HTTPS**, salvo contra esta misma máquina (`http://localhost…`). El CLI no sigue
+  redirecciones.
+- `OPERATOR_KEYS` lleva claves **públicas**. Si alguien pega ahí una clave secreta (`S…`), el
+  relayer no arranca y el error no la repite.
+
+### Emitir, consultar y revocar
+
+```bash
+# 25 códigos para un barrio, válidos una semana. Salen por la salida estándar, uno por línea.
+node dist/cli.js invites issue --territory <hex64 del barrio> --count 25 --expires-in 7d > codigos.txt
+
+node dist/cli.js invites list --batch <id del lote>      # metadatos; nunca códigos
+node dist/cli.js invites revoke --batch <id del lote>    # o --ids 12,13 · --issuer <id de llave> · --all
+```
+
+- **`issue`** genera los códigos en esa máquina, sube sus hashes y, cuando el relayer confirma el
+  lote, los escribe. El resumen (id del lote, cuántos, cuándo vencen) va por la salida de error,
+  así que el archivo queda solo con códigos; con `--json` sale todo en un documento. **No se pueden
+  volver a mostrar**: el relayer no los tiene. Hasta 500 por lote; vencen entre 5 minutos y 90 días
+  (`30m`, `12h`, `7d`…).
+- **Si la respuesta se pierde**, `issue` repite la misma emisión —hasta tres intentos—, que el
+  relayer reconoce y no duplica. Si aun así no llega a confirmarse, no muestra ningún código y lo
+  dice: el lote puede haber quedado emitido, pero nadie conoce sus códigos y nadie puede
+  canjearlos. Se localiza con `invites list --status issued` y se revoca.
+- **`list`** filtra por `--batch`, `--issuer` y `--status` (`issued`, `reserved`, `redeemed`,
+  `revoked`) y pagina con `--limit` (100) y `--after`. De cada invitación dice su estado, su lote,
+  cuándo vence y, si se canjeó, la dirección y la transacción.
+- **`revoke`** pide un solo selector. Una invitación con un canje en curso no se puede cortar —el
+  sobre puede estar ya en la red—: queda revocada si ese canje no llega a aplicarse.
+- Ante un `401`, el CLI compara lo que sí es público —la audiencia que anuncia el relayer y su
+  reloj— y dice qué revisar. La firma solo vale con menos de 120 segundos de desfase.
+
+| Estado | Significa |
+|---|---|
+| `issued` (libre) | Emitida. Se canjea si no venció y la llave que la emitió sigue activa. "Vencida" no es un estado: lo decide la fecha |
+| `reserved` (en canje) | Un canje la tomó para una dirección y su tarea está en el [diario](#diario-de-tareas). La reserva y la tarea se escriben en la misma transacción |
+| `redeemed` (canjeada) | La credencial se emitió. Guarda la dirección y la transacción |
+| `revoked` (revocada) | La revocó el operador |
+
+Una invitación reservada la cierra su tarea, en la misma transacción en que la tarea termina: si
+el sobre se aplicó, queda canjeada; si falló de forma definitiva, vuelve a quedar libre; y si no se
+pudo saber, sigue reservada hasta que quien opera [cierre la tarea](#runbook-una-tarea-en-revisión).
+Las invitaciones no se borran nunca.
+
+### Si la llave del operador se compromete
+
+1. Crea una llave nueva (`invites keygen`) y cambia `OPERATOR_KEYS`: añade la nueva y deja la vieja
+   con `"status": "retired"` (o quítala). Reinicia el relayer.
+   Desde ese momento la llave vieja no firma nada y **sus códigos pendientes ya no se canjean**
+   (`410 INVITE_ISSUER_RETIRED`).
+2. Con la llave nueva, revoca lo que dejó la vieja: `invites revoke --issuer <id de la vieja>`.
+3. Revisa qué se hizo con ella: `invites list --issuer <id de la vieja>` y `audit tail`.
+
+Una llave retirada no vuelve: si `OPERATOR_KEYS` la trae otra vez como activa, o con otra clave
+pública bajo el mismo id, el relayer se niega a arrancar. Lo que ya se canjeó con sus códigos no
+se deshace: el contrato v1 no tiene forma de retirar una credencial.
+
+### Auditoría
+
+La tabla `audit_events` solo admite inserciones —tres triggers abortan cualquier `UPDATE`, `DELETE`
+o reemplazo de una fila— y cada fila encadena la anterior:
+`hash = SHA-256(hash anterior || JSON canónico de la fila)`.
+
+| Se registra | Con qué |
+|---|---|
+| Alta y retiro de una llave del operador | el id de la llave; en el alta, su clave pública |
+| Emisión de un lote | la llave que firmó, el lote, cuántos códigos, el territorio y el vencimiento |
+| Revocación | la llave que firmó, el selector y qué invitaciones cambió |
+| Reserva, canje y liberación de una invitación | la invitación y su tarea; en el canje, la dirección y la transacción |
+| Rechazo de un código que existe (revocado, vencido, ya canjeado…) | la invitación y el motivo; **no** la dirección que lo intentó |
+| Petición de operador rechazada | solo si nombra una llave que consta, y hasta 20 por llave y hora |
+| Cierre manual de una tarea (`jobs settle`) | la tarea, su hash y lo que se decidió |
+
+Los intentos con códigos mal formados o que nadie emitió **no** dejan evento: solo se cuentan
+(`invites.rejected` en `/v1/health`), para que desde fuera no se pueda inflar la tabla. El sujeto
+de un evento es el id de una invitación, de un lote, de una llave o de una tarea; nunca un código
+ni su hash.
+
+```bash
+node dist/cli.js audit verify                          # recorre la cadena
+node dist/cli.js audit verify --checkpoint 42:<hash>   # y la compara con un punto de control
+node dist/cli.js audit tail --limit 50
+```
+
+**Qué prueba la cadena y qué no.** Quien altera una fila, o quita una de en medio, rompe la cadena
+de ahí en adelante y `audit verify` lo dice. Pero quien puede escribir en el archivo de la base
+puede quitar los triggers y recalcular todos los hashes, o recortar las últimas filas: eso solo se
+nota comparando con un punto de control guardado **fuera** de la base. Para eso `/v1/health`
+publica `audit.count` y `audit.head`. Guárdalos de vez en cuando en otro sitio.
+
+### Lo que esto no hace
+
+- **No prueba identidad ni residencia.** Prueba que quien canjea tenía un código que emitió el
+  operador. Lo demás —a quién se le da cada código— ocurre fuera del relayer.
+- **El código es al portador.** Quien lo tenga lo canjea para la dirección que quiera: un código
+  fotografiado o reenviado vale igual. No hay prueba de control de la dirección.
+- **Una credencial emitida no se retira.** Revocar actúa sobre códigos sin canjear. Una dirección
+  solo puede ser residente una vez y de un solo territorio; eso lo impone el contrato.
+- **No limita al operador.** Quien tiene la clave secreta de una llave activa emite los códigos que
+  quiera. La auditoría lo deja escrito; no lo impide. El techo es `RATE_MINT_DAILY`, las
+  credenciales que el relayer emite en un día.
+- **Una jornada de inscripción necesita subir el cupo.** Con los valores por defecto se emiten 20
+  credenciales al día: sube `RATE_MINT_DAILY` antes. Los canjes que salen bien no gastan el cupo de
+  rechazos por IP, así que muchas personas detrás de la misma red no se bloquean entre sí. Diez
+  canjes rechazados en una hora desde esa red —códigos vencidos, revocados o ya usados; un error de
+  tecleo no cuenta— sí la dejan sin poder canjear hasta que pase la hora
+  ([Límites y cupos](#límites-y-cupos)).
 
 ---
 
@@ -557,15 +886,16 @@ RELAYER_URL=https://raiz-relayer.fly.dev ./scripts/smoke.sh   # desplegado
 ```
 
 Con los valores de ejemplo no se firma nada, pero cada pasada gasta algo de cupo, el de tu IP y el
-global: 1 de mint, 1 de registro y 2 de vault (se rechazan al simular; ver
-[Límites y cupos](#límites-y-cupos)).
+global: 1 de registro y 2 de vault (se rechazan al simular; ver
+[Límites y cupos](#límites-y-cupos)), y uno de los diez canjes rechazados por hora de tu IP. No
+emite ni canjea invitaciones de verdad: para eso hace falta una llave de operador.
 
 ## Tests
 
 ```bash
 npm run typecheck   # tsc sobre src/ y test/
-npm test            # vitest: cupos (memoria y SQLite), seudónimo y origen de la IP, logs, cola, idempotencia, diario de tareas (matriz de caídas y SIGKILL real), encode ScVal, errores, firmante (Horizon falso), submit (RPC falso), rutas (fastify.inject), base de datos y CLI
-npm run test:ci     # lo mismo con cobertura (umbral del 90 % en src/db y src/journal) y reporte JUnit en reports/junit.xml; es lo que corre CI
+npm test            # vitest: cupos (memoria y SQLite), seudónimo y origen de la IP, logs, cola, idempotencia, diario de tareas (matriz de caídas y SIGKILL real), invitaciones, firma del operador, auditoría, encode ScVal, errores, firmante (Horizon falso), submit (RPC falso), rutas (fastify.inject), base de datos y CLI
+npm run test:ci     # lo mismo con cobertura (umbral del 90 % en src/db, src/journal, src/invites, src/operator y src/audit) y reporte JUnit en reports/junit.xml; es lo que corre CI
 ```
 
 Los tests que respaldan una afirmación del modelo de amenazas llevan su identificador en el nombre,
@@ -582,8 +912,18 @@ proceso muere en cinco puntos (después de aceptar la tarea, después de escribi
 de enviarlo, cuando la red ya cerró el ledger, y al anotar el resultado) con cuatro comportamientos
 de la red (aplica, falla, nunca responde, deja caducar el sobre). En las veinte combinaciones se
 comprueba que todo sobre que llegó a la red estaba antes en el diario, que no hay más de una
-aplicación por tarea y que lo que el relayer responde es lo que pasó. Tres tests más lanzan el
-relayer en **otro proceso** y lo matan con `SIGKILL` de verdad.
+aplicación por tarea y que lo que el relayer responde es lo que pasó. Cinco tests más lanzan el
+relayer en **otro proceso** y lo matan con `SIGKILL` de verdad; dos de ellos, en mitad del canje
+de una invitación.
+
+Los de invitaciones (`test/invites/`, `test/operator/`, `test/cli/`) corren el canje con el
+servicio de verdad sobre esa misma red de mentira, que además recuerda quién es ya residente:
+canjes simultáneos del mismo código, reinicios en cada punto del canje, y una búsqueda del código
+en claro en la base, su WAL, un respaldo y los logs. La firma del operador se comprueba contra un
+vector fijo (anexo B del plan), y el CLI `invites` se prueba contra la app real: su `fetch` entrega
+cada petición con `inject`, así que la firma que arma el CLI es la que verifica el relayer. Cuatro
+tests más (`test/cli/invitesHttp.test.ts`) lo hacen por HTTP de verdad, con la app escuchando en un
+puerto de la máquina y el `fetch` de Node, y uno de ellos lanza el binario en otro proceso.
 
 
 El test de respaldo y restauración parte de una instantánea versionada,
@@ -601,7 +941,9 @@ RELAYER_IT=1 npm run test:it
 Necesita: red hacia `soroban-testnet.stellar.org` y `horizon-testnet.stellar.org`, la cuenta admin
 con XLM y ≥ 40 USDC de Blend (ver runbook), la clave del secret como firmante vigente de esa cuenta
 (es lo primero que comprueba la suite) y `config/deployments.testnet.json` igual al deploy vigente.
-Timeout por test: 180 s.
+Timeout por test: 180 s. La credencial de residente la obtiene canjeando una invitación que el
+propio test emite por la API firmada, con una llave de operador que crea para esa corrida y que
+solo existe en la memoria del proceso.
 
 **Sonda** contra la red real, **sin secretos** y sin enviar nada (`scripts/sonda.ts`):
 
@@ -646,6 +988,10 @@ docker run --rm -p 8080:8080 -v raiz-relayer-data:/data -e NETWORK=testnet \
 La base vive en `/data/relayer.db`. Usa un volumen con nombre, no una carpeta compartida de red: ver
 [Base de datos](#base-de-datos-sqlite). Sin el paso 1 el contenedor sale con código 1 y lo dice en
 el log.
+
+Para que alguien pueda obtener la credencial de residente hace falta además `OPERATOR_KEYS`, con
+la clave pública del operador ([Invitaciones](#invitaciones)). Sin ella el relayer arranca y todo
+lo demás funciona, pero no se emiten códigos y nadie puede canjear.
 
 > **Fly.io y `main`:** lo que sigue describe la app `raiz-relayer`, que corre la **0.3.1** contra los
 > contratos v1 y no usa base de datos. No despliegues `main` en ella: desde que el estado va a
@@ -713,12 +1059,12 @@ flujo admin. El `HEALTHCHECK` del Dockerfile sigue el mismo criterio.
 | `POST /v1/faucet` | 50/día (UTC) | global |
 | `POST /v1/register-merchant` | 10/día (UTC) | por IP |
 | `POST /v1/register-merchant` | 20/día (UTC) | global |
-| `POST /v1/mint-resident` | 10/día (UTC) | por IP |
-| `POST /v1/mint-resident` | 20/día (UTC) | global |
+| `POST /v1/invites/redeem` | 20 credenciales/día (UTC) | global |
+| `POST /v1/invites/redeem` | 10 canjes rechazados/hora | por IP; los canjes que salen bien no cuentan |
 | `POST /v1/vault/*` | 20/día (UTC) conjunto | por IP |
 | `POST /v1/vault/*` | 20/día (UTC) conjunto | global |
 | Cola | 20 jobs en espera | global (`503 QUEUE_FULL`) |
-| Body | 8 KB | por request |
+| Body | 8 KB (64 KB en `/v1/operator/*`) | por request |
 
 Todos son configurables por entorno ([variables](#variables-de-entorno)); los de la tabla son los
 valores por defecto.
@@ -734,8 +1080,16 @@ Aclaraciones:
   los dos agotados se nombra el global: cambiar de red ya no serviría.
 - **Eventos y redes compartidas.** Todos los teléfonos que salen por la misma IP pública —el wifi
   de un evento, la NAT de una operadora— comparten el cupo por IP. Antes de una demo con muchos
-  dispositivos en la misma red, súbelo (`FAUCET_PER_IP_DAILY`, `MINT_PER_IP_DAILY`,
-  `REGISTER_PER_IP_DAILY`, `VAULT_PER_IP_DAILY`) y, si hace falta, también el global.
+  dispositivos en la misma red, súbelo (`FAUCET_PER_IP_DAILY`, `REGISTER_PER_IP_DAILY`,
+  `VAULT_PER_IP_DAILY`) y, si hace falta, también el global.
+- **Canjes de invitación.** No tienen cupo diario por IP: los canjes aceptados ya están acotados
+  por los códigos que emitió el operador y por el global del día (`RATE_MINT_DAILY`), y así una
+  jornada de inscripción detrás de una sola red no se bloquea. Lo que se limita por IP son los
+  **rechazos**: 10 por hora (`REDEEM_FAILURES_PER_IP_PER_HOUR`). Cuenta todo rechazo por el estado
+  del código —no existe, revocado, vencido, de una llave retirada, ya canjeado o en uso por otra
+  dirección—. No cuentan un código mal formado (un error de tecleo: `400`), `ALREADY_RESIDENT` (el
+  problema es la dirección), un fallo de la red ni un cupo. Agotado el límite, esa IP recibe `429`
+  también con códigos buenos, hasta una hora después de su primer rechazo.
 - **Vault:** por defecto el cupo por IP (20) es igual al global (20), así que ahí una sola IP sí
   puede gastar el cupo del día. Baja `VAULT_PER_IP_DAILY` si quieres el mismo reparto que en los
   demás.
@@ -749,14 +1103,18 @@ Aclaraciones:
   validación y los preflights y justo antes de entrar en la cola de envío**, en una sola transacción:
   o quedan consumidos todos o ninguno, también si el proceso muere en ese momento. Lo que se detecta antes
   no quema cupo: un `400` y los errores de preflight (`ACCOUNT_NOT_FOUND`, `NO_TRUSTLINE`,
-  `TRUSTLINE_DEAUTHORIZED` y `FAUCET_EMPTY` en el faucet; `MERCHANT_EXISTS` en el registro). Lo que
-  solo aparece al simular la transacción —ya dentro del envío— **sí** lo consume: `ALREADY_RESIDENT`
-  y `BARRIO_ADMIN_NOT_SET` (mint), `BARRIO_NOT_FOUND`, los `CONTRACT_ERROR` del vault; y también un
-  `TX_TIMEOUT` (la tx puede aplicarse después y no debe poder repetirse gratis).
+  `TRUSTLINE_DEAUTHORIZED` y `FAUCET_EMPTY` en el faucet; `MERCHANT_EXISTS` en el registro;
+  `ALREADY_RESIDENT` y `BARRIO_ADMIN_NOT_SET` en el canje). Un código rechazado tampoco gasta el
+  cupo de credenciales; lo que gasta es uno de los rechazos por hora de esa IP. Lo que solo aparece
+  al simular la transacción —ya dentro del envío— **sí** consume cupo: `BARRIO_NOT_FOUND`, los
+  `CONTRACT_ERROR` del vault; y también un `TX_TIMEOUT` (la tx puede aplicarse después y no debe
+  poder repetirse gratis).
 - Los cupos **no se devuelven** cuando la tarea termina sin aplicarse (un `RPC_UNREACHABLE` a mitad
   del envío, un `TX_EXPIRED`, un reinicio antes de firmar): reintentar consume otra vez. Reintentar
   **con la misma `idempotency-key`** una operación que sí se aplicó, o que sigue en vuelo, no
-  consume nada: la respuesta sale del [diario](#diario-de-tareas).
+  consume nada: la respuesta sale del [diario](#diario-de-tareas). En el canje pasa lo mismo sin
+  cabecera: el código que no llegó a canjearse vuelve a quedar libre, pero la credencial del cupo
+  del día que gastó ese intento no vuelve.
 
 ---
 
@@ -863,6 +1221,8 @@ falla si en lo escrito aparece la IP, el nombre o una coordenada.
 Este servicio protege **una cosa**: que la clave admin no viaje en el APK. Todo lo demás son
 mitigaciones de abuso, no autenticación. Desde la 0.3.0 es, sin disimulo, un **servicio público de
 testnet**, como friendbot: no sabe quién llama ni comprueba que sea dueño de la dirección que envía.
+Desde la 0.4.0 hay una excepción, la credencial de residente, que exige un código emitido por el
+operador.
 
 ### Qué puede hacer cualquiera
 
@@ -874,26 +1234,41 @@ los cupos:
 - **Registrar un comercio**: cualquier dirección, en cualquier barrio, con el nombre, la categoría y
   las coordenadas que quiera; queda `verified = true`. Lo que no puede es sobrescribir uno que ya
   existe (`MERCHANT_EXISTS`).
-- **Acuñar un residente**: dar a cualquier dirección el soulbound de cualquier barrio. El KYC es un
-  **mock declarado** —nadie comprueba que esa persona viva ahí— y un residente vota: quien acuñe
-  direcciones propias altera el quórum y suma votos sobre el fondo del barrio.
 - **Mover el fondo ocioso** de un barrio entre líquido y Blend (`vault/deposit`, `vault/redeem`),
   siempre dentro del colchón que impone el contrato. No puede sacarlo del protocolo.
 
-Tampoco hay prueba de propiedad del `address`: un tercero puede registrar como comercio o como
-residente una dirección ajena antes que su dueño. En testnet el daño posible es una demo rota y
-datos basura on-chain, no dinero.
+**Lo que ya no puede cualquiera: acuñar un residente.** Hasta la 0.3.1 bastaba un `curl` para dar a
+cualquier dirección el soulbound de cualquier barrio, y un residente vota. Desde la 0.4.0 la
+credencial solo se emite al canjear un [código de invitación](#invitaciones) que emitió el
+operador, y para el territorio de ese código. Sigue sin ser KYC —nadie comprueba que esa persona
+viva ahí—: lo que cambia es que hace falta un código, y los códigos los reparte alguien.
+
+Tampoco hay prueba de propiedad del `address`: un tercero puede registrar como comercio una
+dirección ajena antes que su dueño, y quien tiene un código de invitación puede canjearlo para la
+dirección que quiera. En testnet el daño posible es una demo rota y datos basura on-chain, no
+dinero.
 
 ### Qué lo acota
 
 - **Cupos del lado del servidor** ([tabla](#límites-y-cupos)):
   - por IP y minuto: 60, en cualquier ruta (los 404 también cuentan);
-  - por IP y día en cada `POST`: faucet 10, registro 10, mint 10, vault 20. Una sola IP ya no puede
-    agotar el cupo global de faucet, registro ni mint;
+  - por IP y día: faucet 10, registro 10, vault 20. Una sola IP ya no puede agotar el cupo global
+    de faucet ni de registro;
+  - por IP y hora: 10 canjes de invitación rechazados;
   - por dirección: 1 faucet cada 10 min, un soulbound por dirección y para siempre
     (`ALREADY_RESIDENT`, nunca se re-mintea) y un comercio por dirección (`MERCHANT_EXISTS`);
-  - globales por día: faucet 50, registro 20, mint 20, vault 20. Son el techo de lo que el relayer
-    firma en un día, lo pida quien lo pida: 1 000 USDC de faucet, 20 comercios, 20 residentes.
+  - globales por día: faucet 50, registro 20, credenciales 20, vault 20. Son el techo de lo que el
+    relayer firma en un día, lo pida quien lo pida: 1 000 USDC de faucet, 20 comercios, 20
+    residentes.
+- **La credencial de residente exige una invitación** ([Invitaciones](#invitaciones)):
+  - el endpoint anónimo está cerrado, con llaves de operador configuradas o sin ellas;
+  - un código vale una vez: canjes simultáneos del mismo código acaban en una sola emisión, y uno
+    ya canjeado, revocado, vencido o de una llave retirada se rechaza;
+  - emitir y revocar códigos exige la firma de una llave del operador, atada a ese despliegue, a esa
+    ruta y a ese cuerpo, y que no se puede repetir; el relayer solo tiene la clave pública;
+  - los códigos no están en reposo en ninguna parte del servidor: la base guarda su hash, y ni los
+    logs ni la auditoría llevan el código;
+  - emisión, revocación y canje quedan en un registro de solo inserción, encadenado.
 - **La clave de IP no la elige el cliente.** De dónde sale es [configuración explícita](#la-ip-del-cliente):
   la dirección de la conexión o, detrás de un proxy, una cabecera que solo se acepta si la conexión
   viene de ese proxy. Ninguna otra cabecera cuenta (`X-Forwarded-For` tampoco) y Fastify corre sin
@@ -934,21 +1309,33 @@ datos basura on-chain, no dinero.
 
 - **Un atacante con muchas IPs.** Los cupos por IP reparten el servicio entre redes distintas; no
   frenan a quien tiene varias (VPN, proxies; un `/48` de IPv6 son 65 536 claves). Con cinco IPs se
-  agota el faucet del día y con dos, el registro o el mint. Lo único que no puede superar son los
+  agota el faucet del día y con dos, el registro. Lo único que no puede superar son los
   cupos globales: el daño de un día tiene techo, pero ese día los usuarios legítimos se quedan sin
   servicio. Es una denegación barata.
 - **Vaciar el faucet.** 50 faucets diarios son 1 000 USDC, lo que aporta un re-fondeo: con abuso
   sostenido la cuenta admin se queda sin USDC y hay que rellenarla a mano
   ([runbook](#runbook-re-fondear-el-faucet)).
-- **Residentes y comercios falsos.** Hasta 20 de cada uno al día, y el contrato no tiene forma de
-  retirar un soulbound: bastan para distorsionar el quórum de un barrio de demo.
+- **Comercios falsos.** Hasta 20 al día.
+- **Un código en manos de otra persona.** El código es al portador: quien lo tenga —porque se lo
+  reenviaron, lo fotografió o lo encontró— lo canjea para su dirección, y el contrato no tiene forma
+  de retirar un soulbound. Tampoco se comprueba que la dirección sea de quien canjea.
+- **Un operador que emite de más, o su llave en otras manos.** Quien tiene la clave secreta de una
+  llave activa emite los códigos que quiera, hasta el cupo de credenciales del día. La auditoría lo
+  deja escrito; no lo impide. Si la llave se compromete hay que
+  [retirarla](#si-la-llave-del-operador-se-compromete).
+- **Bloquear los canjes de una red.** Diez canjes rechazados en una hora —códigos inventados, pero
+  bien formados— dejan a esa IP, y a todos los que salen por ella, sin poder canjear hasta que pase
+  la hora.
+- **Una auditoría reescrita por quien tiene el archivo.** La cadena detecta una fila alterada o
+  quitada de en medio; quien puede escribir en la base puede recalcularla entera o recortarla por
+  el final, y eso solo se nota contra un [punto de control](#auditoría) guardado fuera.
 - **Gastar el cupo de vault desde una sola IP.** Su cupo por IP es igual al global por defecto
   (20): una IP puede consumir las operaciones del día y dejar la pantalla Yield sin poder mover
   fondos hasta las 00:00 UTC. No se pierde nada, pero se bloquea.
 - **Gastar cupo con peticiones que fallan.** Lo que se rechaza al simular la transacción consume
-  cupo igualmente ([Límites y cupos](#límites-y-cupos)): 10 mints a una dirección que ya es
-  residente responden `409` y aun así agotan el cupo de mint de esa IP; desde dos IPs, el global
-  del día.
+  cupo igualmente ([Límites y cupos](#límites-y-cupos)): 10 registros en un barrio que no existe
+  responden `404` y aun así agotan el cupo de registro de esa IP; desde dos IPs, el global del día.
+  El cupo de credenciales no se gasta así: solo lo consume un canje con un código válido.
 - **Redes compartidas.** El cupo por IP es por red, no por persona: tras una NAT grande, un usuario
   honesto puede encontrarse el cupo gastado por sus vecinos (y los 60/min, compartidos).
 - **Lo que sigue en memoria.** El limitador de 60 por minuto se pierde con un reinicio: su ventana
@@ -989,7 +1376,8 @@ identidad. Lo que falta está **planificado, no implementado**:
 - **Cupos por wallet**, además de los de IP y los globales.
 - **KYC de residentes**
   ([SEP-12](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0012.md)) en
-  lugar del mock: una sesión demuestra que controlas una dirección, no que vivas en el barrio.
+  lugar de la invitación al portador: una sesión demuestra que controlas una dirección, y un código,
+  que alguien te lo dio; ninguna de las dos cosas, que vivas en el barrio.
 
 El plan detallado (decisiones de arquitectura, fases y criterios de aceptación) vive en el monorepo
 `Protocolo_Raiz`: `docs/PLAN_CLAUDE_CODE_SOW.md`, sección **WP7**. El sucesor de fondo sigue siendo
@@ -1202,6 +1590,12 @@ node dist/cli.js jobs settle 41 --not-applied                # no se aplicó, o 
 Con `--applied`, quien reintente con la key recibe el `200` con ese hash y ese ledger, durante 24 h.
 Con `--not-applied`, la key queda libre y la operación se puede pedir de nuevo.
 
+Si la tarea era el canje de una invitación (`redeem-invite`), cerrarla cierra también la
+invitación, en la misma transacción: con `--applied` queda canjeada con ese hash; con
+`--not-applied` vuelve a quedar libre (o revocada, si la revocaron mientras tanto). Mientras la
+tarea siga en revisión la invitación sigue reservada y nadie más puede usarla. El cierre queda en
+la [auditoría](#auditoría) como `job.settled`.
+
 **Si no puedes comprobarlo, no la cierres.** Mientras siga en revisión la operación no se repite;
 cerrarla como «no aplicada» sin saberlo es lo único que puede acabar en una doble ejecución.
 
@@ -1275,6 +1669,20 @@ Y en este repo: `git grep -E "S[A-Z0-9]{55}"` → 0 resultados.
   reintentar con la misma key ya no devuelve siempre el mismo error: devuelve el resultado en
   cuanto la red lo tiene. Compatible con los APK publicados (un código que no conocen lo muestran
   con el mensaje del servidor).
+  **Invitaciones y autoridad del operador:** la credencial de residente solo se emite al canjear un
+  código de invitación (`POST /v1/invites/redeem`); los códigos los emite el operador desde su
+  máquina, firmando con una llave de la que el relayer solo tiene la parte pública
+  (`OPERATOR_KEYS`, rutas `/v1/operator/*`), y de cada código se guarda solo el hash. Registro de
+  auditoría de solo inserción y encadenado, con su punto de control en `/v1/health`. Comandos
+  `raiz-relayer invites keygen|issue|list|revoke` y `audit verify|tail`; `jobs settle` deja evento
+  de auditoría y cierra la invitación de un canje en revisión. Migración 0002. Códigos nuevos:
+  `INVITE_*` y `401 OPERATOR_UNAUTHORIZED`. Variables nuevas: `OPERATOR_KEYS` y
+  `REDEEM_FAILURES_PER_IP_PER_HOUR`; `MINT_PER_IP_DAILY` deja de existir (si sigue definida se
+  ignora, con un `warn`) y `limits.mintPerIpDaily` sale de `/v1/health`. Ver
+  [Invitaciones](#invitaciones). **Cambia para la app:** `POST /v1/mint-resident` responde siempre
+  `403 INVITE_REQUIRED`. La app 0.4.0 ya publicada muestra el mensaje del servidor, que explica
+  que hace falta un código y una versión nueva; hasta que esa versión exista, desde la app no se
+  puede obtener la credencial. El resto de endpoints no cambia.
 - **0.3.1 — Protocolo 30: `/v1/health` vuelve a responder.** Desde que testnet pasó al Protocolo 30,
   `/v1/health` devolvía `503 RPC_UNREACHABLE` con el RPC sano: llamaba a `getLatestLedger`, y el SDK
   17.0.1 no sabe decodificar la cabecera de un ledger de Protocolo 30

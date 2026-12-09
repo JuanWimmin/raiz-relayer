@@ -6,5 +6,6 @@
  */
 import type { Migration } from "../migrate.js";
 import { migration0001 } from "./0001_core.js";
+import { migration0002 } from "./0002_invites.js";
 
-export const MIGRATIONS: readonly Migration[] = [migration0001];
+export const MIGRATIONS: readonly Migration[] = [migration0001, migration0002];

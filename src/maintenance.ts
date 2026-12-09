@@ -14,6 +14,11 @@
  *  - Tareas del diario: las terminadas cuyo plazo de idempotencia ya venció
  *    (`IDEMPOTENCY_TTL_MS`) se borran con sus sobres. Las que siguen abiertas o
  *    en revisión no se borran nunca solas.
+ *  - Nonces de las peticiones del operador: pasados diez minutos su petición ya
+ *    no puede repetirse (la rechaza su fecha) y el nonce sobra.
+ *
+ * Lo que NO se purga: las invitaciones y la auditoría. Son el registro de a
+ * quién se le emitió una credencial y con qué código.
  *
  * Borrar una fila no basta para que el dato deje de estar en disco. La base
  * corre con `secure_delete=ON` (SQLite sobrescribe con ceros lo que borra), y
@@ -23,6 +28,7 @@
  */
 import { isBusyError } from "./db/errors.js";
 import type { Logger } from "./logger.js";
+import { OPERATOR_NONCE_RETENTION_MS } from "./operator/auth.js";
 import { SALT_RETENTION_DAYS, utcDay } from "./pseudonym.js";
 import type { RelayerState } from "./state.js";
 
@@ -35,6 +41,8 @@ export interface MaintenanceResult {
   saltsPurged: number;
   /** Tareas terminadas y vencidas que se borraron del diario. */
   jobsPurged: number;
+  /** Nonces de peticiones del operador que ya no pueden repetirse. */
+  noncesPurged: number;
   /** `true`: el WAL quedó vacío. `false`: otra conexión lo impidió, se reintenta en la próxima pasada. `null`: no hay base. */
   walTruncated: boolean | null;
 }
@@ -46,6 +54,7 @@ export function runMaintenance(state: RelayerState, now: number): MaintenanceRes
   const windowsPurged = state.quotas.purgeExpired(now);
   const saltsPurged = state.salts.purgeBefore(today - SALT_RETENTION_DAYS + 1);
   const jobsPurged = state.journal.purgeExpired(now);
+  const noncesPurged = state.operatorKeys.purgeNonces(now - OPERATOR_NONCE_RETENTION_MS);
 
   let walTruncated: boolean | null = null;
   if (state.db !== null) {
@@ -58,7 +67,7 @@ export function runMaintenance(state: RelayerState, now: number): MaintenanceRes
       walTruncated = false;
     }
   }
-  return { windowsPurged, saltsPurged, jobsPurged, walTruncated };
+  return { windowsPurged, saltsPurged, jobsPurged, noncesPurged, walTruncated };
 }
 
 export interface MaintenanceLoop {
@@ -83,8 +92,9 @@ export function scheduleMaintenance(state: RelayerState, logger: Pick<Logger, "i
       logger.warn("mantenimiento: la base está ocupada; la purga se reintenta en la próxima pasada");
       return;
     }
-    if (result.windowsPurged > 0 || result.saltsPurged > 0 || result.jobsPurged > 0 || result.walTruncated === false) {
-      logger.info(result, "mantenimiento: purga de cupos, sales y tareas vencidos");
+    const purged = result.windowsPurged + result.saltsPurged + result.jobsPurged + result.noncesPurged;
+    if (purged > 0 || result.walTruncated === false) {
+      logger.info(result, "mantenimiento: purga de cupos, sales, tareas y nonces vencidos");
     }
   }, MAINTENANCE_INTERVAL_MS);
   timer.unref();

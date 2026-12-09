@@ -22,9 +22,9 @@
 import { join } from "node:path";
 import type { LightMyRequestResponse } from "fastify";
 import { describe, expect, it } from "vitest";
-import { freshAddr, testConfig } from "../helpers/app.js";
+import { testConfig } from "../helpers/app.js";
 import type { Behavior, FakeChain } from "../helpers/chain.js";
-import { type ErrorBody, type Relayer, advance, bootRelayer, drive, fakeNetwork, flush, mint } from "../helpers/relayer.js";
+import { type ErrorBody, type Relayer, advance, bootRelayer, deposit, drive, fakeNetwork, flush, freshAmount } from "../helpers/relayer.js";
 import { tmpDir } from "../helpers/tmp.js";
 
 const KEY = "operacion-1";
@@ -175,17 +175,17 @@ describe("matriz de puntos de caída", () => {
     const config = testConfig();
     const chain = fakeNetwork({ behavior });
     const file = join(tmpDir(), "relayer.db");
-    const address = freshAddr();
+    const amount = freshAmount();
 
     // ── Primer proceso: llega al punto y muere ──────────────────────────────
     const first = await bootRelayer(file, chain, { config });
-    await reach({ chain, relayer: first, send: () => mint(first, KEY, address) });
+    await reach({ chain, relayer: first, send: () => deposit(first, KEY, amount) });
     first.kill();
     chain.freezeAt = undefined;
 
     // ── Segundo proceso: mismo archivo, memoria nueva, recuperación ─────────
     const second = await bootRelayer(file, chain, { config });
-    const retry = (): Promise<LightMyRequestResponse> => drive(mint(second, KEY, address));
+    const retry = (): Promise<LightMyRequestResponse> => drive(deposit(second, KEY, amount));
 
     const one = await retry();
     expectTruthful(chain, one);
@@ -247,15 +247,15 @@ describe("matriz de puntos de caída", () => {
       const config = testConfig();
       const chain = fakeNetwork({ behavior: "ok" });
       const file = join(tmpDir(), "relayer.db");
-      const address = freshAddr();
+      const amount = freshAmount();
       const first = await bootRelayer(file, chain, { config });
-      await reach({ chain, relayer: first, send: () => mint(first, KEY, address) });
+      await reach({ chain, relayer: first, send: () => deposit(first, KEY, amount) });
       const signed = first.journal.pendingAttempt()?.txHash;
       first.kill();
       chain.freezeAt = undefined;
 
       const second = await bootRelayer(file, chain, { config });
-      const res = await drive(mint(second, KEY, address));
+      const res = await drive(deposit(second, KEY, amount));
       expect(res.statusCode).toBe(200);
       // El hash que devuelve el reintento es el del sobre que firmó el proceso muerto.
       expect(res.json<{ txHash: string }>().txHash).toBe(signed);

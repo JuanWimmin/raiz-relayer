@@ -8,6 +8,8 @@
 import { StrKey } from "@stellar/stellar-sdk";
 import { z } from "zod";
 import { RelayerError } from "./errors.js";
+import { INVITE_BATCH_MAX, INVITE_LIST_MAX } from "./invites/store.js";
+import { OPERATOR_KEY_ID_RE } from "./operator/keys.js";
 import { MERCHANT_CATEGORIES } from "./types.js";
 
 /* Mensajes por defecto de zod en español (los custom ya lo están). Es un
@@ -54,11 +56,57 @@ export const registerMerchantBody = z.object({
 });
 export type RegisterMerchantBody = z.infer<typeof registerMerchantBody>;
 
-export const mintResidentBody = z.object({
+/**
+ * Canje de una invitación. `code` es lo que tecleó la persona, tal cual: su
+ * forma la valida src/invites/code.ts, que responde INVITE_MALFORMED y no un
+ * error de validación.
+ */
+export const redeemInviteBody = z.object({
+  code: z.string(),
   address: strkey,
-  barrioId: hex64,
 });
-export type MintResidentBody = z.infer<typeof mintResidentBody>;
+export type RedeemInviteBody = z.infer<typeof redeemInviteBody>;
+
+// ─── Rutas del operador ───────────────────────────────────────────────────────
+// Los cuerpos son ESTRICTOS: un campo que no esté aquí se rechaza. En la
+// emisión eso deja a la API sin ningún sitio donde quepa un código en claro.
+
+const batchId = z.string().regex(/^[0-9a-f]{16}$/, "debe ser un id de lote (16 caracteres hex)");
+const operatorKeyId = z.string().regex(OPERATOR_KEY_ID_RE, "debe ser el id de una llave del operador");
+const inviteId = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
+
+export const issueInvitesBody = z.strictObject({
+  /** Territorio para el que valen los códigos (en v1, el id del barrio). */
+  territoryId: hex64.transform((s) => s.toLowerCase()),
+  /** Vencimiento en segundos Unix. El rango (de 5 minutos a 90 días) lo comprueba el almacén, que tiene el reloj. */
+  expiresAt: z.number().int().min(1).max(99_999_999_999),
+  /** SHA-256 con prefijo de dominio de cada código, en hex. Nunca el código. */
+  codeHashes: z
+    .array(hex64.transform((s) => s.toLowerCase()))
+    .min(1)
+    .max(INVITE_BATCH_MAX),
+});
+export type IssueInvitesBody = z.infer<typeof issueInvitesBody>;
+
+export const revokeInvitesBody = z.union(
+  [
+    z.strictObject({ ids: z.array(inviteId).min(1).max(INVITE_BATCH_MAX) }),
+    z.strictObject({ batchId }),
+    z.strictObject({ issuerKeyId: operatorKeyId }),
+    z.strictObject({ all: z.literal(true) }),
+  ],
+  { error: "indica exactamente uno de: ids, batchId, issuerKeyId o all (true)" },
+);
+export type RevokeInvitesBody = z.infer<typeof revokeInvitesBody>;
+
+export const listInvitesQuery = z.strictObject({
+  batchId: batchId.optional(),
+  issuerKeyId: operatorKeyId.optional(),
+  status: z.enum(["issued", "reserved", "redeemed", "revoked"]).optional(),
+  after: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  limit: z.coerce.number().int().min(1).max(INVITE_LIST_MAX).optional(),
+});
+export type ListInvitesQuery = z.infer<typeof listInvitesQuery>;
 
 export const faucetBody = z.object({
   address: strkey,
@@ -82,12 +130,21 @@ export type VaultRedeemBody = z.infer<typeof vaultRedeemBody>;
  * concatenados ("campo: mensaje; campo2: mensaje").
  */
 export function parseBody<T>(schema: z.ZodType<T>, body: unknown): T {
-  const result = schema.safeParse(body);
+  return parseInput(schema, body, "Body inválido", "(body)");
+}
+
+/** Lo mismo para los parámetros de la URL. */
+export function parseQuery<T>(schema: z.ZodType<T>, query: unknown): T {
+  return parseInput(schema, query, "Parámetros inválidos", "(query)");
+}
+
+function parseInput<T>(schema: z.ZodType<T>, input: unknown, what: string, root: string): T {
+  const result = schema.safeParse(input);
   if (result.success) return result.data;
   const issues = result.error.issues.map((issue) => {
-    const path = issue.path.length > 0 ? issue.path.map(String).join(".") : "(body)";
+    const path = issue.path.length > 0 ? issue.path.map(String).join(".") : root;
     return `${path}: ${issue.message}`;
   });
   const joined = issues.join("; ");
-  throw new RelayerError("VALIDATION_ERROR", `Body inválido: ${joined}`, { issues: joined });
+  throw new RelayerError("VALIDATION_ERROR", `${what}: ${joined}`, { issues: joined });
 }

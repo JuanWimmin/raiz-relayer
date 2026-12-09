@@ -4,8 +4,10 @@
  * Orden: config (falla rápido y sin stack si está mal) → logger → base de datos
  * (se abre y se comprueba el esquema; si no está al día el proceso sale con 1 y
  * dice qué comando correr, salvo con MIGRATE_ON_START=true; después se purga lo
- * vencido, y se repite cada hora; y se cierran en el diario las tareas que el
- * proceso anterior dejó abiertas sin ningún sobre en vuelo) → verificación
+ * vencido, y se repite cada hora; se reflejan en la base las llaves del operador
+ * de OPERATOR_KEYS, y si la configuración pide reactivar una llave retirada el
+ * proceso sale con 1; y se cierran en el diario las tareas que el proceso
+ * anterior dejó abiertas sin ningún sobre en vuelo) → verificación
  * on-chain del firmante (¿la clave configurada puede firmar por la cuenta
  * admin?; si no, el proceso se niega a arrancar) → servicio Stellar → app HTTP
  * (si quedó un sobre firmado sin resultado, se le pregunta a la red antes de
@@ -25,6 +27,7 @@ import { recoverAtStartup, watchPending } from "./journal/startup.js";
 import type { RecoveryReport } from "./journal/store.js";
 import { createLogger, type Logger } from "./logger.js";
 import { runMaintenance, scheduleMaintenance } from "./maintenance.js";
+import { OPERATOR_PURPOSE_INVITES, OperatorKeysError } from "./operator/keys.js";
 import { type RelayerState, sqliteState } from "./state.js";
 import { createClients } from "./stellar/client.js";
 import { createStellarService } from "./stellar/service.js";
@@ -111,6 +114,19 @@ async function main(): Promise<void> {
       const purged = runMaintenance(state, Date.now());
       logger.info({ databasePath: db.path, schemaVersion: status.current, ...purged }, "base de datos lista");
 
+      /* Las llaves del operador: lo que diga OPERATOR_KEYS se refleja en la
+       * base. Una llave que ya no aparece queda retirada, y sus códigos dejan
+       * de canjearse desde ahora. Si la configuración contradice lo que consta
+       * (reactivar una llave retirada, cambiarle la clave a un id) no se
+       * arranca: es un error de quien configura, no algo que adivinar. */
+      const keySync = state.operatorKeys.sync(config.operatorKeys);
+      const invitesEnabled = state.operatorKeys.hasActive(OPERATOR_PURPOSE_INVITES);
+      if (keySync.added.length > 0 || keySync.retired.length > 0) {
+        logger.warn({ added: keySync.added, retired: keySync.retired }, "llaves del operador: cambios respecto al arranque anterior");
+      }
+      if (invitesEnabled) logger.info("invitaciones activas: hay una llave de operador para emitirlas");
+      else logger.warn("sin llave de operador activa: no se pueden emitir ni canjear invitaciones, y no se emiten credenciales");
+
       /* Las tareas que el proceso anterior dejó abiertas ya no tienen quien las
        * corra. Las que no llegaron a firmar nada se abortan aquí, antes de
        * atender a nadie; la que tenga un sobre sin resultado se queda como
@@ -123,6 +139,11 @@ async function main(): Promise<void> {
   } catch (e) {
     if (isDbError(e)) {
       logger.fatal({ code: e.code, databasePath: config.databasePath }, e.message);
+      exitAfterFlush(logger, 1);
+      return;
+    }
+    if (e instanceof OperatorKeysError) {
+      logger.fatal(`${e.message} El relayer no arranca hasta que OPERATOR_KEYS sea coherente con lo que ya consta.`);
       exitAfterFlush(logger, 1);
       return;
     }
