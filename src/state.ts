@@ -5,15 +5,16 @@
  * reinicio. `memoryState` es para tests que no necesitan disco; con él nada
  * sobrevive al proceso.
  *
- * El diario de tareas, las invitaciones, las llaves del operador y la auditoría
- * no tienen una versión propia en memoria: en `memoryState` corren sobre una
- * base SQLite en memoria, con el mismo esquema. Así sus reglas están escritas
- * una sola vez.
+ * El diario de tareas, las invitaciones, las llaves del operador, la auditoría
+ * y el índice de eventos no tienen una versión propia en memoria: en
+ * `memoryState` corren sobre una base SQLite en memoria, con el mismo esquema.
+ * Así sus reglas están escritas una sola vez.
  */
 import { AuditLog } from "./audit/log.js";
 import { migrate } from "./db/migrate.js";
 import { type Db, openMemoryDatabase } from "./db/open.js";
 import { transaction } from "./db/tx.js";
+import { EventStore } from "./events/store.js";
 import { InviteStore } from "./invites/store.js";
 import { Journal } from "./journal/store.js";
 import { OperatorKeys } from "./operator/keys.js";
@@ -35,6 +36,8 @@ export interface RelayerState {
   operatorKeys: OperatorKeys;
   /** Invitaciones. Está suscrito al diario: el resultado de un canje se anota con el de su tarea. */
   invites: InviteStore;
+  /** Índice de eventos de los contratos: fuentes, eventos decodificados y huecos. */
+  events: EventStore;
   /**
    * Corre `fn` como una sola unidad sobre todo el estado: si lanza, no queda
    * nada de lo que escribió (ni cupos consumidos ni tareas registradas). `fn`
@@ -49,13 +52,13 @@ export interface StateOptions {
 }
 
 /** Lo que vive siempre en una base SQLite, sea un archivo o esté en memoria. */
-function onDatabase(db: Db, opts: StateOptions): Pick<RelayerState, "journal" | "audit" | "operatorKeys" | "invites"> {
+function onDatabase(db: Db, opts: StateOptions): Pick<RelayerState, "journal" | "audit" | "operatorKeys" | "invites" | "events"> {
   const journal = new Journal(db, { now: opts.now });
   const audit = new AuditLog(db, { now: opts.now });
   const operatorKeys = new OperatorKeys(db, { audit, now: opts.now });
   const invites = new InviteStore(db, { audit, now: opts.now });
   journal.subscribe((job) => invites.onJobClosed(job));
-  return { journal, audit, operatorKeys, invites };
+  return { journal, audit, operatorKeys, invites, events: new EventStore(db, { now: opts.now }) };
 }
 
 export function sqliteState(db: Db, opts: StateOptions = {}): RelayerState {

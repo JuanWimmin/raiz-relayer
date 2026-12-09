@@ -13,9 +13,14 @@ import {
 } from "../../src/db/migrate.js";
 import { migration0001 } from "../../src/db/migrations/0001_core.js";
 import { migration0002 } from "../../src/db/migrations/0002_invites.js";
+import { migration0003 } from "../../src/db/migrations/0003_events.js";
 import { MIGRATIONS } from "../../src/db/migrations/index.js";
 import { type Db, openDatabase } from "../../src/db/open.js";
+import { AuditLog } from "../../src/audit/log.js";
+import { eventSourcesFor } from "../../src/events/sources.js";
 import { generateInviteCode, hashInviteCode } from "../../src/invites/code.js";
+import { InviteStore } from "../../src/invites/store.js";
+import { OperatorKeys } from "../../src/operator/keys.js";
 import { sqliteState } from "../../src/state.js";
 import { expectDbError } from "../helpers/expect.js";
 import { FIXTURE_ROWS, FIXTURE_T0, insertFixtureRows, readFixtureTables } from "../helpers/fixture.js";
@@ -65,6 +70,9 @@ describe("migraciones", () => {
     expect(tables(db)).toEqual([
       "audit_events",
       "daily_salts",
+      "event_gaps",
+      "event_sources",
+      "events",
       "invites",
       "job_attempts",
       "jobs",
@@ -228,8 +236,11 @@ describe("las migraciones no cambian sin que se note", () => {
     expect(migration0002.version).toBe(2);
     expect(migration0002.name).toBe("invites");
     expect(migrationChecksum(migration0002)).toBe("aec6d2958b3e1d4a2675d6b42520342a121b70ede60d1a63fbb1edee195b5786");
+    expect(migration0003.version).toBe(3);
+    expect(migration0003.name).toBe("events");
+    expect(migrationChecksum(migration0003)).toBe("390de8cea5c239fd30216fb34ee73b3ca423bdae25bb404cda6719df6f1c372c");
     // Una migración nueva se fija aquí en el mismo PR que la añade.
-    expect(MIGRATIONS.map((m) => m.version)).toEqual([1, 2]);
+    expect(MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3]);
   });
 
   it("el SQL va en ASCII y sin retornos de carro, se haya clonado el repo como se haya clonado", () => {
@@ -416,10 +427,11 @@ describe("de la versión 1 a la 2: invitaciones, llaves del operador y auditorí
     const { db, file } = fresh();
     migrate(db, { migrations: [migration0001], now: () => FIXTURE_T0 });
     insertFixtureRows(db);
-    expect(inspectSchema(db)).toMatchObject({ state: "behind", current: 1, pending: [2] });
+    const UP_TO_2 = [migration0001, migration0002];
+    expect(inspectSchema(db, UP_TO_2)).toMatchObject({ state: "behind", current: 1, pending: [2] });
 
     const later = FIXTURE_T0 + 3_600_000;
-    const result = migrate(db, { now: () => later });
+    const result = migrate(db, { migrations: UP_TO_2, now: () => later });
     expect(result).toMatchObject({ from: 1, to: 2, applied: [2] });
     expect(readFixtureTables(db)).toEqual(FIXTURE_ROWS);
     expect(tables(db)).toEqual(expect.arrayContaining(["audit_events", "invites", "operator_keys", "operator_nonces"]) as string[]);
@@ -437,6 +449,8 @@ describe("de la versión 1 a la 2: invitaciones, llaves del operador y auditorí
     expect(tables(before)).not.toContain("invites");
 
     // Y lo nuevo funciona sobre lo viejo: una invitación se reserva para una tarea que ya estaba en el diario.
+    // (El relayer de hoy necesita el esquema entero, así que antes se aplica lo que falta.)
+    migrate(db, { now: () => later + 1_000 });
     const state = sqliteState(db, { now: () => later });
     state.operatorKeys.sync([{ id: "op-1", publicKey: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF", purpose: "invites", status: "active" }]);
     const hash = hashInviteCode(generateInviteCode());
@@ -554,5 +568,163 @@ describe("esquema de la versión 2", () => {
     // Los tres triggers son parte del esquema: quitar uno es cambiar la migración.
     const triggers = db.prepare<{ name: string }>("SELECT name FROM sqlite_schema WHERE type = 'trigger' ORDER BY name").all();
     expect(triggers.map((t) => t.name)).toEqual(["audit_events_no_delete", "audit_events_no_replace", "audit_events_no_update"]);
+  });
+});
+
+describe("de la versión 2 a la 3: índice de eventos", () => {
+  it("[TM-DUR-01] una base en la versión 2 con datos migra a la 3 sin perder una fila, y deja su instantánea previa", () => {
+    const { db, file } = fresh();
+    const UP_TO_2 = [migration0001, migration0002];
+    migrate(db, { migrations: UP_TO_2, now: () => FIXTURE_T0 });
+    insertFixtureRows(db);
+    // Lo que trajo la versión 2, escrito con el código de verdad: una llave, dos invitaciones y su auditoría.
+    const audit = new AuditLog(db, { now: () => FIXTURE_T0 });
+    new OperatorKeys(db, { audit, now: () => FIXTURE_T0 }).sync([
+      { id: "op-1", publicKey: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF", purpose: "invites", status: "active" },
+    ]);
+    const hashes = [hashInviteCode(generateInviteCode()), hashInviteCode(generateInviteCode())];
+    new InviteStore(db, { audit, now: () => FIXTURE_T0 }).issue({
+      issuerKeyId: "op-1",
+      territoryId: "11".repeat(32),
+      expiresAt: FIXTURE_T0 + 86_400_000,
+      codeHashes: hashes,
+    });
+    const V2_TABLES = ["audit_events", "invites", "operator_keys", "operator_nonces"];
+    const dump = (source: Db): unknown[][] => V2_TABLES.map((table) => source.prepare(`SELECT * FROM "${table}" ORDER BY 1`).all());
+    const before = dump(db);
+    expect(before.map((rows) => rows.length)).toEqual([2, 2, 1, 0]);
+    expect(inspectSchema(db)).toMatchObject({ state: "behind", current: 2, pending: [3] });
+
+    const later = FIXTURE_T0 + 3_600_000;
+    const result = migrate(db, { now: () => later });
+    expect(result).toMatchObject({ from: 2, to: 3, applied: [3] });
+    expect(readFixtureTables(db)).toEqual(FIXTURE_ROWS);
+    expect(dump(db)).toEqual(before);
+    for (const table of ["event_sources", "events", "event_gaps"]) {
+      expect(db.prepare<{ n: number }>(`SELECT count(*) AS n FROM "${table}"`).get()).toEqual({ n: 0 });
+    }
+    expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(db.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
+
+    // La instantánea previa está en la versión 2, con las mismas filas y sin las tablas nuevas.
+    expect(result.snapshot?.path).toBe(`${file}.pre-migrate-v2-${fileStamp(later)}`);
+    const snapshot = closing(openDatabase(result.snapshot?.path ?? "", { readOnly: true }));
+    expect(inspectSchema(snapshot)).toMatchObject({ state: "behind", current: 2, pending: [3] });
+    expect(readFixtureTables(snapshot)).toEqual(FIXTURE_ROWS);
+    expect(dump(snapshot)).toEqual(before);
+    expect(tables(snapshot)).not.toContain("events");
+
+    // Y lo nuevo funciona sobre lo viejo: el índice guarda una página, y la auditoría sigue encadenada.
+    const state = sqliteState(db, { now: () => later });
+    const [payments] = eventSourcesFor({ pool: "CD775D33SPEO3BTAZIEQTQGN6HERTR5YNEQOZWWKXLDKLJ2B34LCKBE2", treasury: "CACZWU3BXMCHI23CFN2GTPWCGSQKABMYF7EOMA2J63RMGAEZVXDFPATB" });
+    const source = state.events.createSource(payments!, 1_000);
+    const id = "0000004294967296000-0000000000";
+    state.events.commit(source.id, {
+      expectedCursor: null,
+      cursor: id,
+      lastLedger: 999,
+      events: [{ id, ledger: 1_000, closedAt: later, txHash: "ab".repeat(32), territoryId: "11".repeat(32), payload: { amount: "1" } }],
+    });
+    expect(state.events.list({ throughLedger: 1_000, limit: 10 }).map((e) => e.id)).toEqual([id]);
+    expect(state.audit.verify()).toMatchObject({ ok: true, count: 2 });
+    expect(state.invites.findByHash(hashes[0]!)).toMatchObject({ status: "issued", issuerActive: true });
+  });
+});
+
+describe("esquema de la versión 3", () => {
+  const POOL = "CD775D33SPEO3BTAZIEQTQGN6HERTR5YNEQOZWWKXLDKLJ2B34LCKBE2";
+  function migrated(): Db {
+    const { db } = fresh();
+    migrate(db, { now: () => T0 });
+    return db;
+  }
+  const insertSource = (db: Db, over: Record<string, string | number | null> = {}): number =>
+    db
+      .prepare("INSERT INTO event_sources (contract_id, kind, schema_version, start_ledger) VALUES (:contract_id, :kind, :schema_version, :start_ledger)")
+      .run({ contract_id: POOL, kind: "payment", schema_version: 1, start_ledger: 1_000, ...over }).lastInsertRowid;
+  const insertEvent = (db: Db, over: Record<string, string | number | null> = {}): unknown =>
+    db
+      .prepare(
+        "INSERT INTO events (id, source_id, ledger, closed_at, tx_hash, event_index, territory_id, payload) " +
+          "VALUES (:id, :source_id, :ledger, :closed_at, :tx_hash, :event_index, :territory_id, :payload)",
+      )
+      .run({ id: "e1", source_id: 1, ledger: 1_000, closed_at: T0, tx_hash: "ab".repeat(32), event_index: 0, territory_id: "11".repeat(32), payload: "{}", ...over });
+  const insertGap = (db: Db, over: Record<string, string | number | null> = {}): unknown =>
+    db
+      .prepare("INSERT INTO event_gaps (source_id, from_ledger, to_ledger, detected_at, reason) VALUES (:source_id, :from_ledger, :to_ledger, :detected_at, :reason)")
+      .run({ source_id: 1, from_ledger: 1_000, to_ledger: 2_000, detected_at: T0, reason: "retention", ...over });
+
+  it("una fuente por contrato y tipo de evento, con versión y punto de partida válidos; su id no se reutiliza", () => {
+    const db = migrated();
+    const first = insertSource(db);
+    expect(() => insertSource(db)).toThrow(/UNIQUE constraint failed: event_sources.contract_id, event_sources.kind/);
+    expect(() => insertSource(db, { kind: "" })).toThrow(/CHECK constraint failed/);
+    expect(() => insertSource(db, { kind: "execution", schema_version: 0 })).toThrow(/CHECK constraint failed/);
+    expect(() => insertSource(db, { kind: "execution", start_ledger: 0 })).toThrow(/CHECK constraint failed/);
+    expect(() => insertSource(db, { kind: "execution", start_ledger: "mil" })).toThrow(/cannot store TEXT value in INTEGER column/);
+    expect(() => insertSource(db, { kind: null })).toThrow(/NOT NULL constraint failed/);
+    // Una fuente recién creada no tiene cursor ni nada leído.
+    expect(db.prepare("SELECT cursor, last_ledger, updated_at FROM event_sources").all()).toEqual([{ cursor: null, last_ledger: null, updated_at: null }]);
+
+    const second = insertSource(db, { kind: "execution" });
+    db.prepare("DELETE FROM event_sources WHERE id = ?").run([second]);
+    expect(insertSource(db, { kind: "execution" })).toBe(second + 1);
+    expect(first).toBe(1);
+  });
+
+  it("[TM-EVT-01] un evento cabe una sola vez: por su id, y por su transacción y su posición dentro de la fuente", () => {
+    const db = migrated();
+    insertSource(db);
+    insertSource(db, { kind: "execution" });
+    insertEvent(db);
+    // El mismo id no entra dos veces, aunque diga venir de otra transacción...
+    expect(() => insertEvent(db, { tx_hash: "ef".repeat(32) })).toThrow(/UNIQUE constraint failed: events.id/);
+    // ...ni la misma posición de la misma transacción con otro id.
+    expect(() => insertEvent(db, { id: "e2" })).toThrow(/UNIQUE constraint failed: events.tx_hash, events.event_index, events.source_id/);
+    // Otra posición, otra transacción u otra fuente sí son otro evento.
+    insertEvent(db, { id: "e2", event_index: 1 });
+    insertEvent(db, { id: "e3", tx_hash: "cd".repeat(32) });
+    insertEvent(db, { id: "e4", source_id: 2 });
+    expect(db.prepare("SELECT count(*) AS n FROM events").get()).toEqual({ n: 4 });
+  });
+
+  it("un evento es de una fuente que existe y lleva todos sus datos, con su tipo; la fuente de un evento no se puede borrar", () => {
+    const db = migrated();
+    insertSource(db);
+    expect(() => insertEvent(db, { source_id: 99 })).toThrow(/FOREIGN KEY constraint failed/);
+    expect(() => insertEvent(db, { ledger: "mil" })).toThrow(/cannot store TEXT value in INTEGER column/);
+    expect(() => insertEvent(db, { closed_at: "ayer" })).toThrow(/cannot store TEXT value in INTEGER column/);
+    for (const column of ["id", "source_id", "ledger", "closed_at", "tx_hash", "event_index", "payload"]) {
+      expect(() => insertEvent(db, { [column]: null }), column).toThrow(/NOT NULL constraint failed/);
+    }
+    // El territorio es lo único opcional.
+    insertEvent(db, { territory_id: null });
+    expect(() => db.prepare("DELETE FROM event_sources WHERE id = 1").run()).toThrow(/FOREIGN KEY constraint failed/);
+  });
+
+  it("[TM-EVT-02] un hueco es un rango de ledgers de una fuente, con su motivo, y no se anota dos veces", () => {
+    const db = migrated();
+    insertSource(db);
+    insertGap(db);
+    expect(() => insertGap(db)).toThrow(/UNIQUE constraint failed/);
+    // El mismo rango con otro motivo es otro hueco; un ledger solo también es un rango.
+    insertGap(db, { reason: "undecodable" });
+    insertGap(db, { from_ledger: 3_000, to_ledger: 3_000 });
+    expect(() => insertGap(db, { from_ledger: 2_001, to_ledger: 2_000 })).toThrow(/CHECK constraint failed/);
+    expect(() => insertGap(db, { from_ledger: 0, to_ledger: 10 })).toThrow(/CHECK constraint failed/);
+    expect(() => insertGap(db, { from_ledger: 5_000, to_ledger: 6_000, reason: "" })).toThrow(/CHECK constraint failed/);
+    expect(() => insertGap(db, { from_ledger: 5_000, to_ledger: 6_000, source_id: 99 })).toThrow(/FOREIGN KEY constraint failed/);
+    expect(() => insertGap(db, { from_ledger: 5_000, to_ledger: 6_000, detected_at: null })).toThrow(/NOT NULL constraint failed/);
+    expect(db.prepare("SELECT count(*) AS n FROM event_gaps").get()).toEqual({ n: 3 });
+    // Una fuente con huecos tampoco se puede borrar.
+    expect(() => db.prepare("DELETE FROM event_sources WHERE id = 1").run()).toThrow(/FOREIGN KEY constraint failed/);
+  });
+
+  it("los índices de la lista de eventos son parte del esquema", () => {
+    const db = migrated();
+    const indexes = db
+      .prepare<{ name: string }>("SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'events' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+      .all();
+    expect(indexes.map((i) => i.name)).toEqual(["events_source", "events_territory"]);
   });
 });

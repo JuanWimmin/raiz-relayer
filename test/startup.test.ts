@@ -53,6 +53,8 @@ interface LogLine {
   schemaVersion?: number;
   from?: number;
   to?: number;
+  kind?: string;
+  failures?: number;
 }
 
 function parseLogs(stdout: string): LogLine[] {
@@ -133,6 +135,44 @@ describe("arranque del servidor", () => {
     expect(migrated).toMatchObject({ level: 40, from: 0, to: MIGRATIONS.length });
     const ready = logs.find((line) => line.msg === "base de datos lista");
     expect(ready).toMatchObject({ level: 30, databasePath: file, schemaVersion: MIGRATIONS.length });
+    expect(logs.filter((line) => line.level >= 50)).toEqual([]);
+  });
+});
+
+describe("arranque del índice de eventos", () => {
+  const INDEX = "índice de eventos";
+
+  it("arranca cuando el relayer ya escucha; con el RPC caído avisa, lo vuelve a intentar y el relayer sigue en pie", { timeout: 90_000 }, async () => {
+    const file = join(tmpDir(), "relayer.db");
+    // Hasta el segundo fallo seguido de una fuente: prueba que la primera pasada no tumbó nada y que hubo otra.
+    const logs = await runUntil(
+      serverEnv({ DATABASE_PATH: file, MIGRATE_ON_START: "true", PORT: "18082", EVENT_INDEX_POLL_MS: "1000" }),
+      (line) => line.msg.startsWith(INDEX) && line.failures === 2,
+    );
+
+    const listening = logs.findIndex((line) => line.msg.includes("escuchando en 127.0.0.1:18082"));
+    const firstTry = logs.findIndex((line) => line.msg.startsWith(INDEX));
+    expect(listening).toBeGreaterThanOrEqual(0);
+    expect(firstTry).toBeGreaterThan(listening);
+    const warnings = logs.filter((line) => line.msg.startsWith(INDEX) && line.level === 40);
+    expect(warnings.filter((line) => line.failures === 1).map((line) => line.kind)).toEqual(["payment", "execution"]);
+    expect(warnings.some((line) => line.failures === 2)).toBe(true);
+    // Un RPC que no contesta no es un error del relayer, y mucho menos uno fatal.
+    expect(logs.filter((line) => line.level >= 50)).toEqual([]);
+
+    // Y no inventó nada: sin saber qué conserva el RPC, no hay fuentes ni cursor.
+    const db = closing(openDatabase(file, { readOnly: true }));
+    expect(db.prepare("SELECT count(*) AS n FROM event_sources").get()).toEqual({ n: 0 });
+  });
+
+  it("con EVENT_INDEX_ENABLED=false no se programa, y lo dice al arrancar", { timeout: 90_000 }, async () => {
+    const file = join(tmpDir(), "relayer.db");
+    const logs = await runUntil(
+      serverEnv({ DATABASE_PATH: file, MIGRATE_ON_START: "true", PORT: "18083", EVENT_INDEX_ENABLED: "false" }),
+      (line) => line.msg.startsWith(`${INDEX} apagado`),
+    );
+    expect(logs.some((line) => line.msg.includes("escuchando en 127.0.0.1:18083"))).toBe(true);
+    expect(logs.filter((line) => line.msg.startsWith(INDEX)).map((line) => line.level)).toEqual([40]);
     expect(logs.filter((line) => line.level >= 50)).toEqual([]);
   });
 });

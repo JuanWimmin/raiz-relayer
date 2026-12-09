@@ -1,0 +1,404 @@
+/**
+ * Almacén del índice de eventos (migración 0003): fuentes, eventos y huecos.
+ *
+ * Lo que garantiza, y por qué:
+ *
+ *  - **Cada evento de la cadena queda una sola vez.** Una página de `getEvents`
+ *    se confirma entera en una transacción: sus eventos, los huecos que se
+ *    detectaron y el cursor nuevo de la fuente (`commit`). Si el proceso muere
+ *    antes, no queda nada y la página se vuelve a pedir con el cursor anterior;
+ *    si muere después, ya está todo y el cursor apunta a la siguiente. El id del
+ *    evento es la llave primaria: un evento que llega repetido no se duplica.
+ *  - **Lo que no cuadra no se acepta en silencio.** Un evento que llega con un
+ *    id ya guardado y otro contenido, una página pedida con un cursor que ya no
+ *    es el de la fuente (otro proceso la movió) o un cursor que retrocede hacen
+ *    fallar el `commit` entero con `EventIndexError`: no se escribe nada y el
+ *    cursor no avanza.
+ *  - **Los huecos no se borran.** Son rangos de ledgers en los que el índice
+ *    puede no tenerlo todo: los que el RPC ya no conservaba cuando se fueron a
+ *    leer (`retention`) y los de un evento que esta versión no supo decodificar
+ *    (`undecodable`).
+ *
+ * Los eventos y los huecos no se purgan nunca. Aquí no entra la dirección de
+ * quien pagó: el decodificador no la devuelve (src/events/decode.ts).
+ */
+import type { Db, Statement } from "../db/open.js";
+import { transaction } from "../db/tx.js";
+import { canonicalJson } from "../idempotency.js";
+import { eventIndexOf } from "./cursor.js";
+import type { EventSourceSpec } from "./sources.js";
+
+export type EventGapReason = "retention" | "undecodable";
+
+export type EventIndexErrorCode =
+  /** Llegó un evento con un id que ya está guardado y con otro contenido. */
+  | "EVENT_CONFLICT"
+  /** La página se pidió con un cursor que ya no es el de la fuente. */
+  | "CURSOR_MOVED"
+  /** El cursor nuevo queda por detrás de lo que ya estaba leído. */
+  | "CURSOR_REGRESSED"
+  /** El cursor o el id de un evento no tienen la forma esperada. */
+  | "CURSOR_FORMAT"
+  /** Un evento llegó sin alguno de sus datos de cabecera (ledger, hora, transacción). */
+  | "EVENT_MALFORMED"
+  /** El RPC no dijo qué rango de ledgers conserva. */
+  | "RANGE_UNKNOWN"
+  /** La fuente no existe. Es un error de programación. */
+  | "SOURCE_UNKNOWN";
+
+export class EventIndexError extends Error {
+  readonly code: EventIndexErrorCode;
+
+  constructor(code: EventIndexErrorCode, message: string) {
+    super(message);
+    this.name = "EventIndexError";
+    this.code = code;
+  }
+}
+
+export interface EventSource {
+  id: number;
+  contractId: string;
+  kind: string;
+  schemaVersion: number;
+  /** Primer ledger que el índice dice cubrir para esta fuente. */
+  startLedger: number;
+  /** Cursor del RPC para la página siguiente; `null` si todavía no se leyó ninguna. */
+  cursor: string | null;
+  /** Último ledger leído entero; `null` si todavía no se leyó ninguno. */
+  lastLedger: number | null;
+  /** Cuándo se confirmó la última página (milisegundos Unix). */
+  updatedAt: number | null;
+}
+
+export interface NewEvent {
+  /** El id que da el RPC. */
+  id: string;
+  ledger: number;
+  /** Cierre del ledger, en milisegundos Unix. */
+  closedAt: number;
+  txHash: string;
+  territoryId: string | null;
+  payload: Record<string, string>;
+}
+
+export interface NewGap {
+  fromLedger: number;
+  toLedger: number;
+  reason: EventGapReason;
+}
+
+export interface PageCommit {
+  /** El cursor con el que se pidió la página (`null` si fue la primera). */
+  expectedCursor: string | null;
+  /** El cursor que devolvió el RPC. */
+  cursor: string;
+  /** Hasta qué ledger queda todo leído con ese cursor. */
+  lastLedger: number;
+  events: readonly NewEvent[];
+  gaps?: readonly NewGap[] | undefined;
+}
+
+export interface CommitResult {
+  /** Eventos nuevos. */
+  inserted: number;
+  /** Eventos que ya estaban, idénticos. */
+  duplicates: number;
+  /** Huecos nuevos. */
+  gaps: number;
+}
+
+export interface StoredEvent {
+  id: string;
+  kind: string;
+  schemaVersion: number;
+  contractId: string;
+  ledger: number;
+  closedAt: number;
+  txHash: string;
+  eventIndex: number;
+  territoryId: string | null;
+  payload: Record<string, string>;
+}
+
+export interface EventGap {
+  kind: string;
+  contractId: string;
+  fromLedger: number;
+  toLedger: number;
+  detectedAt: number;
+  reason: EventGapReason;
+}
+
+export interface EventQuery {
+  kind?: string | undefined;
+  territoryId?: string | undefined;
+  /** Solo eventos posteriores a este id. */
+  after?: string | undefined;
+  /** Solo eventos de ledgers hasta este, incluido. */
+  throughLedger: number;
+  limit: number;
+}
+
+/**
+ * Hasta qué ledger (incluido) están leídas TODAS las fuentes de `expected`.
+ * `null` si alguna no existe todavía o no ha leído nada: entonces no hay ningún
+ * ledger del que se pueda decir que está entero.
+ */
+export function readThrough(
+  expected: ReadonlyArray<Pick<EventSourceSpec, "contractId" | "kind">>,
+  sources: readonly EventSource[],
+): number | null {
+  let through: number | null = null;
+  for (const spec of expected) {
+    const source = sources.find((s) => s.contractId === spec.contractId && s.kind === spec.kind);
+    if (source === undefined || source.lastLedger === null) return null;
+    through = through === null ? source.lastLedger : Math.min(through, source.lastLedger);
+  }
+  return through;
+}
+
+/** Eventos por página que devuelve la API, como mucho. */
+export const EVENT_LIST_MAX = 200;
+/** Huecos que devuelve la API, como mucho; el total va aparte. */
+export const EVENT_GAPS_MAX = 100;
+
+interface SourceRow {
+  id: number;
+  contract_id: string;
+  kind: string;
+  schema_version: number;
+  start_ledger: number;
+  cursor: string | null;
+  last_ledger: number | null;
+  updated_at: number | null;
+}
+
+interface EventRow {
+  id: string;
+  source_id: number;
+  ledger: number;
+  closed_at: number;
+  tx_hash: string;
+  event_index: number;
+  territory_id: string | null;
+  payload: string;
+  kind: string;
+  schema_version: number;
+  contract_id: string;
+}
+
+interface GapRow {
+  kind: string;
+  contract_id: string;
+  from_ledger: number;
+  to_ledger: number;
+  detected_at: number;
+  reason: EventGapReason;
+}
+
+function toSource(row: SourceRow): EventSource {
+  return {
+    id: row.id,
+    contractId: row.contract_id,
+    kind: row.kind,
+    schemaVersion: row.schema_version,
+    startLedger: row.start_ledger,
+    cursor: row.cursor,
+    lastLedger: row.last_ledger,
+    updatedAt: row.updated_at,
+  };
+}
+
+function toEvent(row: EventRow): StoredEvent {
+  return {
+    id: row.id,
+    kind: row.kind,
+    schemaVersion: row.schema_version,
+    contractId: row.contract_id,
+    ledger: row.ledger,
+    closedAt: row.closed_at,
+    txHash: row.tx_hash,
+    eventIndex: row.event_index,
+    territoryId: row.territory_id,
+    payload: JSON.parse(row.payload) as Record<string, string>,
+  };
+}
+
+const SELECT_EVENT =
+  "SELECT e.id, e.source_id, e.ledger, e.closed_at, e.tx_hash, e.event_index, e.territory_id, e.payload, " +
+  "s.kind, s.schema_version, s.contract_id FROM events e JOIN event_sources s ON s.id = e.source_id ";
+
+export class EventStore {
+  private readonly db: Db;
+  private readonly now: () => number;
+
+  private readonly qSource: Statement<SourceRow>;
+  private readonly qSourceById: Statement<SourceRow>;
+  private readonly qSources: Statement<SourceRow>;
+  private readonly qCreateSource: Statement;
+  private readonly qAdvance: Statement;
+  private readonly qInsertEvent: Statement;
+  private readonly qEventById: Statement<EventRow>;
+  private readonly qList: Statement<EventRow>;
+  private readonly qInsertGap: Statement;
+  private readonly qGaps: Statement<GapRow>;
+  private readonly qGapCount: Statement<{ n: number }>;
+
+  constructor(db: Db, opts: { now?: (() => number) | undefined } = {}) {
+    this.db = db;
+    this.now = opts.now ?? Date.now;
+
+    this.qSource = db.prepare<SourceRow>("SELECT * FROM event_sources WHERE contract_id = ? AND kind = ?");
+    this.qSourceById = db.prepare<SourceRow>("SELECT * FROM event_sources WHERE id = ?");
+    // Filtros opcionales sin armar SQL: un parámetro NULL no filtra.
+    this.qSources = db.prepare<SourceRow>("SELECT * FROM event_sources WHERE (?1 IS NULL OR kind = ?1) ORDER BY id");
+    this.qCreateSource = db.prepare("INSERT INTO event_sources (contract_id, kind, schema_version, start_ledger) VALUES (?, ?, ?, ?)");
+    // `cursor IS ?2`: también casa cuando los dos son NULL (la primera página).
+    this.qAdvance = db.prepare(
+      "UPDATE event_sources SET cursor = ?3, last_ledger = ?4, updated_at = ?5 WHERE id = ?1 AND cursor IS ?2",
+    );
+    this.qInsertEvent = db.prepare(
+      "INSERT INTO events (id, source_id, ledger, closed_at, tx_hash, event_index, territory_id, payload) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+    );
+    this.qEventById = db.prepare<EventRow>(`${SELECT_EVENT}WHERE e.id = ?`);
+    this.qList = db.prepare<EventRow>(
+      `${SELECT_EVENT}WHERE (?1 IS NULL OR s.kind = ?1) AND (?2 IS NULL OR e.territory_id = ?2) ` +
+        "AND (?3 IS NULL OR e.id > ?3) AND e.ledger <= ?4 ORDER BY e.id LIMIT ?5",
+    );
+    this.qInsertGap = db.prepare(
+      "INSERT INTO event_gaps (source_id, from_ledger, to_ledger, detected_at, reason) VALUES (?, ?, ?, ?, ?) " +
+        "ON CONFLICT (source_id, from_ledger, to_ledger, reason) DO NOTHING",
+    );
+    this.qGaps = db.prepare<GapRow>(
+      "SELECT s.kind, s.contract_id, g.from_ledger, g.to_ledger, g.detected_at, g.reason " +
+        "FROM event_gaps g JOIN event_sources s ON s.id = g.source_id " +
+        "WHERE (?1 IS NULL OR s.kind = ?1) ORDER BY g.from_ledger, g.id LIMIT ?2",
+    );
+    this.qGapCount = db.prepare<{ n: number }>(
+      "SELECT count(*) AS n FROM event_gaps g JOIN event_sources s ON s.id = g.source_id WHERE (?1 IS NULL OR s.kind = ?1)",
+    );
+  }
+
+  /** La fuente de ese contrato y ese tipo, si ya existe. */
+  source(contractId: string, kind: string): EventSource | undefined {
+    const row = this.qSource.get([contractId, kind]);
+    return row === undefined ? undefined : toSource(row);
+  }
+
+  /** Todas las fuentes, o las de un tipo. */
+  sources(kind?: string): EventSource[] {
+    return this.qSources.all([kind ?? null]).map(toSource);
+  }
+
+  /**
+   * Crea la fuente con su punto de partida. Si ya existía no cambia nada: el
+   * punto de partida de una fuente se decide una sola vez.
+   */
+  createSource(spec: EventSourceSpec, startLedger: number): EventSource {
+    // Mirar y crear van en la misma transacción: dos procesos no crean la misma fuente con dos puntos de partida.
+    const create = (): SourceRow => {
+      const known = this.qSource.get([spec.contractId, spec.kind]);
+      if (known !== undefined) return known;
+      this.qCreateSource.run([spec.contractId, spec.kind, spec.schemaVersion, startLedger]);
+      return this.qSource.get([spec.contractId, spec.kind]) as SourceRow;
+    };
+    return toSource(this.db.inTransaction ? create() : transaction(this.db, create));
+  }
+
+  /**
+   * Confirma una página: eventos, huecos y cursor, todo o nada. Va en una
+   * transacción, o dentro de la que ya tenga abierta quien llama.
+   */
+  commit(sourceId: number, page: PageCommit): CommitResult {
+    const write = (): CommitResult => {
+      const source = this.qSourceById.get([sourceId]);
+      if (source === undefined) throw new EventIndexError("SOURCE_UNKNOWN", `No existe la fuente de eventos ${sourceId}.`);
+      if (source.cursor !== page.expectedCursor) {
+        throw new EventIndexError(
+          "CURSOR_MOVED",
+          `La fuente ${source.kind} ya no está en el cursor con el que se pidió la página: otro proceso la avanzó. No se escribe nada.`,
+        );
+      }
+      const floor = source.last_ledger ?? source.start_ledger - 1;
+      if (page.lastLedger < floor) {
+        throw new EventIndexError(
+          "CURSOR_REGRESSED",
+          `El RPC devolvió para ${source.kind} un cursor en el ledger ${page.lastLedger}, por detrás de lo ya leído (${floor}). No se escribe nada.`,
+        );
+      }
+
+      const at = this.now();
+      let gaps = 0;
+      for (const gap of page.gaps ?? []) {
+        gaps += this.qInsertGap.run([sourceId, gap.fromLedger, gap.toLedger, at, gap.reason]).changes;
+      }
+
+      let inserted = 0;
+      let duplicates = 0;
+      for (const event of page.events) {
+        const payload = canonicalJson(event.payload);
+        const eventIndex = eventIndexOf(event.id);
+        const changes = this.qInsertEvent.run([
+          event.id,
+          sourceId,
+          event.ledger,
+          event.closedAt,
+          event.txHash,
+          eventIndex,
+          event.territoryId,
+          payload,
+        ]).changes;
+        if (changes === 1) {
+          inserted += 1;
+          continue;
+        }
+        const known = this.qEventById.get([event.id]) as EventRow;
+        const same =
+          known.source_id === sourceId &&
+          known.ledger === event.ledger &&
+          known.closed_at === event.closedAt &&
+          known.tx_hash === event.txHash &&
+          known.territory_id === event.territoryId &&
+          known.payload === payload;
+        if (!same) {
+          throw new EventIndexError(
+            "EVENT_CONFLICT",
+            `El evento ${event.id} ya está guardado con otro contenido. No se escribe nada de esta página: hay que mirar qué está devolviendo el RPC.`,
+          );
+        }
+        duplicates += 1;
+      }
+
+      /* Dentro de esta misma transacción ya se comprobó el cursor: cambia una fila, siempre. */
+      this.qAdvance.run([sourceId, page.expectedCursor, page.cursor, page.lastLedger, at]);
+      return { inserted, duplicates, gaps };
+    };
+    return this.db.inTransaction ? write() : transaction(this.db, write);
+  }
+
+  /** Eventos en el orden de la cadena. */
+  list(query: EventQuery): StoredEvent[] {
+    return this.qList
+      .all([query.kind ?? null, query.territoryId ?? null, query.after ?? null, query.throughLedger, query.limit])
+      .map(toEvent);
+  }
+
+  /** Los primeros `limit` huecos, del ledger más antiguo al más reciente. */
+  gaps(kind?: string, limit: number = EVENT_GAPS_MAX): EventGap[] {
+    return this.qGaps.all([kind ?? null, limit]).map((row) => ({
+      kind: row.kind,
+      contractId: row.contract_id,
+      fromLedger: row.from_ledger,
+      toLedger: row.to_ledger,
+      detectedAt: row.detected_at,
+      reason: row.reason,
+    }));
+  }
+
+  /** Cuántos huecos hay en total. */
+  gapCount(kind?: string): number {
+    return (this.qGapCount.get([kind ?? null]) as { n: number }).n;
+  }
+}

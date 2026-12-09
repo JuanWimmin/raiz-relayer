@@ -10,6 +10,7 @@ import { DbError, isBusyError } from "../src/db/errors.js";
 import { migrate } from "../src/db/migrate.js";
 import { openDatabase } from "../src/db/open.js";
 import { RelayerError } from "../src/errors.js";
+import { eventSourcesFor } from "../src/events/sources.js";
 import { generateInviteCode } from "../src/invites/code.js";
 import { type NewJob, encodePayload } from "../src/journal/store.js";
 import { MAINTENANCE_INTERVAL_MS, runMaintenance, scheduleMaintenance } from "../src/maintenance.js";
@@ -19,6 +20,7 @@ import { DAY_MS, RateLimiter } from "../src/rateLimit.js";
 import { memoryState, sqliteState } from "../src/state.js";
 import { BARRIO, captureLogs, freshAddr, fromIp, makeApp, merchantBody, post } from "./helpers/app.js";
 import { fakeClock, freshDatabase } from "./helpers/db.js";
+import { POOL, TREASURY, endOfLedger, eventId } from "./helpers/events.js";
 import { KEY_ID, operatorKey } from "./helpers/operator.js";
 import { closing, tmpDir } from "./helpers/tmp.js";
 
@@ -242,6 +244,29 @@ describe("purga de lo vencido", () => {
     runMaintenance(state, clock.now());
     expect(state.invites.counts()).toEqual({ issued: 1, reserved: 0, redeemed: 0, revoked: 0, expired: 1 });
     expect(state.audit.verify()).toMatchObject({ ok: true, count: 2 });
+  });
+
+  it("[TM-EVT-01] [TM-EVT-02] el índice de eventos no se purga nunca: ni los eventos, ni los huecos, ni el cursor", () => {
+    const db = freshDatabase();
+    const clock = fakeClock(D_NOON);
+    const state = sqliteState(db, { now: clock.now });
+    const [payments] = eventSourcesFor({ pool: POOL, treasury: TREASURY });
+    const source = state.events.createSource(payments!, 1_000);
+    state.events.commit(source.id, {
+      expectedCursor: null,
+      cursor: endOfLedger(5_000),
+      lastLedger: 5_000,
+      events: [{ id: eventId(2_000), ledger: 2_000, closedAt: D_NOON - 30 * DAY_MS, txHash: "ab".repeat(32), territoryId: BARRIO, payload: { amount: "1" } }],
+      gaps: [{ fromLedger: 1_000, toLedger: 1_119, reason: "retention" }],
+    });
+    const before = { source: state.events.source(POOL, "payment"), events: state.events.list({ throughLedger: 5_000, limit: 10 }), gaps: state.events.gaps() };
+
+    // Lo que se borrara de aquí ya no se podría volver a pedir: el RPC conserva unos siete días.
+    clock.advance(5 * 365 * DAY_MS);
+    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 0, saltsPurged: 0, jobsPurged: 0, noncesPurged: 0, walTruncated: true });
+    expect({ source: state.events.source(POOL, "payment"), events: state.events.list({ throughLedger: 5_000, limit: 10 }), gaps: state.events.gaps() }).toEqual(before);
+    expect(before.events).toHaveLength(1);
+    expect(before.gaps).toHaveLength(1);
   });
 
   it("con el estado en memoria purga igual; no hay WAL que vaciar", () => {

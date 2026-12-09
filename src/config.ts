@@ -44,6 +44,8 @@ const NETWORK_PASSPHRASES = {
 
 /** Margen entre el peor caso del submit (deadline + una llamada RPC colgada) y el timeout duro de la cola. */
 const JOB_TIMEOUT_MARGIN_MS = 5_000;
+/** El número de ledger más alto que cabe en un cursor del RPC (31 bits). */
+const MAX_LEDGER = 2_147_483_647;
 
 /** Aviso de arranque cuando RELAYER_APP_KEY sigue en el entorno (la variable se ignora; texto fijo, nunca su valor). */
 export const APP_KEY_UNUSED_WARNING =
@@ -119,6 +121,22 @@ const envSchema = z.object({
     .default("socket"),
   CLIENT_IP_HEADER: z.string().optional(),
   TRUSTED_PROXY_CIDRS: z.string().optional(),
+  // Índice de eventos (src/events): lee `getEvents` del RPC cada EVENT_INDEX_POLL_MS.
+  // Encendido por defecto, así que vacío es "sin definir", no "apagado".
+  EVENT_INDEX_ENABLED: z
+    .string()
+    .optional()
+    .transform((v) => (v === undefined || v === "" ? undefined : /^(1|true|yes|on)$/i.test(v))),
+  EVENT_INDEX_POLL_MS: intFromEnv(10_000, 1_000),
+  // Ledger desde el que el índice dice estar completo. Vacío: lo más antiguo que conserve el RPC.
+  // Solo dígitos: `1e3` o `0x10` también son números para JavaScript, y aquí serían un error de dedo.
+  EVENT_INDEX_START_LEDGER: z
+    .string()
+    .optional()
+    .transform((v) => (v === undefined || v === "" ? undefined : /^[1-9]\d{0,9}$/.test(v) ? Number(v) : Number.NaN))
+    .refine((n) => n === undefined || n <= MAX_LEDGER, {
+      message: `EVENT_INDEX_START_LEDGER debe ser un número de ledger: un entero entre 1 y ${MAX_LEDGER}.`,
+    }),
 });
 
 const deploymentsSchema = z.object({
@@ -209,6 +227,21 @@ export interface Config {
    * Al arrancar se reflejan en la base, y lo que vale desde entonces es la base.
    */
   operatorKeys: OperatorKeyConfig[];
+  /** Índice de eventos de los contratos (src/events). */
+  eventIndex: EventIndexConfig;
+}
+
+export interface EventIndexConfig {
+  /** `false`: no se lee del RPC. `GET /v1/events` sigue respondiendo con lo que ya hubiera. */
+  enabled: boolean;
+  /** Espera entre una pasada y la siguiente. */
+  pollMs: number;
+  /**
+   * Ledger desde el que el índice dice estar completo, para las fuentes que aún
+   * no existen en la base. Sin él, una fuente nueva empieza en lo más antiguo
+   * que conserve el RPC.
+   */
+  startLedger: number | undefined;
 }
 
 export class ConfigError extends Error {
@@ -338,6 +371,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): {
     migrateOnStart: e.MIGRATE_ON_START ?? false,
     clientIp,
     operatorKeys,
+    eventIndex: {
+      enabled: e.EVENT_INDEX_ENABLED ?? true,
+      pollMs: e.EVENT_INDEX_POLL_MS,
+      startLedger: e.EVENT_INDEX_START_LEDGER,
+    },
   };
   if (config.faucetAmountStroops <= 0n) throw new ConfigError("FAUCET_AMOUNT_STROOPS debe ser > 0.");
   // submit.ts solo inicia una llamada RPC si quedan > rpcRequestTimeoutMs de

@@ -63,6 +63,7 @@ import type { Logger } from "./logger.js";
 import { ClientPseudonyms } from "./pseudonym.js";
 import { OperatorAuth, operatorAudience } from "./operator/auth.js";
 import { makeLimits, RateLimiter, type LimitHandle, type Limits } from "./rateLimit.js";
+import { registerEventRoutes } from "./routes/events.js";
 import { registerFaucetRoute } from "./routes/faucet.js";
 import { registerHealthRoute } from "./routes/health.js";
 import { registerInviteRoutes } from "./routes/invites.js";
@@ -274,6 +275,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   );
 
   registerHealthRoute(app, ctx);
+  registerEventRoutes(app, ctx);
   registerRegisterMerchantRoute(app, ctx);
   registerMintResidentRoute(app, ctx);
   registerInviteRoutes(app, ctx);
