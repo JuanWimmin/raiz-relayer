@@ -8,14 +8,18 @@
 #   RELAYER_URL=https://raiz-relayer.fly.dev ./scripts/smoke.sh   # desplegado
 #
 # Variables opcionales para probar con direcciones reales:
-#   SMOKE_ADDRESS   G… o C… destino (faucet / mint / register)
+#   SMOKE_ADDRESS   G… o C… destino (faucet / register)
 #   SMOKE_BARRIO_ID hex de 64 chars de un barrio real (ver deployments / seed)
 #
 # OJO: los POST son reales y consumen cupos diarios, los de tu IP y los globales
 # (README § Límites y cupos). Con los placeholders por defecto nada llega a
 # firmarse: el faucet y la validación se rechazan antes de consumir (404/400),
-# pero mint, registro y vault se rechazan al simular (404) y cada pasada gasta
-# una unidad de su cupo (dos el vault).
+# pero el registro y el vault se rechazan al simular (404) y cada pasada gasta
+# una unidad de su cupo (dos el vault). El canje con un código que nadie emitió
+# gasta uno de los diez rechazos por hora de tu IP.
+#
+# Este script no emite ni canjea invitaciones de verdad: para eso hace falta
+# una llave de operador (README § Invitaciones).
 # ──────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
@@ -86,13 +90,22 @@ call --legacy-key POST /v1/faucet '{"address":"'"$SMOKE_ADDRESS"'"}'
 call GET /v1/no-existe
 
 # 4. Validación → 400 VALIDATION_ERROR (no consume cupo)
-call POST /v1/mint-resident '{"address":"no-es-una-direccion","barrioId":"abc"}'
+call POST /v1/faucet '{"address":"no-es-una-direccion"}'
 
-# 5. Endpoints reales. Con placeholders: el faucet falla en el preflight (sin
-#    consumir cupo); mint y registro, al simular (gastan 1 de cupo cada uno).
-call POST /v1/faucet '{"address":"'"$SMOKE_ADDRESS"'"}'
-
+# 5. Credencial de residente: solo con invitación (0.4.0).
+#    El endpoint anterior responde 403 INVITE_REQUIRED, llegue lo que llegue.
 call POST /v1/mint-resident '{"address":"'"$SMOKE_ADDRESS"'","barrioId":"'"$SMOKE_BARRIO_ID"'"}'
+#    Un código mal escrito (su símbolo de control no cuadra) → 400 INVITE_MALFORMED, sin gastar nada.
+call POST /v1/invites/redeem '{"code":"04HMA-SW9NF-6YY09-38NKN","address":"'"$SMOKE_ADDRESS"'"}'
+#    Un código bien formado que nadie emitió (es un vector público de docs/vectors) → 404 INVITE_NOT_FOUND.
+#    Si el relayer nunca tuvo una llave de operador, la ruta no existe: 404 NOT_FOUND.
+call POST /v1/invites/redeem '{"code":"04HMA-SW9NF-6YY09-38NKM","address":"'"$SMOKE_ADDRESS"'"}'
+#    Las rutas del operador, sin firma → 401 OPERATOR_UNAUTHORIZED.
+call GET /v1/operator/invites
+
+# 6. Endpoints reales. Con placeholders: el faucet falla en el preflight (sin
+#    consumir cupo); el registro, al simular (gasta 1 de cupo).
+call POST /v1/faucet '{"address":"'"$SMOKE_ADDRESS"'"}'
 
 call POST /v1/register-merchant '{
   "address": "'"$SMOKE_ADDRESS"'",
@@ -103,7 +116,7 @@ call POST /v1/register-merchant '{
   "category": "cafe"
 }'
 
-# 6. Vault (404 NOT_FOUND si VAULT_ENDPOINTS_ENABLED=false). Montos i128 como string.
+# 7. Vault (404 NOT_FOUND si VAULT_ENDPOINTS_ENABLED=false). Montos i128 como string.
 #    Con el barrio placeholder fallan al simular: gastan 1 de cupo cada una.
 call POST /v1/vault/deposit '{"barrioId":"'"$SMOKE_BARRIO_ID"'","amountStroops":"20000000"}'
 call POST /v1/vault/redeem  '{"barrioId":"'"$SMOKE_BARRIO_ID"'","shares":"1"}'

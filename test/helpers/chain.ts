@@ -32,9 +32,15 @@
  * Vigila la regla de oro vista desde fuera: si alguien le manda un sobre NUEVO
  * mientras otro anterior todavía podía aplicarse (en espera, o perdido por el
  * camino sin que el remitente pueda saberlo), lo apunta en `violations`.
+ *
+ * De los contratos solo conoce una regla, la de `Governance.mint_resident`: una
+ * dirección recibe su credencial una sola vez. Recuerda a quién se la emitió
+ * (`residents`, `minted`); simular esa llamada para alguien que ya la tiene
+ * responde el error #5 del contrato (AlreadyResident), y un sobre que llegara a
+ * aplicarse para alguien que ya la tiene se aplica con fallo.
  */
-import { Account, type Transaction, rpc as sdkRpc, xdr } from "@stellar/stellar-sdk";
-import { simOk } from "./sim.js";
+import { Account, Address, type Transaction, rpc as sdkRpc, xdr } from "@stellar/stellar-sdk";
+import { simFailed, simOk } from "./sim.js";
 
 export type Behavior = "ok" | "fail" | "never" | "expire";
 /**
@@ -48,6 +54,13 @@ export type Behavior = "ok" | "fail" | "never" | "expire";
 export type FreezePoint = "getAccount" | "send:before" | "send:after" | "poll";
 type TxState = "lost" | "waiting" | "rejected" | "applied_ok" | "applied_fail" | "dropped";
 
+/** Una llamada a `mint_resident`: para quién y en qué territorio. */
+export interface Mint {
+  address: string;
+  /** 64 caracteres hex. */
+  territoryId: string;
+}
+
 export interface ChainTx {
   hash: string;
   sequence: bigint;
@@ -56,6 +69,8 @@ export interface ChainTx {
   /** Ledger en que se aplicó y su hora de cierre (unix s), si se aplicó. */
   ledger: number | undefined;
   closedAt: number | undefined;
+  /** Si el sobre llama a `mint_resident`, con qué argumentos. */
+  mint: Mint | undefined;
 }
 
 export interface FakeChainOptions {
@@ -74,6 +89,20 @@ const txResult = (r: xdr.TransactionResultResult): xdr.TransactionResult =>
   new xdr.TransactionResult({ feeCharged: 100n, result: r, ext: xdr.TransactionResultExt.v0() });
 
 export const hashOf = (tx: Transaction): string => Buffer.from(tx.hash()).toString("hex");
+
+/** Lo que responde el contrato de gobernanza cuando la dirección ya tiene su credencial (Governance #5). */
+export const SIM_ALREADY_RESIDENT = "HostError: Error(Contract, #5)\n\nEvent log (newest first):\n";
+
+/** Si la transacción llama a `mint_resident(admin, residente, territorio)`, sus argumentos. */
+export function mintOf(tx: Transaction): Mint | undefined {
+  const op = tx.operations[0];
+  if (op?.type !== "invokeHostFunction" || op.func.type !== "hostFunctionTypeInvokeContract") return undefined;
+  const call = op.func.invokeContract;
+  if (call.functionName.toString() !== "mint_resident") return undefined;
+  const [, resident, territory] = call.args;
+  if (resident === undefined || territory?.type !== "scvBytes") return undefined;
+  return { address: Address.fromScVal(resident).toString(), territoryId: Buffer.from(territory.bytes.toBytes()).toString("hex") };
+}
 
 /** Lo que lanza Horizon cuando no conoce algo. */
 function notFound(): Error {
@@ -106,6 +135,14 @@ export class FakeChain {
   /** Veces que se pidió la cuenta para construir un sobre. Sin eso no se construye ninguno. */
   accountReads = 0;
   readonly violations: string[] = [];
+  /** Direcciones que ya tienen su credencial de residente. Un test puede añadir las que "ya lo eran". */
+  readonly residents = new Set<string>();
+  /** Credenciales emitidas por un sobre aplicado en esta red, en orden. */
+  readonly minted: Array<Mint & { hash: string }> = [];
+  /** Simulaciones atendidas. */
+  simulations = 0;
+  /** Se llama justo antes de contestar cada simulación, con su número de orden (desde 1). */
+  onSimulate: ((n: number) => void) | undefined;
 
   private readonly usdcIssuer: string;
   private readonly timer: ReturnType<typeof setInterval>;
@@ -139,9 +176,15 @@ export class FakeChain {
       }
       if (this.behavior === "expire" || this.behavior === "never") continue;
       this.sequence = tx.sequence;
-      tx.state = this.behavior === "fail" ? "applied_fail" : "applied_ok";
+      // El contrato no emite dos credenciales a la misma dirección.
+      const repeated = tx.mint !== undefined && this.residents.has(tx.mint.address);
+      tx.state = this.behavior === "fail" || repeated ? "applied_fail" : "applied_ok";
       tx.ledger = this.ledger;
       tx.closedAt = this.closeTime;
+      if (tx.state === "applied_ok" && tx.mint !== undefined) {
+        this.residents.add(tx.mint.address);
+        this.minted.push({ ...tx.mint, hash: tx.hash });
+      }
     }
   }
 
@@ -207,8 +250,12 @@ export class FakeChain {
     return { entries: [{ key, val: xdr.LedgerEntryData.account(entry) }], latestLedger: this.ledger };
   }
 
-  async simulateTransaction(_tx: Transaction): Promise<sdkRpc.Api.SimulateTransactionResponse> {
+  async simulateTransaction(tx: Transaction): Promise<sdkRpc.Api.SimulateTransactionResponse> {
     this.assertUp();
+    this.simulations += 1;
+    this.onSimulate?.(this.simulations);
+    const mint = mintOf(tx);
+    if (mint !== undefined && this.residents.has(mint.address)) return simFailed(SIM_ALREADY_RESIDENT);
     return simOk();
   }
 
@@ -233,6 +280,7 @@ export class FakeChain {
         state: "lost",
         ledger: undefined,
         closedAt: undefined,
+        mint: mintOf(tx),
       };
       this.txs.set(hash, known);
     }

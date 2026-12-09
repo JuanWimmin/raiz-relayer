@@ -12,8 +12,11 @@ import {
   validateMigrations,
 } from "../../src/db/migrate.js";
 import { migration0001 } from "../../src/db/migrations/0001_core.js";
+import { migration0002 } from "../../src/db/migrations/0002_invites.js";
 import { MIGRATIONS } from "../../src/db/migrations/index.js";
 import { type Db, openDatabase } from "../../src/db/open.js";
+import { generateInviteCode, hashInviteCode } from "../../src/invites/code.js";
+import { sqliteState } from "../../src/state.js";
 import { expectDbError } from "../helpers/expect.js";
 import { FIXTURE_ROWS, FIXTURE_T0, insertFixtureRows, readFixtureTables } from "../helpers/fixture.js";
 import { closing, tmpDir } from "../helpers/tmp.js";
@@ -59,7 +62,17 @@ describe("migraciones", () => {
     const result = migrate(db, { now: () => T0 });
     expect(result).toEqual({ from: 0, to: MIGRATIONS.length, applied: MIGRATIONS.map((m) => m.version), snapshot: null });
 
-    expect(tables(db)).toEqual(["daily_salts", "job_attempts", "jobs", "quota_windows", "schema_migrations"]);
+    expect(tables(db)).toEqual([
+      "audit_events",
+      "daily_salts",
+      "invites",
+      "job_attempts",
+      "jobs",
+      "operator_keys",
+      "operator_nonces",
+      "quota_windows",
+      "schema_migrations",
+    ]);
     expect(migrationRows(db)).toEqual(
       MIGRATIONS.map((m) => ({ version: m.version, name: m.name, checksum: migrationChecksum(m), applied_at: T0 })),
     );
@@ -205,13 +218,18 @@ describe("migraciones", () => {
   });
 });
 
-describe("la migración 0001 no cambia sin que se note", () => {
-  it("su checksum es el que quedó fijado aquí", () => {
+describe("las migraciones no cambian sin que se note", () => {
+  it("el checksum de cada una es el que quedó fijado aquí", () => {
     // Si este test falla, alguien editó una migración que ya puede estar aplicada.
     // Lo correcto casi siempre es deshacer el cambio y escribir una migración nueva.
     expect(migration0001.version).toBe(1);
     expect(migration0001.name).toBe("core");
     expect(migrationChecksum(migration0001)).toBe("d5e843822f2a29be1be4550005b54f2a492e6ff9f5c49dbfa2ef63a6939defc4");
+    expect(migration0002.version).toBe(2);
+    expect(migration0002.name).toBe("invites");
+    expect(migrationChecksum(migration0002)).toBe("aec6d2958b3e1d4a2675d6b42520342a121b70ede60d1a63fbb1edee195b5786");
+    // Una migración nueva se fija aquí en el mismo PR que la añade.
+    expect(MIGRATIONS.map((m) => m.version)).toEqual([1, 2]);
   });
 
   it("el SQL va en ASCII y sin retornos de carro, se haya clonado el repo como se haya clonado", () => {
@@ -390,5 +408,151 @@ describe("esquema de la versión 1", () => {
     db.prepare("DELETE FROM jobs WHERE id = ?").run([second]);
     const third = insertJob(db);
     expect([first, second, third]).toEqual([1, 2, 3]);
+  });
+});
+
+describe("de la versión 1 a la 2: invitaciones, llaves del operador y auditoría", () => {
+  it("[TM-DUR-01] una base en la versión 1 con datos migra a la 2 sin perder una fila, y deja su instantánea previa", () => {
+    const { db, file } = fresh();
+    migrate(db, { migrations: [migration0001], now: () => FIXTURE_T0 });
+    insertFixtureRows(db);
+    expect(inspectSchema(db)).toMatchObject({ state: "behind", current: 1, pending: [2] });
+
+    const later = FIXTURE_T0 + 3_600_000;
+    const result = migrate(db, { now: () => later });
+    expect(result).toMatchObject({ from: 1, to: 2, applied: [2] });
+    expect(readFixtureTables(db)).toEqual(FIXTURE_ROWS);
+    expect(tables(db)).toEqual(expect.arrayContaining(["audit_events", "invites", "operator_keys", "operator_nonces"]) as string[]);
+    for (const table of ["audit_events", "invites", "operator_keys", "operator_nonces"]) {
+      expect(db.prepare<{ n: number }>(`SELECT count(*) AS n FROM "${table}"`).get()).toEqual({ n: 0 });
+    }
+    expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(db.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
+
+    // La instantánea previa está en la versión 1, con las mismas filas y sin las tablas nuevas.
+    expect(result.snapshot?.path).toBe(`${file}.pre-migrate-v1-${fileStamp(later)}`);
+    const before = closing(openDatabase(result.snapshot?.path ?? "", { readOnly: true }));
+    expect(inspectSchema(before)).toMatchObject({ state: "behind", current: 1 });
+    expect(readFixtureTables(before)).toEqual(FIXTURE_ROWS);
+    expect(tables(before)).not.toContain("invites");
+
+    // Y lo nuevo funciona sobre lo viejo: una invitación se reserva para una tarea que ya estaba en el diario.
+    const state = sqliteState(db, { now: () => later });
+    state.operatorKeys.sync([{ id: "op-1", publicKey: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF", purpose: "invites", status: "active" }]);
+    const hash = hashInviteCode(generateInviteCode());
+    state.invites.issue({ issuerKeyId: "op-1", territoryId: "11".repeat(32), expiresAt: later + 86_400_000, codeHashes: [hash] });
+    expect(state.invites.findByHash(hash)).toMatchObject({ id: 1, status: "issued", issuerActive: true });
+    expect(state.audit.verify()).toMatchObject({ ok: true, count: 2 });
+  });
+});
+
+describe("esquema de la versión 2", () => {
+  const HASH = (n: number): Uint8Array => new Uint8Array(32).fill(n);
+  function migrated(): Db {
+    const { db } = fresh();
+    migrate(db, { now: () => T0 });
+    db.prepare("INSERT INTO operator_keys (key_id, public_key, purpose, status, first_seen_at) VALUES ('op-1', 'GA', 'invites', 'active', ?)").run([T0]);
+    return db;
+  }
+  const insertInvite = (db: Db, over: Record<string, string | number | Uint8Array | null> = {}): number =>
+    db
+      .prepare(
+        "INSERT INTO invites (code_hash, territory_id, issuer_key_id, batch_id, issued_at, expires_at, status, job_id) " +
+          "VALUES (:code_hash, :territory_id, :issuer_key_id, :batch_id, :issued_at, :expires_at, :status, :job_id)",
+      )
+      .run({
+        code_hash: HASH(1),
+        territory_id: "11".repeat(32),
+        issuer_key_id: "op-1",
+        batch_id: "lote",
+        issued_at: T0,
+        expires_at: T0 + 1,
+        status: "issued",
+        job_id: null,
+        ...over,
+      }).lastInsertRowid;
+  const insertJob = (db: Db): number =>
+    db
+      .prepare(
+        "INSERT INTO jobs (kind, scope, request_hash, payload, state, created_at, updated_at, expires_at) VALUES ('redeem-invite', 'redeem-invite', 'h', '{}', 'succeeded', ?, ?, ?)",
+      )
+      .run([T0, T0, T0 + 1]).lastInsertRowid;
+
+  it("[TM-INV-09] de un código solo cabe su hash: 32 bytes exactos, y uno solo por código", () => {
+    const db = migrated();
+    insertInvite(db);
+    expect(() => insertInvite(db)).toThrow(/UNIQUE constraint failed: invites.code_hash/);
+    expect(() => insertInvite(db, { code_hash: new Uint8Array(31) })).toThrow(/CHECK constraint failed/);
+    expect(() => insertInvite(db, { code_hash: new Uint8Array(33) })).toThrow(/CHECK constraint failed/);
+    // Un código en claro (20 símbolos) no entra en esa columna, ni como texto ni como bytes.
+    expect(() => insertInvite(db, { code_hash: "0123ABCDEFGHJKMNPQRS" })).toThrow(/cannot store TEXT value in BLOB column/);
+    expect(() => insertInvite(db, { code_hash: Buffer.from("0123ABCDEFGHJKMNPQRS", "ascii") })).toThrow(/CHECK constraint failed/);
+    expect(() => insertInvite(db, { code_hash: null })).toThrow(/NOT NULL constraint failed/);
+    expect(db.prepare("SELECT count(*) AS n FROM invites").get()).toEqual({ n: 1 });
+  });
+
+  it("una invitación es de una llave que consta, tiene un estado conocido y su id no se reutiliza", () => {
+    const db = migrated();
+    expect(() => insertInvite(db, { issuer_key_id: "nadie" })).toThrow(/FOREIGN KEY constraint failed/);
+    expect(() => insertInvite(db, { status: "expired" })).toThrow(/CHECK constraint failed/);
+    expect(() => insertInvite(db, { expires_at: "mañana" })).toThrow(/cannot store TEXT value in INTEGER column/);
+    // La llave de una invitación no se puede borrar.
+    insertInvite(db);
+    expect(() => db.prepare("DELETE FROM operator_keys WHERE key_id = 'op-1'").run()).toThrow(/FOREIGN KEY constraint failed/);
+
+    const second = insertInvite(db, { code_hash: HASH(2) });
+    db.prepare("DELETE FROM invites WHERE id = ?").run([second]);
+    expect(insertInvite(db, { code_hash: HASH(3) })).toBe(second + 1);
+  });
+
+  it("cuando el diario borra la tarea de un canje, la invitación se queda sin `job_id` y con todo lo demás", () => {
+    const db = migrated();
+    const job = insertJob(db);
+    const invite = insertInvite(db, { status: "redeemed", job_id: job });
+    expect(() => insertInvite(db, { code_hash: HASH(2), job_id: 9_999 })).toThrow(/FOREIGN KEY constraint failed/);
+
+    db.prepare("DELETE FROM jobs WHERE id = ?").run([job]);
+    expect(db.prepare("SELECT id, status, job_id FROM invites").all()).toEqual([{ id: invite, status: "redeemed", job_id: null }]);
+  });
+
+  it("las llaves del operador: un id y una clave pública por llave, activa o retirada; un nonce por llave una sola vez", () => {
+    const db = migrated();
+    const insertKey = (id: string, publicKey: string, status: string): unknown =>
+      db.prepare("INSERT INTO operator_keys (key_id, public_key, purpose, status, first_seen_at) VALUES (?, ?, 'invites', ?, ?)").run([id, publicKey, status, T0]);
+    expect(() => insertKey("op-1", "GB", "active")).toThrow(/UNIQUE constraint failed: operator_keys.key_id/);
+    expect(() => insertKey("op-2", "GA", "active")).toThrow(/UNIQUE constraint failed: operator_keys.public_key/);
+    expect(() => insertKey("op-2", "GB", "suspendida")).toThrow(/CHECK constraint failed/);
+    insertKey("op-2", "GB", "retired");
+
+    const insertNonce = (keyId: string, nonce: string): unknown =>
+      db.prepare("INSERT INTO operator_nonces (key_id, nonce, seen_at) VALUES (?, ?, ?)").run([keyId, nonce, T0]);
+    insertNonce("op-1", "n1");
+    expect(() => insertNonce("op-1", "n1")).toThrow(/UNIQUE constraint failed/);
+    insertNonce("op-2", "n1");
+    insertNonce("op-1", "n2");
+    expect(db.prepare("SELECT count(*) AS n FROM operator_nonces").get()).toEqual({ n: 3 });
+  });
+
+  it("[TM-INV-08] un evento de auditoría guarda dos hashes de 32 bytes, y la tabla solo admite inserciones", () => {
+    const db = migrated();
+    const insertEvent = (id: number, prev: Uint8Array, hash: Uint8Array): unknown =>
+      db
+        .prepare("INSERT INTO audit_events (id, at, kind, actor, detail, prev_hash, hash) VALUES (?, ?, 'invites.issued', 'operator:op-1', '{}', ?, ?)")
+        .run([id, T0, prev, hash]);
+    insertEvent(1, HASH(0), HASH(1));
+    expect(() => insertEvent(2, new Uint8Array(31), HASH(2))).toThrow(/CHECK constraint failed/);
+    expect(() => insertEvent(2, HASH(1), new Uint8Array(33))).toThrow(/CHECK constraint failed/);
+    expect(() => db.prepare("UPDATE audit_events SET actor = 'otro' WHERE id = 1").run()).toThrow(/no admite UPDATE/);
+    expect(() => db.prepare("DELETE FROM audit_events WHERE id = 1").run()).toThrow(/no admite DELETE/);
+    expect(() => db.prepare("DELETE FROM audit_events").run()).toThrow(/no admite DELETE/);
+    expect(() =>
+      db
+        .prepare("INSERT OR REPLACE INTO audit_events (id, at, kind, actor, detail, prev_hash, hash) VALUES (1, ?, 'x', 'y', '{}', ?, ?)")
+        .run([T0, HASH(0), HASH(9)]),
+    ).toThrow(/no admite reemplazar una fila/);
+    expect(db.prepare("SELECT id, actor FROM audit_events").all()).toEqual([{ id: 1, actor: "operator:op-1" }]);
+    // Los tres triggers son parte del esquema: quitar uno es cambiar la migración.
+    const triggers = db.prepare<{ name: string }>("SELECT name FROM sqlite_schema WHERE type = 'trigger' ORDER BY name").all();
+    expect(triggers.map((t) => t.name)).toEqual(["audit_events_no_delete", "audit_events_no_replace", "audit_events_no_update"]);
   });
 });

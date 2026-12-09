@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DAY_MS, RateLimiter, makeLimits } from "../src/rateLimit.js";
+import { DAY_MS, HOUR_MS, OPERATOR_REJECTIONS_AUDITED_PER_KEY_PER_HOUR, RateLimiter, makeLimits } from "../src/rateLimit.js";
 
 /** Reloj manual: `clock.now` es la función inyectable, `advance` la mueve. */
 function fakeClock(start: number) {
@@ -125,8 +125,8 @@ describe("makeLimits", () => {
     perIpPerMinute: 60,
     faucetPerIpDaily: 2,
     registerPerIpDaily: 1,
-    mintPerIpDaily: 1,
     vaultPerIpDaily: 3,
+    redeemFailuresPerIpPerHour: 3,
   };
 
   it("faucetAddress es por address; faucetDaily es global", () => {
@@ -170,7 +170,6 @@ describe("makeLimits", () => {
     // Otra IP, otro grupo de la misma IP y el contador global siguen intactos.
     expect(limits.faucetPerIpDaily(B).check()).toEqual({ allowed: true, remaining: 2, retryAfterMs: 0 });
     expect(limits.registerPerIpDaily(A).check().allowed).toBe(true);
-    expect(limits.mintPerIpDaily(A).check().allowed).toBe(true);
     expect(limits.vaultPerIpDaily(A).snapshot()).toEqual({ used: 0, remaining: 3, resetsInMs: 60_000 });
     expect(limits.faucetDaily().snapshot().used).toBe(0);
 
@@ -180,7 +179,7 @@ describe("makeLimits", () => {
 
   it("los nombres distinguen el cupo de la IP ('de esta red/IP') del global ('global')", () => {
     const limits = makeLimits({ rates });
-    const perIp = [limits.faucetPerIpDaily("x"), limits.registerPerIpDaily("x"), limits.mintPerIpDaily("x"), limits.vaultPerIpDaily("x")];
+    const perIp = [limits.faucetPerIpDaily("x"), limits.registerPerIpDaily("x"), limits.vaultPerIpDaily("x"), limits.redeemFailuresPerIp("x")];
     const global = [limits.faucetDaily(), limits.registerDaily(), limits.mintDaily(), limits.vaultDaily()];
     for (const h of perIp) {
       expect(h.name).toContain("de esta red/IP");
@@ -192,5 +191,38 @@ describe("makeLimits", () => {
     }
     // Ocho nombres distintos: `details.limit` identifica el cupo sin ambigüedad.
     expect(new Set([...perIp, ...global].map((h) => h.name)).size).toBe(8);
+  });
+
+  it("[TM-INV-07] los canjes rechazados cuentan por IP en una ventana de una hora que empieza con el primero", () => {
+    const clock = fakeClock(NEAR_MIDNIGHT);
+    const limits = makeLimits({ rates }, new RateLimiter({ now: clock.now }));
+    const A = "seudonimo-a";
+    const B = "seudonimo-b";
+
+    expect(limits.redeemFailuresPerIp(A).check()).toEqual({ allowed: true, remaining: 3, retryAfterMs: 0 });
+    expect(limits.redeemFailuresPerIp(A).consume().allowed).toBe(true);
+    clock.advance(10 * 60_000);
+    expect(limits.redeemFailuresPerIp(A).consume().allowed).toBe(true);
+    expect(limits.redeemFailuresPerIp(A).consume()).toEqual({ allowed: true, remaining: 0, retryAfterMs: 0 });
+    // Agotado: faltan 50 minutos, contados desde el primer rechazo (no hasta la medianoche UTC).
+    expect(limits.redeemFailuresPerIp(A).check()).toEqual({ allowed: false, remaining: 0, retryAfterMs: 50 * 60_000 });
+    // Es por IP, y no toca el cupo global de credenciales.
+    expect(limits.redeemFailuresPerIp(B).check().allowed).toBe(true);
+    expect(limits.mintDaily().snapshot().used).toBe(0);
+
+    clock.advance(50 * 60_000);
+    expect(limits.redeemFailuresPerIp(A).check()).toEqual({ allowed: true, remaining: 3, retryAfterMs: 0 });
+  });
+
+  it("los rechazos auditados del operador tienen un tope por llave y hora", () => {
+    const clock = fakeClock(NEAR_MIDNIGHT);
+    const limits = makeLimits({ rates }, new RateLimiter({ now: clock.now }));
+    for (let i = 0; i < OPERATOR_REJECTIONS_AUDITED_PER_KEY_PER_HOUR; i += 1) {
+      expect(limits.operatorRejectionsAudited("op-1").consume().allowed).toBe(true);
+    }
+    expect(limits.operatorRejectionsAudited("op-1").consume().allowed).toBe(false);
+    expect(limits.operatorRejectionsAudited("op-2").consume().allowed).toBe(true);
+    clock.advance(HOUR_MS);
+    expect(limits.operatorRejectionsAudited("op-1").consume().allowed).toBe(true);
   });
 });

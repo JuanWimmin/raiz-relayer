@@ -41,6 +41,16 @@ export type ErrorCode =
   | "TX_EXPIRED"
   | "TX_OUTCOME_UNKNOWN"
   | "RELAYER_RESTARTED"
+  | "INVITE_REQUIRED"
+  | "INVITE_MALFORMED"
+  | "INVITE_NOT_FOUND"
+  | "INVITE_REVOKED"
+  | "INVITE_EXPIRED"
+  | "INVITE_ISSUER_RETIRED"
+  | "INVITE_ALREADY_REDEEMED"
+  | "INVITE_IN_USE"
+  | "INVITE_ALREADY_ISSUED"
+  | "OPERATOR_UNAUTHORIZED"
   | "INTERNAL";
 
 export const HTTP_BY_CODE: Record<ErrorCode, number> = {
@@ -67,6 +77,16 @@ export const HTTP_BY_CODE: Record<ErrorCode, number> = {
   TX_EXPIRED: 503,
   TX_OUTCOME_UNKNOWN: 503,
   RELAYER_RESTARTED: 503,
+  INVITE_REQUIRED: 403,
+  INVITE_MALFORMED: 400,
+  INVITE_NOT_FOUND: 404,
+  INVITE_REVOKED: 410,
+  INVITE_EXPIRED: 410,
+  INVITE_ISSUER_RETIRED: 410,
+  INVITE_ALREADY_REDEEMED: 409,
+  INVITE_IN_USE: 409,
+  INVITE_ALREADY_ISSUED: 409,
+  OPERATOR_UNAUTHORIZED: 401,
   INTERNAL: 500,
 };
 
@@ -81,6 +101,9 @@ const RETRYABLE: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   // enviarla: en los dos casos no pasó nada en la cadena.
   "TX_EXPIRED",
   "RELAYER_RESTARTED",
+  // Otra dirección está canjeando ese código ahora mismo. Si su canje no llega
+  // a aplicarse, el código vuelve a quedar libre.
+  "INVITE_IN_USE",
   // TX_OUTCOME_UNKNOWN no está aquí a propósito: no se sabe si se aplicó, y
   // reintentar podría ejecutarla dos veces. La cierra quien opera el relayer.
 ]);

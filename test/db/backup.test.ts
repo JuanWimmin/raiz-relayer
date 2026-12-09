@@ -46,9 +46,14 @@ function fixtureCopy(dir: string): string {
   return file;
 }
 
-/** Una base migrada con las filas de la instantánea, y un respaldo suyo recién hecho. */
+/**
+ * Una base AL DÍA con las filas de la instantánea, y un respaldo suyo recién
+ * hecho. La receta de la instantánea se queda en la versión 1 del esquema; aquí
+ * se sube a la versión de este código, que es el caso corriente de un respaldo.
+ */
 function sourceWithBackup(dir: string): { db: Db; snapshot: string } {
   const db = closing(buildFixtureDatabase(dir));
+  migrate(db, { now: () => T0, snapshot: false });
   const snapshot = join(dir, "respaldo.snapshot");
   createBackup(db, snapshot);
   return { db, snapshot };
@@ -481,7 +486,7 @@ describe("restauración — lo que se rechaza, sin tocar el destino", () => {
   it("si algo falla después de verificar la instantánea, el destino no se sustituye y no quedan temporales", () => {
     const dir = tmpDir();
     const { dest, assertUntouched } = existingDestination(dir);
-    const snapshot = fixtureCopy(dir);
+    const { snapshot } = sourceWithBackup(dir);
     // El reloj nombra la instantánea de lo que había en el destino: es el último
     // paso antes del renombrado. Un fallo ahí no es de la base de datos.
     const brokenClock = (): number => {
@@ -490,6 +495,13 @@ describe("restauración — lo que se rechaza, sin tocar el destino", () => {
     const e = expectDbError(() => restoreBackup(snapshot, dest, { now: brokenClock }), "RESTORE_FAILED");
     expect(e.message).toContain("reloj roto");
     expect(e.message).toContain("no se sustituyó");
+    assertUntouched();
+
+    // Con una instantánea de una versión anterior el fallo llega antes, al
+    // migrar la copia: tampoco se toca el destino.
+    const older = fixtureCopy(dir);
+    const migrating = expectDbError(() => restoreBackup(older, dest, { now: brokenClock }), "MIGRATION_FAILED");
+    expect(migrating.message).toContain("reloj roto");
     assertUntouched();
   });
 

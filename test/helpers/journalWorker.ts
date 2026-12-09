@@ -2,10 +2,11 @@
  * Proceso auxiliar de los tests: un relayer de verdad cuya red es el proceso padre.
  *
  * Arranca con los mismos pasos que src/index.ts (abre la base, comprueba el
- * esquema, mantenimiento, recuperación del diario, servicio REAL, app REAL y el
- * vigilante del sobre pendiente), pero sus clientes de RPC y Horizon hablan con
- * el padre por IPC (helpers/ipcNetwork.ts) y no escucha en ningún puerto: el
- * padre le manda cada petición HTTP por el mismo canal y recibe la respuesta.
+ * esquema, mantenimiento, llaves del operador, recuperación del diario, servicio
+ * REAL, app REAL y el vigilante del sobre pendiente), pero sus clientes de RPC y
+ * Horizon hablan con el padre por IPC (helpers/ipcNetwork.ts) y no escucha en
+ * ningún puerto: el padre le manda cada petición HTTP por el mismo canal y
+ * recibe la respuesta.
  *
  *   node --import tsx test/helpers/journalWorker.ts <base>
  *
@@ -60,6 +61,7 @@ const db = openDatabase(path);
 ensureSchemaReady(db, { migrateOnStart: true });
 const state = sqliteState(db);
 runMaintenance(state, Date.now());
+state.operatorKeys.sync(config.operatorKeys);
 const recovery = recoverAtStartup(state.journal, logger);
 
 const clients = ipcClients() as unknown as Clients;

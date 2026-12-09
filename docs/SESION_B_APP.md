@@ -30,8 +30,8 @@ endpoints está en el [README](../README.md); aquí solo va lo que afecta al có
   pregunta a la red y responde lo que pasó: el `200` con ese hash, `TX_FAILED`, `TX_EXPIRED` o, si
   aún no se sabe, el mismo `TX_TIMEOUT` con el mismo hash— o consultar el hash. Nunca repetir la
   operación con una key nueva: sería una segunda transacción.
-- El faucet (`method`), mint y register devuelven `txHash` + `ledger`: guárdalos para la evidencia
-  del SOW (`docs/evidencia_sow/d1/`).
+- El faucet (`method`), el canje de invitación y register devuelven `txHash` + `ledger`: guárdalos
+  para la evidencia del SOW (`docs/evidencia_sow/d1/`).
 
 ## 2. Envelope y mapeo a `RaizResult` / `RaizErrorCode`
 
@@ -49,7 +49,13 @@ mensaje/UI con cuenta atrás).
 | HTTP | `error.code` | Tratamiento sugerido en la app |
 |---|---|---|
 | 200 | — | `RaizResult.Success(txHash)` |
-| 409 | `ALREADY_RESIDENT` | **Éxito idempotente**: exactamente como hoy `SorobanClient.mintResident` trata `AlreadyResident (#5)`. No mostrar error. |
+| 409 | `ALREADY_RESIDENT` | **Éxito idempotente**: exactamente como hoy `SorobanClient.mintResident` trata `AlreadyResident (#5)`. No mostrar error. En el canje (relayer ≥ 0.4.0) el código **no** se gasta: sigue libre. |
+| 403 | `INVITE_REQUIRED` | (0.4.0) Solo lo da `POST /v1/mint-resident`, que está retirado: la app tiene que canjear un código (§ 7). Mostrar `error.message`. |
+| 400 | `INVITE_MALFORMED` | (0.4.0) El código está incompleto o mal escrito. Mostrarlo junto al campo; no gasta ningún intento. |
+| 404 | `INVITE_NOT_FOUND` | (0.4.0) Bien formado, pero nadie lo emitió. "Revisa el código." Cuenta como canje rechazado de esa red. |
+| 410 | `INVITE_REVOKED`, `INVITE_EXPIRED`, `INVITE_ISSUER_RETIRED` | (0.4.0) El código ya no vale: hay que pedir otro. No reintentar. |
+| 409 | `INVITE_ALREADY_REDEEMED` | (0.4.0) Lo canjeó otra dirección. Pedir otro. No reintentar. |
+| 409 | `INVITE_IN_USE` | (0.4.0) Otra dirección lo está canjeando ahora. Reintentable (`retryable: true`) pasados unos segundos. |
 | 409 | `MERCHANT_EXISTS` | El comercio ya está registrado; el relayer NO sobrescribe. Tratar como éxito si el address es el propio (ya eres comercio) o mostrar "este comercio ya existe". |
 | 404 | `ACCOUNT_NOT_FOUND` | La G… no existe en la red → llamar **friendbot primero** y reintentar (flujo de onboarding). Con una C…: la smart account **no está desplegada** → desplegarla primero (el faucet solo paga a contratos que existen). `NOT_FOUND`. |
 | 422 | `NO_TRUSTLINE` | La G… no tiene trustline USDC → **crear la trustline antes** (como hace hoy la app) y reintentar. `SIMULATION_FAILED` o un código nuevo `NO_TRUSTLINE` si se quiere UI específica. |
@@ -91,6 +97,10 @@ Llamar al arrancar (o al entrar en el flujo admin) y cachear ~1 min:
 - Desde la 0.3.0 `limits` trae además `faucetPerIpDaily`, `registerPerIpDaily`, `mintPerIpDaily` y
   `vaultPerIpDaily` (cupos diarios por IP). Son enteros, como el resto: `Map<String, Int>` los
   decodifica sin cambios en la app.
+- Desde la 0.4.0 `limits` ya **no** trae `mintPerIpDaily` y trae `redeemFailuresPerIpPerHour`; la
+  app no lee ninguna clave de `limits` por su nombre, así que no le afecta. El JSON trae además dos
+  objetos para quien opera, `invites` y `audit`, que `RelayerJson` ignora. Uno sí le sirve a la
+  app: `invites.enabled == false` significa que ese relayer no canjea códigos.
 - `/v1/health` corta la consulta a RPC/Horizon a los 8 s: la app puede usar un timeout corto
   (~10 s) SOLO para esta llamada. Existe también `GET /v1/live` (`{ ok, uptimeSeconds }`, sin red):
   es el liveness del proxy de Fly, **no** un feature-flag; la app no lo necesita.
@@ -123,6 +133,9 @@ Los dos consumidores del admin que el plan original no listaba:
 
 ## 6. Checklist de cierre (D1)
 
+> Es la lista con la que se cerró el entregable D1, contra el relayer 0.2.0. El punto 2 habla del
+> mint directo, que el relayer 0.4.0 retiró: ver § 7.
+
 1. `BuildConfig.RELAYER_URL` desde `local.properties`. (Hasta el relayer 0.2.0, también
    `BuildConfig.RELAYER_APP_KEY`; desde la 0.3.0 no hay API key.)
 2. Call-sites migrados: `BecomeMerchantViewModel` (register), verificación de residente
@@ -133,3 +146,35 @@ Los dos consumidores del admin que el plan original no listaba:
 5. APK release descomprimido: `grep -rE "S[A-Z0-9]{55}"` = 0 y la G… del admin
    (`GBLS7PL5…`) tampoco hardcodeada (solo puede venir de `deployments.json` en assets).
 6. Regresión en dispositivo físico (Motorola G04) de los 3 flujos + hashes a `docs/evidencia_sow/d1/`.
+
+## 7. Residente por invitación (relayer ≥ 0.4.0)
+
+`POST /v1/mint-resident` está retirado: responde siempre `403 INVITE_REQUIRED`. La app 0.4.0
+publicada lo sigue llamando y muestra el mensaje del servidor, que pide actualizar y conseguir un
+código. La versión nueva canjea un código de invitación:
+
+```jsonc
+POST /v1/invites/redeem
+req  { "code": "04HMA-SW9NF-6YY09-38NKM", "address": "G…|C…" }
+200  { "ok": true, "txHash": "…", "ledger": n, "territoryId": "<hex64>" }
+```
+
+- **La app ya no elige barrio.** El territorio sale de la invitación y vuelve en `territoryId`: con
+  eso se pinta el barrio (o se lee con `getResident`, como hoy).
+- **El código se manda como lo escribió la persona.** El relayer acepta guiones, espacios,
+  minúsculas y `I`/`L`/`O` por `1`/`0`. Si la app quiere avisar de un error de tecleo antes de
+  llamar, puede validar el símbolo de control con los vectores de
+  [`docs/vectors/raiz-invite-v1.json`](vectors/raiz-invite-v1.json); no es obligatorio, y un
+  `400 INVITE_MALFORMED` no gasta nada.
+- **No hace falta `idempotency-key`**: esta ruta no la lee. Repetir el mismo código con la misma
+  dirección devuelve lo que pasó con ese canje, también tras un `TX_TIMEOUT` o si el relayer se
+  reinició. El reintento automático es, tal cual, la misma petición.
+- **El código es un secreto de un solo uso.** No va a `Log`, ni a analítica, ni a un informe de
+  errores, y no se guarda después del `200`. Con el teclado: sin autocorrección ni sugerencias, que
+  aprenden lo que se escribe.
+- **Límites.** Diez canjes rechazados en una hora desde la misma red devuelven `429 RATE_LIMITED`
+  (`details.limit` termina en `desde esta red/IP`) también con un código bueno; los canjes que
+  salen bien no cuentan. El tope global es el de credenciales del día (`limits.mintDaily`).
+- **Si `health.invites.enabled == false`**, ese relayer no tiene llave de operador activa y no
+  canjea: conviene decirlo en la pantalla en vez de dejar que falle.
+- Los errores nuevos están en la tabla del § 2.

@@ -231,7 +231,7 @@ describe("lo que se escribe en los logs", () => {
           throw boom;
         }),
         // Tampoco si lo que se lanza no es un Error.
-        mintResident: vi.fn(async () => {
+        vaultDeposit: vi.fn(async () => {
           throw { nombre: MERCHANT_NAME, latE6: 10421500 };
         }),
       }),
@@ -240,7 +240,7 @@ describe("lo que se escribe en los logs", () => {
     const res = await post(app, "/v1/register-merchant", body, fromIp(CLIENT_IP));
     expect(res.statusCode).toBe(500);
     expect((res.json() as { error: { code: string; message: string } }).error).toMatchObject({ code: "INTERNAL", message: "Error interno del relayer." });
-    const res2 = await post(app, "/v1/mint-resident", { address: freshAddr(), barrioId: "11".repeat(32) }, fromIp(CLIENT_IP));
+    const res2 = await post(app, "/v1/vault/deposit", { barrioId: "11".repeat(32), amountStroops: "5" }, fromIp(CLIENT_IP));
     expect(res2.statusCode).toBe(500);
 
     const errors = logs.lines().filter((line) => line["msg"] === "error no controlado en la request");

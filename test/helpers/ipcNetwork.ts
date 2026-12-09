@@ -15,9 +15,9 @@
  * Por el canal solo pasa JSON. Los sobres y los resultados XDR van en base64.
  */
 import type { ChildProcess } from "node:child_process";
-import { Account, type Transaction, TransactionBuilder, xdr } from "@stellar/stellar-sdk";
+import { Account, type Transaction, TransactionBuilder, rpc as sdkRpc, xdr } from "@stellar/stellar-sdk";
 import type { FakeChain } from "./chain.js";
-import { simOk } from "./sim.js";
+import { simFailed, simOk } from "./sim.js";
 
 /** Una llamada del hijo a la red. */
 export interface NetCall {
@@ -102,8 +102,9 @@ export function ipcClients(): { rpc: object; horizon: object } {
       };
     },
     simulateTransaction: async (tx: Transaction) => {
-      await call("simulateTransaction", { envelope: tx.toXDR() });
-      return simOk();
+      // De la simulación solo viaja si falló y con qué error: es lo único que mira el relayer de estos tests.
+      const res = await call<{ error?: string }>("simulateTransaction", { envelope: tx.toXDR() });
+      return res.error === undefined ? simOk() : simFailed(res.error);
     },
     sendTransaction: async (tx: Transaction) => {
       const res = await call<Record<string, unknown> & { errorResult?: string }>("sendTransaction", { envelope: tx.toXDR() });
@@ -164,8 +165,8 @@ async function answer(chain: FakeChain, passphrase: string, call: NetCall): Prom
       };
     }
     case "simulateTransaction": {
-      await chain.simulateTransaction(TransactionBuilder.fromXDR(param(call, "envelope"), passphrase) as Transaction);
-      return {};
+      const sim = await chain.simulateTransaction(TransactionBuilder.fromXDR(param(call, "envelope"), passphrase) as Transaction);
+      return sdkRpc.Api.isSimulationError(sim) ? { error: sim.error } : {};
     }
     case "sendTransaction": {
       const res = await chain.sendTransaction(TransactionBuilder.fromXDR(param(call, "envelope"), passphrase) as Transaction);

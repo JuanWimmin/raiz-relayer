@@ -269,6 +269,75 @@ export async function contractExists(rpc: ContractRpcLike, address: string, logg
 }
 
 /**
+ * Simula una llamada a un contrato desde la cuenta admin, sin firmar ni enviar
+ * nada. Un fallo de red sale como RPC_UNREACHABLE; qué significa la respuesta lo
+ * decide quien llama.
+ */
+async function simulateCall(
+  rpc: RpcLike,
+  config: Config,
+  contractId: string,
+  method: string,
+  args: xdr.ScVal[],
+  logger?: Logger,
+): Promise<sdkRpc.Api.SimulateTransactionResponse> {
+  let account;
+  try {
+    account = await rpc.getAccount(config.adminPublicKey);
+  } catch (e) {
+    const stage = "getAccount";
+    logger?.warn({ stage, err: errorMessage(e) }, "rpc: fallo de red");
+    throw new RelayerError("RPC_UNREACHABLE", "No se pudo contactar con el RPC de Stellar (getAccount).", { stage });
+  }
+  // Solo se simula: la fee y la secuencia no importan, pero la tx debe ser válida.
+  const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: config.networkPassphrase })
+    .addOperation(new Contract(contractId).call(method, ...args))
+    .setTimeout(config.txTimeoutSeconds)
+    .build();
+  try {
+    return await rpc.simulateTransaction(tx);
+  } catch (e) {
+    const stage = "simulateTransaction";
+    logger?.warn({ stage, err: errorMessage(e) }, "rpc: fallo de red");
+    throw new RelayerError("RPC_UNREACHABLE", "No se pudo contactar con el RPC de Stellar (simulateTransaction).", {
+      stage,
+    });
+  }
+}
+
+/**
+ * Lectura previa de `Governance.mint_resident`: simula la MISMA llamada que
+ * después firmará la cola. Si el contrato la rechazaría, lanza aquí el error
+ * que daría el envío: ALREADY_RESIDENT si la dirección ya tiene su credencial,
+ * BARRIO_ADMIN_NOT_SET si el territorio no tiene admin en la cadena… Así un
+ * canje que no puede salir no gasta su código ni el cupo del día.
+ *
+ * No es una garantía: entre esta lectura y el envío puede cambiar el estado.
+ * El envío vuelve a simular y, si falla ahí, el canje termina sin emitir nada
+ * y el código queda libre otra vez.
+ */
+export async function assertCanMintResident(
+  rpc: RpcLike,
+  config: Config,
+  args: xdr.ScVal[],
+  logger?: Logger,
+): Promise<void> {
+  const governance = config.contracts.governance;
+  const sim = await simulateCall(rpc, config, governance, "mint_resident", args, logger);
+  if (sdkRpc.Api.isSimulationRestore(sim)) {
+    logger?.warn({ contractId: governance }, "mint_resident (lectura previa): requiere restaurar entradas archivadas");
+    throw new RelayerError(
+      "RESTORE_REQUIRED",
+      "Alguna entrada del ledger que usa esta operación tiene el TTL vencido y debe restaurarse antes (ver runbook).",
+      { contractId: governance },
+    );
+  }
+  if (sdkRpc.Api.isSimulationError(sim)) {
+    throw simulationErrorToRelayerError(sim, governance, config, logger, "mint_resident (lectura previa)");
+  }
+}
+
+/**
  * ¿Existe ya el comercio en el Pool? Simula `get_merchant(address)`:
  * OK → true · restore requerido → true (existe, archivado) ·
  * Pool #4 (MerchantNotFound) → false · otro error → como submit.
@@ -280,32 +349,7 @@ export async function merchantExists(
   logger?: Logger,
 ): Promise<boolean> {
   const pool = config.contracts.pool;
-  const arg = addressToScVal(address);
-
-  let account;
-  try {
-    account = await rpc.getAccount(config.adminPublicKey);
-  } catch (e) {
-    const stage = "getAccount";
-    logger?.warn({ stage, err: errorMessage(e) }, "rpc: fallo de red");
-    throw new RelayerError("RPC_UNREACHABLE", "No se pudo contactar con el RPC de Stellar (getAccount).", { stage });
-  }
-  // Solo se simula: la fee y la secuencia no importan, pero la tx debe ser válida.
-  const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: config.networkPassphrase })
-    .addOperation(new Contract(pool).call("get_merchant", arg))
-    .setTimeout(config.txTimeoutSeconds)
-    .build();
-
-  let sim: sdkRpc.Api.SimulateTransactionResponse;
-  try {
-    sim = await rpc.simulateTransaction(tx);
-  } catch (e) {
-    const stage = "simulateTransaction";
-    logger?.warn({ stage, err: errorMessage(e) }, "rpc: fallo de red");
-    throw new RelayerError("RPC_UNREACHABLE", "No se pudo contactar con el RPC de Stellar (simulateTransaction).", {
-      stage,
-    });
-  }
+  const sim = await simulateCall(rpc, config, pool, "get_merchant", [addressToScVal(address)], logger);
 
   if (sdkRpc.Api.isSimulationRestore(sim)) {
     // El host pide restaurar la entrada del comercio: la lectura en sí fue OK,

@@ -14,7 +14,11 @@
  * (`service.health()`: RPC + Horizon) se cachea `healthCacheMs`; los campos
  * baratos (cupo restante, cola, diario de tareas, uptime) se calculan en cada
  * llamada. `jobs.needsReview` distinto de cero pide una persona: hay una tarea
- * de la que no se pudo saber si se aplicó (`raiz-relayer jobs list`). Un fallo
+ * de la que no se pudo saber si se aplicó (`raiz-relayer jobs list`).
+ * `invites.audience` es lo que el operador firma en cada petición, y `audit` (el
+ * número de eventos y el hash del último) es un punto de control: quien lo
+ * guarde puede comprobar después con `raiz-relayer audit verify --checkpoint`
+ * que la auditoría no se recortó ni se reescribió. Un fallo
  * del servicio NO se cachea: el siguiente GET vuelve a probar. La ida al
  * upstream tiene un tope de `HEALTH_UPSTREAM_TIMEOUT_MS` para que el 503 con
  * envelope salga aunque RPC/Horizon se cuelguen sin cerrar el socket.
@@ -22,6 +26,8 @@
 import type { FastifyInstance } from "fastify";
 import type { RouteContext } from "../app.js";
 import { RelayerError, isRelayerError } from "../errors.js";
+import { operatorAudience } from "../operator/auth.js";
+import { OPERATOR_PURPOSE_INVITES } from "../operator/keys.js";
 import { VERIFIED_PROTOCOL } from "../stellar/reads.js";
 import type { HealthSnapshot } from "../types.js";
 
@@ -117,7 +123,8 @@ export function registerHealthRoute(app: FastifyInstance, ctx: RouteContext): vo
       },
       /* Solo ENTEROS: la app publicada parsea `limits` como Map<String, Int>
        * (acepta claves nuevas, no otros tipos). Los *PerIpDaily son los cupos
-       * diarios por IP de los POST (0.3.0). */
+       * diarios por IP de los POST (0.3.0). `mintPerIpDaily` salió en la 0.4.0:
+       * el canje no tiene cupo diario por IP, sino un límite de rechazos por hora. */
       limits: {
         faucetPerAddressMinutes: Math.round(config.rates.faucetPerAddressWindowMs / 60_000),
         faucetDaily: config.rates.faucetDaily,
@@ -126,8 +133,8 @@ export function registerHealthRoute(app: FastifyInstance, ctx: RouteContext): vo
         vaultDaily: config.rates.vaultDaily,
         faucetPerIpDaily: config.rates.faucetPerIpDaily,
         registerPerIpDaily: config.rates.registerPerIpDaily,
-        mintPerIpDaily: config.rates.mintPerIpDaily,
         vaultPerIpDaily: config.rates.vaultPerIpDaily,
+        redeemFailuresPerIpPerHour: config.rates.redeemFailuresPerIpPerHour,
       },
       vaultEndpoints: config.vaultEndpointsEnabled,
       queue: { pending: service.queuePending() },
@@ -135,6 +142,17 @@ export function registerHealthRoute(app: FastifyInstance, ctx: RouteContext): vo
        * todavía no se sabe el resultado. `needsReview`: no se pudo determinar;
        * no se reintentan solas y las cierra quien opera. */
       jobs: { inFlight: jobCounts.inFlight, needsReview: jobCounts.needsReview },
+      /* Invitaciones. `enabled`: hay una llave de operador activa, así que se
+       * pueden emitir y canjear códigos. `audience`: lo que firma el operador.
+       * `rejected`: canjes rechazados que no dejan evento de auditoría (código
+       * mal formado, o que nadie emitió), contados desde que arrancó el proceso. */
+      invites: {
+        enabled: state.operatorKeys.hasActive(OPERATOR_PURPOSE_INVITES),
+        audience: operatorAudience(config.network, config.adminPublicKey),
+        rejected: { ...state.invites.unaudited },
+      },
+      /* Punto de control de la auditoría: cuántos eventos hay y el hash del último. */
+      audit: state.audit.head(),
       version: config.version,
       uptimeSeconds: Math.floor(process.uptime()),
     };

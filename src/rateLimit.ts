@@ -3,7 +3,7 @@
  * duerman de verdad. Las ventanas viven en un almacén (src/quotaStore.ts): la
  * tabla `quota_windows` en el servidor, un mapa en memoria en los tests.
  *
- * Dos tipos de ventana, ambas FIJAS (no deslizantes):
+ * Dos tipos de ventana, las dos FIJAS (no deslizantes):
  *  - `windowMs === DAY_MS` → ventana = día UTC. Todos los contadores "diarios"
  *    (los globales y los de cada IP) se reinician a las 00:00 UTC, que es lo
  *    que el runbook del README promete ("50 faucets al día").
@@ -24,6 +24,9 @@ import type { Config } from "./config.js";
 import { MemoryQuotaStore, type QuotaStore, type QuotaWindow } from "./quotaStore.js";
 
 export const DAY_MS = 86_400_000;
+export const HOUR_MS = 3_600_000;
+/** Rechazos de autenticación del operador que se auditan por llave y hora. Los demás solo van al log. */
+export const OPERATOR_REJECTIONS_AUDITED_PER_KEY_PER_HOUR = 20;
 
 export interface LimitDecision {
   allowed: boolean;
@@ -159,7 +162,7 @@ export interface Limits {
   faucetDaily(): LimitHandle;
   /** Registros de comercio al día, global (`RATE_REGISTER_DAILY`). */
   registerDaily(): LimitHandle;
-  /** Mints de residente al día, global (`RATE_MINT_DAILY`). */
+  /** Credenciales de residente al día, global (`RATE_MINT_DAILY`). Lo consume cada canje que llega a enviarse. */
   mintDaily(): LimitHandle;
   /** Operaciones de vault (deposit + redeem) al día, global (`RATE_VAULT_DAILY`). */
   vaultDaily(): LimitHandle;
@@ -170,10 +173,19 @@ export interface Limits {
   faucetPerIpDaily(ip: string): LimitHandle;
   /** Registros de comercio al día por IP (`REGISTER_PER_IP_DAILY`). */
   registerPerIpDaily(ip: string): LimitHandle;
-  /** Mints de residente al día por IP (`MINT_PER_IP_DAILY`). */
-  mintPerIpDaily(ip: string): LimitHandle;
   /** Operaciones de vault (deposit + redeem) al día por IP (`VAULT_PER_IP_DAILY`). */
   vaultPerIpDaily(ip: string): LimitHandle;
+  /**
+   * Canjes de invitación RECHAZADOS por IP y hora (`REDEEM_FAILURES_PER_IP_PER_HOUR`).
+   * La hora empieza con el primer rechazo. Un canje que sale bien no lo consume.
+   */
+  redeemFailuresPerIp(ip: string): LimitHandle;
+  /**
+   * Tope de rechazos de autenticación del operador que dejan evento de
+   * auditoría, por llave y hora. No limita peticiones: limita cuánto puede
+   * crecer la auditoría por intentos sin firma válida contra un id conocido.
+   */
+  operatorRejectionsAudited(keyId: string): LimitHandle;
 }
 
 export const GLOBAL_KEY = "global";
@@ -194,13 +206,16 @@ export function makeLimits(config: Pick<Config, "rates">, limiter: RateLimiter =
     faucetAddress: (address) => handle("faucet por address", "faucet:addr", address, 1, rates.faucetPerAddressWindowMs),
     faucetDaily: () => handle("faucet diario global", "faucet:day", GLOBAL_KEY, rates.faucetDaily, DAY_MS),
     registerDaily: () => handle("registro de comercios diario global", "register:day", GLOBAL_KEY, rates.registerDaily, DAY_MS),
-    mintDaily: () => handle("mint de residentes diario global", "mint:day", GLOBAL_KEY, rates.mintDaily, DAY_MS),
+    mintDaily: () => handle("credenciales de residente diarias globales", "mint:day", GLOBAL_KEY, rates.mintDaily, DAY_MS),
     vaultDaily: () => handle("operaciones de vault diarias globales", "vault:day", GLOBAL_KEY, rates.vaultDaily, DAY_MS),
     faucetPerIpDaily: (ip) => handle("faucet diario de esta red/IP", "faucet:ip-day", ip, rates.faucetPerIpDaily, DAY_MS),
     registerPerIpDaily: (ip) =>
       handle("registro de comercios diario de esta red/IP", "register:ip-day", ip, rates.registerPerIpDaily, DAY_MS),
-    mintPerIpDaily: (ip) => handle("mint de residentes diario de esta red/IP", "mint:ip-day", ip, rates.mintPerIpDaily, DAY_MS),
     vaultPerIpDaily: (ip) =>
       handle("operaciones de vault diarias de esta red/IP", "vault:ip-day", ip, rates.vaultPerIpDaily, DAY_MS),
+    redeemFailuresPerIp: (ip) =>
+      handle("canjes rechazados desde esta red/IP", "redeem:ip-fail", ip, rates.redeemFailuresPerIpPerHour, HOUR_MS),
+    operatorRejectionsAudited: (keyId) =>
+      handle("rechazos auditados de esta llave", "operator:rejected", keyId, OPERATOR_REJECTIONS_AUDITED_PER_KEY_PER_HOUR, HOUR_MS),
   };
 }

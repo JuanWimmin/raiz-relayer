@@ -23,6 +23,11 @@
  *
  * El secret nunca sale de este módulo como string: `loadConfig()` devuelve el
  * Keypair aparte del objeto `Config` (que sí puede loguearse).
+ *
+ * `OPERATOR_KEYS` trae solo claves PÚBLICAS: las del operador que emite y
+ * revoca invitaciones (src/operator/keys.ts). Su secreto no entra nunca en el
+ * relayer. Sin llaves, las invitaciones quedan apagadas; no hay ninguna
+ * variable que vuelva a abrir la emisión anónima de credenciales.
  */
 import { readFileSync } from "node:fs";
 import { Keypair, Networks, StrKey } from "@stellar/stellar-sdk";
@@ -30,6 +35,7 @@ import { z } from "zod";
 import { type ClientIpConfig, parseClientIpConfig } from "./clientIp.js";
 import { resolveDatabasePath } from "./db/path.js";
 import type { ContractRole } from "./errors.js";
+import { type OperatorKeyConfig, OperatorKeysError, parseOperatorKeys } from "./operator/keys.js";
 import { VERSION } from "./version.js";
 
 const NETWORK_PASSPHRASES = {
@@ -42,6 +48,10 @@ const JOB_TIMEOUT_MARGIN_MS = 5_000;
 /** Aviso de arranque cuando RELAYER_APP_KEY sigue en el entorno (la variable se ignora; texto fijo, nunca su valor). */
 export const APP_KEY_UNUSED_WARNING =
   "RELAYER_APP_KEY ya no se usa: el relayer es público con cupos; puedes borrar el secret";
+
+/** Aviso de arranque cuando MINT_PER_IP_DAILY sigue en el entorno: desde la 0.4.0 no acota nada. */
+export const MINT_PER_IP_UNUSED_WARNING =
+  "MINT_PER_IP_DAILY ya no se usa: una credencial de residente solo se emite al canjear un código de invitación. Lo que acota el canje es RATE_MINT_DAILY (global) y REDEEM_FAILURES_PER_IP_PER_HOUR (fallos por IP); puedes borrar la variable";
 
 const boolFromEnv = z
   .string()
@@ -80,8 +90,11 @@ const envSchema = z.object({
   // Cupos diarios POR IP de los endpoints de escritura (misma clave de IP que el limitador por minuto).
   FAUCET_PER_IP_DAILY: intFromEnv(10, 1),
   REGISTER_PER_IP_DAILY: intFromEnv(10, 1),
-  MINT_PER_IP_DAILY: intFromEnv(10, 1),
   VAULT_PER_IP_DAILY: intFromEnv(20, 1),
+  // Canjes de invitación RECHAZADOS por IP y hora. Los que salen bien no cuentan.
+  REDEEM_FAILURES_PER_IP_PER_HOUR: intFromEnv(10, 1),
+  // Arreglo JSON de { id, publicKey, purpose, status }. Solo claves públicas.
+  OPERATOR_KEYS: z.string().optional(),
   VAULT_ENDPOINTS_ENABLED: boolFromEnv,
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
   DEPLOYMENTS_FILE: z.string().default("config/deployments.testnet.json"),
@@ -137,9 +150,14 @@ export interface RateConfig {
   /** Cupos diarios por IP (día UTC): que una sola IP no agote el cupo global del día. La clave es el seudónimo de la IP. */
   faucetPerIpDaily: number;
   registerPerIpDaily: number;
-  mintPerIpDaily: number;
   /** deposit + redeem juntos. */
   vaultPerIpDaily: number;
+  /**
+   * Canjes de invitación rechazados por IP y hora. Los canjes que salen bien no
+   * lo gastan: ya los acota el número de códigos emitidos, y así una jornada de
+   * inscripción detrás de una sola red no se bloquea.
+   */
+  redeemFailuresPerIpPerHour: number;
 }
 
 export interface Config {
@@ -186,6 +204,11 @@ export interface Config {
   migrateOnStart: boolean;
   /** De dónde sale la IP del cliente: la conexión, o una cabecera que escribe un proxy de confianza. */
   clientIp: ClientIpConfig;
+  /**
+   * Llaves del operador tal como están en `OPERATOR_KEYS` (solo las públicas).
+   * Al arrancar se reflejan en la base, y lo que vale desde entonces es la base.
+   */
+  operatorKeys: OperatorKeyConfig[];
 }
 
 export class ConfigError extends Error {
@@ -232,6 +255,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): {
   // secret de un despliegue anterior) no se lee su valor, solo se avisa.
   const warnings: string[] = [];
   if (env.RELAYER_APP_KEY !== undefined) warnings.push(APP_KEY_UNUSED_WARNING);
+  if (env.MINT_PER_IP_DAILY !== undefined) warnings.push(MINT_PER_IP_UNUSED_WARNING);
+
+  let operatorKeys: OperatorKeyConfig[];
+  try {
+    operatorKeys = parseOperatorKeys(e.OPERATOR_KEYS);
+  } catch (err) {
+    if (err instanceof OperatorKeysError) throw new ConfigError(`Configuración inválida:\n  - ${err.message}`);
+    throw err;
+  }
 
   let clientIp: ClientIpConfig;
   try {
@@ -285,8 +317,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): {
       perIpPerMinute: e.RATE_PER_IP_PER_MINUTE,
       faucetPerIpDaily: e.FAUCET_PER_IP_DAILY,
       registerPerIpDaily: e.REGISTER_PER_IP_DAILY,
-      mintPerIpDaily: e.MINT_PER_IP_DAILY,
       vaultPerIpDaily: e.VAULT_PER_IP_DAILY,
+      redeemFailuresPerIpPerHour: e.REDEEM_FAILURES_PER_IP_PER_HOUR,
     },
     vaultEndpointsEnabled: e.VAULT_ENDPOINTS_ENABLED ?? true,
     logLevel: e.LOG_LEVEL,
@@ -305,6 +337,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): {
     databasePath: e.DATABASE_PATH,
     migrateOnStart: e.MIGRATE_ON_START ?? false,
     clientIp,
+    operatorKeys,
   };
   if (config.faucetAmountStroops <= 0n) throw new ConfigError("FAUCET_AMOUNT_STROOPS debe ser > 0.");
   // submit.ts solo inicia una llamada RPC si quedan > rpcRequestTimeoutMs de

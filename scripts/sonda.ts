@@ -15,9 +15,12 @@
  *   3. getLatestLedger() DECODIFICANDO el ledger   → canario de XDR del SDK
  *   4. GET /v1/health por HTTP (app real, en memoria, firmante desechable)
  *   5. get_merchant por simulación                 → canario del camino de simulación
- *   6. las lecturas con las que la recuperación decide qué pasó con un sobre
+ *   6. la lectura previa del canje de una invitación: mint_resident simulada,
+ *      para una dirección nueva y para un territorio que no existe. Con
+ *      SONDA_RESIDENTE=<dirección que ya es residente>, también para ella
+ *   7. las lecturas con las que la recuperación decide qué pasó con un sobre
  *      (src/journal/resolve.ts): los tests las fingen; aquí responde la red
- *   7. TTL de las instancias y del código de los contratos de deployments,
+ *   8. TTL de las instancias y del código de los contratos de deployments,
  *      y qué tendría que restaurar (y cuánto costaría) una llamada real
  *
  * No firma ni envía nada. `loadConfig` exige una clave: se usa una ALEATORIA
@@ -25,7 +28,7 @@
  * health de la sonda dice `signerAuthorized: false` (esperado).
  *
  * Código de salida: 1 si falla cualquier comprobación (el relayer no podría
- * operar, o no se pudo leer el estado). El TTL del punto 7 se informa y, si a
+ * operar, o no se pudo leer el estado). El TTL del punto 8 se informa y, si a
  * alguna entrada le quedan menos de 14 días, se marca como aviso sin fallar;
  * con SONDA_TTL_MIN_DIAS > 0 sí falla por debajo de esos días (así el job
  * programado avisa ANTES de que el estado se archive).
@@ -35,10 +38,12 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { BASE_FEE, Contract, Keypair, TransactionBuilder, rpc as sdkRpc, scValToNative, xdr } from "@stellar/stellar-sdk";
 import { buildApp } from "../src/app.js";
 import { loadConfig, type Config } from "../src/config.js";
+import { RelayerError } from "../src/errors.js";
 import { RETENTION_MARGIN_SECONDS, historyCovers } from "../src/journal/resolve.js";
 import { createLogger } from "../src/logger.js";
 import { createClients } from "../src/stellar/client.js";
-import { VERIFIED_PROTOCOL, chainHistory, merchantExists, networkInfo } from "../src/stellar/reads.js";
+import { addressToScVal, bytes32FromHex, bytes32ToScVal } from "../src/stellar/encode.js";
+import { VERIFIED_PROTOCOL, assertCanMintResident, chainHistory, merchantExists, networkInfo } from "../src/stellar/reads.js";
 import { createStellarService } from "../src/stellar/service.js";
 
 /** Versión INSTALADA del SDK (el paquete no exporta su package.json: se lee del disco). */
@@ -223,6 +228,59 @@ async function main(): Promise<void> {
     return exists
       ? { status: "aviso", detail: "la simulación pide restaurar entradas del Pool (estado archivado): revisa el TTL" }
       : { detail: "simulate + eventos de diagnóstico decodificados; Pool responde MerchantNotFound (#4)" };
+  });
+
+  await check("canje.lecturaPrevia", "lectura previa del canje de una invitación: Governance.mint_resident simulada, sin firmar", async () => {
+    // Un territorio de verdad: el primero que devuelve Pool.list_barrios().
+    const account = await retrying(() => server.getAccount(config.adminPublicKey));
+    const listTx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: config.networkPassphrase })
+      .addOperation(new Contract(config.contracts.pool).call("list_barrios"))
+      .setTimeout(config.txTimeoutSeconds)
+      .build();
+    const listed = await retrying(() => server.simulateTransaction(listTx));
+    if (!sdkRpc.Api.isSimulationSuccess(listed)) {
+      return { status: "aviso", detail: "no se pudo leer la lista de barrios (Pool.list_barrios no simula limpio): revisa el TTL" };
+    }
+    const barrios = ((scValToNative(listed.result?.retval ?? xdr.ScVal.scvVoid()) as unknown[] | null) ?? [])
+      .filter((b): b is Uint8Array => b instanceof Uint8Array)
+      .map((b) => Buffer.from(b).toString("hex"));
+    const barrio = barrios[0];
+    if (barrio === undefined) return { status: "aviso", detail: "el Pool no tiene ningún barrio registrado: no hay territorio con el que probar" };
+
+    /** Lo que responde la lectura previa: "ok", o el código con el que rechaza el canje. */
+    const preflight = (resident: string, barrioHex: string): Promise<string> =>
+      retrying(async () => {
+        try {
+          const args = [addressToScVal(config.adminPublicKey), addressToScVal(resident), bytes32ToScVal(bytes32FromHex(barrioHex))];
+          await assertCanMintResident(server, config, args, logger);
+          return "ok";
+        } catch (e) {
+          // Un rechazo del contrato es una respuesta; solo se reintenta lo que es de la red.
+          if (e instanceof RelayerError && e.code !== "RPC_UNREACHABLE") return e.code;
+          throw e;
+        }
+      });
+
+    const fresh = await preflight(Keypair.random().publicKey(), barrio);
+    const nowhere = await preflight(Keypair.random().publicKey(), randomBytes(32).toString("hex"));
+    const known = process.env.SONDA_RESIDENTE;
+    const resident = known === undefined || known === "" ? undefined : await preflight(known, barrio);
+
+    const problems: string[] = [];
+    if (fresh !== "ok") problems.push(`una dirección nueva en un barrio que existe debería pasar, y responde ${fresh}`);
+    if (nowhere !== "BARRIO_ADMIN_NOT_SET") problems.push(`un territorio que no existe debería dar BARRIO_ADMIN_NOT_SET, y responde ${nowhere}`);
+    if (resident !== undefined && resident !== "ALREADY_RESIDENT") {
+      problems.push(`la dirección de SONDA_RESIDENTE debería dar ALREADY_RESIDENT, y responde ${resident}`);
+    }
+    return {
+      status: problems.length > 0 ? "fallo" : "ok",
+      detail:
+        problems.length > 0
+          ? problems.join("\n")
+          : `dirección nueva en ${barrio.slice(0, 8)}… → pasa · territorio que no existe → BARRIO_ADMIN_NOT_SET (#4)` +
+            (resident === undefined ? " · residente ya inscrito: sin comprobar (SONDA_RESIDENTE no está)" : " · residente ya inscrito → ALREADY_RESIDENT (#5)"),
+      data: { barrio, fresh, nowhere, resident: resident ?? null },
+    };
   });
 
   await check("recuperacion.lecturas", "las lecturas con las que la recuperación decide qué pasó con un sobre", async () => {

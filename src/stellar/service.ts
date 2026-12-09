@@ -61,6 +61,7 @@ import {
 import {
   VERIFIED_PROTOCOL,
   adminUsdcBalanceStroops,
+  assertCanMintResident,
   chainHistory,
   contractExists,
   loadHorizonAccount,
@@ -213,7 +214,12 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
     async mintResident(input: MintResidentInput, hooks?: ServiceHooks): Promise<SubmitResult> {
       const resident = addressToScVal(input.address);
       const barrio = bytes32ToScVal(bytes32FromHex(input.barrioId));
-      return run(sorobanSpec(config.contracts.governance, "mint_resident", [addressToScVal(admin), resident, barrio]), hooks);
+      const args = [addressToScVal(admin), resident, barrio];
+      // Lectura previa, fuera de la cola: si la dirección ya es residente (o el
+      // territorio no tiene admin) se responde aquí, antes de `afterPreflight`.
+      // El canje no llega a reservar su código ni a consumir cupo.
+      await assertCanMintResident(clients.rpc, config, args, logger);
+      return run(sorobanSpec(config.contracts.governance, "mint_resident", args), hooks);
     },
 
     async faucet(input: FaucetInput, hooks?: ServiceHooks): Promise<FaucetResult> {

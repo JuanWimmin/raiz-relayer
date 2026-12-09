@@ -5,14 +5,18 @@
  * reinicio. `memoryState` es para tests que no necesitan disco; con él nada
  * sobrevive al proceso.
  *
- * El diario de tareas no tiene una versión propia en memoria: en `memoryState`
- * corre sobre una base SQLite en memoria, con el mismo esquema. Así sus reglas
- * están escritas una sola vez.
+ * El diario de tareas, las invitaciones, las llaves del operador y la auditoría
+ * no tienen una versión propia en memoria: en `memoryState` corren sobre una
+ * base SQLite en memoria, con el mismo esquema. Así sus reglas están escritas
+ * una sola vez.
  */
+import { AuditLog } from "./audit/log.js";
 import { migrate } from "./db/migrate.js";
 import { type Db, openMemoryDatabase } from "./db/open.js";
 import { transaction } from "./db/tx.js";
+import { InviteStore } from "./invites/store.js";
 import { Journal } from "./journal/store.js";
+import { OperatorKeys } from "./operator/keys.js";
 import { MemorySaltStore, type SaltStore, SqliteSaltStore } from "./pseudonym.js";
 import { MemoryQuotaStore, type QuotaStore, SqliteQuotaStore } from "./quotaStore.js";
 
@@ -25,6 +29,12 @@ export interface RelayerState {
   salts: SaltStore;
   /** Diario de tareas: llaves de idempotencia, sobres firmados y su resultado. */
   journal: Journal;
+  /** Registro de auditoría: solo inserción, encadenado. */
+  audit: AuditLog;
+  /** Llaves del operador (solo las públicas) y nonces de sus peticiones. */
+  operatorKeys: OperatorKeys;
+  /** Invitaciones. Está suscrito al diario: el resultado de un canje se anota con el de su tarea. */
+  invites: InviteStore;
   /**
    * Corre `fn` como una sola unidad sobre todo el estado: si lanza, no queda
    * nada de lo que escribió (ni cupos consumidos ni tareas registradas). `fn`
@@ -34,8 +44,18 @@ export interface RelayerState {
 }
 
 export interface StateOptions {
-  /** Reloj inyectable (milisegundos Unix) para el diario. */
+  /** Reloj inyectable (milisegundos Unix) para el diario, las invitaciones y la auditoría. */
   now?: (() => number) | undefined;
+}
+
+/** Lo que vive siempre en una base SQLite, sea un archivo o esté en memoria. */
+function onDatabase(db: Db, opts: StateOptions): Pick<RelayerState, "journal" | "audit" | "operatorKeys" | "invites"> {
+  const journal = new Journal(db, { now: opts.now });
+  const audit = new AuditLog(db, { now: opts.now });
+  const operatorKeys = new OperatorKeys(db, { audit, now: opts.now });
+  const invites = new InviteStore(db, { audit, now: opts.now });
+  journal.subscribe((job) => invites.onJobClosed(job));
+  return { journal, audit, operatorKeys, invites };
 }
 
 export function sqliteState(db: Db, opts: StateOptions = {}): RelayerState {
@@ -43,21 +63,21 @@ export function sqliteState(db: Db, opts: StateOptions = {}): RelayerState {
     db,
     quotas: new SqliteQuotaStore(db),
     salts: new SqliteSaltStore(db),
-    journal: new Journal(db, { now: opts.now }),
+    ...onDatabase(db, opts),
     atomic: (fn) => (db.inTransaction ? fn() : transaction(db, fn)),
   };
 }
 
 export function memoryState(opts: StateOptions = {}): RelayerState {
   const quotas = new MemoryQuotaStore();
-  const journalDb = openMemoryDatabase();
-  migrate(journalDb);
+  const memoryDb = openMemoryDatabase();
+  migrate(memoryDb);
   return {
     db: null,
     quotas,
     salts: new MemorySaltStore(),
-    journal: new Journal(journalDb, { now: opts.now }),
-    // Los cupos deshacen lo suyo si `fn` lanza, y la base en memoria, lo del diario.
-    atomic: (fn) => quotas.atomic(() => (journalDb.inTransaction ? fn() : transaction(journalDb, fn))),
+    ...onDatabase(memoryDb, opts),
+    // Los cupos deshacen lo suyo si `fn` lanza, y la base en memoria, lo demás.
+    atomic: (fn) => quotas.atomic(() => (memoryDb.inTransaction ? fn() : transaction(memoryDb, fn))),
   };
 }

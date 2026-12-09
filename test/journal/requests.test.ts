@@ -15,7 +15,7 @@ import { createLogger } from "../../src/logger.js";
 import { memoryState } from "../../src/state.js";
 import { BARRIO, captureLogs, freshAddr, makeApp, testConfig } from "../helpers/app.js";
 import type { Behavior, FakeChain } from "../helpers/chain.js";
-import { CLIENT, type ErrorBody, type Relayer, advance, bootRelayer, drive, fakeNetwork, faucet, flush, mint } from "../helpers/relayer.js";
+import { CLIENT, type ErrorBody, type Relayer, advance, bootRelayer, deposit, drive, fakeNetwork, faucet, flush, freshAmount } from "../helpers/relayer.js";
 import { realService } from "../helpers/stellar.js";
 import { closing, tmpDir } from "../helpers/tmp.js";
 
@@ -58,20 +58,20 @@ describe("reintento con la misma llave", () => {
   it("[TM-DUR-03] devuelve el resultado guardado, igual al primero, sin tocar la red", async () => {
     const { chain, boot } = setup();
     const relayer = await boot();
-    const address = freshAddr();
+    const amount = freshAmount();
 
-    const first = await drive(mint(relayer, "k1", address));
+    const first = await drive(deposit(relayer, "k1", amount));
     expect(first.statusCode).toBe(200);
     const body = first.json<OkBody>();
     expect(chain.applied()).toMatchObject([{ hash: body.txHash, ledger: body.ledger }]);
 
-    const second = await drive(mint(relayer, "k1", address));
+    const second = await drive(deposit(relayer, "k1", amount));
     expect(second.statusCode).toBe(200);
     expect(second.json()).toEqual(body);
     // Ni se pidió la secuencia ni salió nada: no se construyó un segundo sobre.
     expect(chain.accountReads).toBe(1);
     expect(chain.sendAttempts).toHaveLength(1);
-    expect(relayer.jobs().map((job) => [job.kind, job.state, job.idempotencyKey])).toEqual([["mint-resident", "succeeded", "k1"]]);
+    expect(relayer.jobs().map((job) => [job.kind, job.state, job.idempotencyKey])).toEqual([["vault-deposit", "succeeded", "k1"]]);
   });
 
   it("[TM-DUR-02] también después de reiniciar: la respuesta del faucet vuelve entera, con importe, activo y método", async () => {
@@ -94,15 +94,15 @@ describe("reintento con la misma llave", () => {
   it("con otro cuerpo es IDEMPOTENCY_MISMATCH, antes y después de reiniciar, y no se envía nada", async () => {
     const { chain, boot } = setup();
     const before = await boot();
-    expect((await drive(mint(before, "k1", freshAddr()))).statusCode).toBe(200);
+    expect((await drive(deposit(before, "k1", freshAmount()))).statusCode).toBe(200);
 
-    const other = await drive(mint(before, "k1", freshAddr()));
+    const other = await drive(deposit(before, "k1", freshAmount()));
     expect(other.statusCode).toBe(422);
     expect(other.json<ErrorBody>().error.code).toBe("IDEMPOTENCY_MISMATCH");
     before.kill();
 
     const after = await boot();
-    const afterRestart = await drive(mint(after, "k1", freshAddr()));
+    const afterRestart = await drive(deposit(after, "k1", freshAmount()));
     expect(afterRestart.statusCode).toBe(422);
     expect(chain.sendAttempts).toHaveLength(1);
     expect(after.jobs()).toHaveLength(1);
@@ -111,8 +111,8 @@ describe("reintento con la misma llave", () => {
   it("dos peticiones simultáneas con la misma llave: una sola tarea, un solo sobre, la misma respuesta", async () => {
     const { chain, boot } = setup();
     const relayer = await boot();
-    const address = freshAddr();
-    const [a, b] = await Promise.all([drive(mint(relayer, "k1", address)), drive(mint(relayer, "k1", address))]);
+    const amount = freshAmount();
+    const [a, b] = await Promise.all([drive(deposit(relayer, "k1", amount)), drive(deposit(relayer, "k1", amount))]);
 
     expect(a.statusCode).toBe(200);
     expect(b.json()).toEqual(a.json());
@@ -124,10 +124,10 @@ describe("reintento con la misma llave", () => {
     const { chain, boot } = setup();
     const relayer = await boot();
     let firstDone = false;
-    const first = mint(relayer, "k1", freshAddr()).finally(() => {
+    const first = deposit(relayer, "k1", freshAmount()).finally(() => {
       firstDone = true;
     });
-    const second = await drive(mint(relayer, "k1", freshAddr()));
+    const second = await drive(deposit(relayer, "k1", freshAmount()));
     expect(second.statusCode).toBe(422);
     expect(second.json<ErrorBody>().error.code).toBe("IDEMPOTENCY_MISMATCH");
     expect(firstDone).toBe(false);
@@ -138,19 +138,19 @@ describe("reintento con la misma llave", () => {
   it("vencido IDEMPOTENCY_TTL_MS la llave queda libre: la operación se ejecuta de nuevo", async () => {
     const { chain, boot } = setup("ok", { IDEMPOTENCY_TTL_MS: "60000" });
     const relayer = await boot();
-    const address = freshAddr();
-    const first = (await drive(mint(relayer, "k1", address))).json<OkBody>();
+    const amount = freshAmount();
+    const first = (await drive(deposit(relayer, "k1", amount))).json<OkBody>();
     // El plazo se cuenta desde que la tarea terminó.
     const closedAt = relayer.jobs()[0]?.updatedAt ?? 0;
 
     // Dentro del plazo responde lo guardado…
     await advance(closedAt + 59_000 - Date.now());
-    expect((await drive(mint(relayer, "k1", address))).json()).toEqual(first);
+    expect((await drive(deposit(relayer, "k1", amount))).json()).toEqual(first);
     expect(chain.seen()).toHaveLength(1);
 
     // …y pasado el plazo es una operación nueva.
     await advance(closedAt + 60_000 - Date.now());
-    const later = await drive(mint(relayer, "k1", address));
+    const later = await drive(deposit(relayer, "k1", amount));
     expect(later.statusCode).toBe(200);
     expect(later.json<OkBody>().txHash).not.toBe(first.txHash);
     expect(chain.applied()).toHaveLength(2);
@@ -163,15 +163,15 @@ describe("reintento con la misma llave", () => {
   it("un fallo definitivo no se guarda como respuesta: la llave queda libre y el reintento es otra tarea", async () => {
     const { chain, boot } = setup("fail");
     const relayer = await boot();
-    const address = freshAddr();
+    const amount = freshAmount();
 
-    const first = await drive(mint(relayer, "k1", address));
+    const first = await drive(deposit(relayer, "k1", amount));
     expect(first.statusCode).toBe(502);
     const firstError = first.json<ErrorBody>().error;
     expect(firstError).toMatchObject({ code: "TX_FAILED", retryable: false });
     expect(chain.applied("applied_fail").map((tx) => tx.hash)).toEqual([firstError.details?.["txHash"]]);
 
-    const second = await drive(mint(relayer, "k1", address));
+    const second = await drive(deposit(relayer, "k1", amount));
     expect(second.statusCode).toBe(502);
     expect(second.json<ErrorBody>().error.details?.["txHash"]).not.toBe(firstError.details?.["txHash"]);
     // Cada tarea, un sobre; cada sobre se aplicó (con fallo) una vez.
@@ -186,14 +186,14 @@ describe("reintento con la misma llave", () => {
   it("sin llave no hay nada que recordar: cada petición es una tarea, y la tarea guarda la entrada, no quién la pidió", async () => {
     const { chain, boot } = setup();
     const relayer = await boot();
-    const [one, two] = [freshAddr(), freshAddr()];
-    expect((await drive(mint(relayer, undefined, one))).statusCode).toBe(200);
-    expect((await drive(mint(relayer, undefined, two))).statusCode).toBe(200);
+    const [one, two] = [freshAmount(), freshAmount()];
+    expect((await drive(deposit(relayer, undefined, one))).statusCode).toBe(200);
+    expect((await drive(deposit(relayer, undefined, two))).statusCode).toBe(200);
 
     expect(chain.applied()).toHaveLength(2);
     const jobs = relayer.jobs();
     expect(jobs.map((job) => job.idempotencyKey)).toEqual([null, null]);
-    expect(jobs[0]?.payload).toBe(JSON.stringify({ input: { address: one, barrioId: BARRIO } }));
+    expect(jobs[0]?.payload).toBe(JSON.stringify({ input: { amountStroops: one, barrioId: BARRIO } }));
     // Ni la IP ni su seudónimo acompañan a la tarea.
     const columns = relayer.db.prepare<{ name: string }>("SELECT name FROM pragma_table_info('jobs')").all([]);
     expect(columns.map((c) => c.name).sort()).toEqual(
@@ -209,8 +209,8 @@ describe("reintento con la misma llave", () => {
     const service = realService(config, logger, chain, { journal: state.journal, horizon: chain.horizon });
     const app = await makeApp({ config, service, state, logger });
     const send = () =>
-      app.inject({ method: "POST", url: "/v1/mint-resident", headers: { ...CLIENT, "idempotency-key": "k1" }, payload: { address, barrioId: BARRIO } });
-    const address = freshAddr();
+      app.inject({ method: "POST", url: "/v1/vault/deposit", headers: { ...CLIENT, "idempotency-key": "k1" }, payload: { barrioId: BARRIO, amountStroops: amount } });
+    const amount = freshAmount();
 
     const first = await drive(send());
     expect(first.statusCode).toBe(200);
@@ -226,7 +226,7 @@ describe("escritura anticipada", () => {
     const atSend: Array<{ hash: string; pendingInJournal: string | undefined }> = [];
     chain.onSend = (hash) => atSend.push({ hash, pendingInJournal: relayer.journal.pendingAttempt()?.txHash });
 
-    const res = await drive(mint(relayer, "k1", freshAddr()));
+    const res = await drive(deposit(relayer, "k1", freshAmount()));
     expect(res.statusCode).toBe(200);
     expect(atSend).toEqual([{ hash: res.json<OkBody>().txHash, pendingInJournal: res.json<OkBody>().txHash }]);
 
@@ -244,9 +244,9 @@ describe("sobre en vuelo", () => {
   it("[TM-DUR-05] si la red no contesta al envío, la respuesta es TX_TIMEOUT con el hash y la tarea sigue en vuelo; el reintento no firma otro sobre y devuelve lo que pasó en la cadena", async () => {
     const { chain, boot } = setup("never");
     const relayer = await boot();
-    const address = freshAddr();
+    const amount = freshAmount();
 
-    const first = await drive(mint(relayer, "k1", address));
+    const first = await drive(deposit(relayer, "k1", amount));
     expect(first.statusCode).toBe(503);
     const error = first.json<ErrorBody>().error;
     expect(error).toMatchObject({ code: "TX_TIMEOUT", retryable: true });
@@ -256,7 +256,7 @@ describe("sobre en vuelo", () => {
 
     // La red vuelve. El reintento resuelve ESE sobre: se reenvía el mismo y se aplica.
     chain.behavior = "ok";
-    const second = await drive(mint(relayer, "k1", address));
+    const second = await drive(deposit(relayer, "k1", amount));
     expect(second.statusCode).toBe(200);
     expect(second.json<OkBody>().txHash).toBe(hash);
 
@@ -269,12 +269,12 @@ describe("sobre en vuelo", () => {
   it("[TM-DUR-05] si el sobre nunca llega y caduca, el reintento recibe TX_EXPIRED (reintentable) y solo entonces se puede construir otro", async () => {
     const { chain, boot } = setup("never");
     const relayer = await boot();
-    const address = freshAddr();
+    const amount = freshAmount();
 
-    const first = await drive(mint(relayer, "k1", address));
+    const first = await drive(deposit(relayer, "k1", amount));
     const hash = String(first.json<ErrorBody>().error.details?.["txHash"]);
 
-    const second = await drive(mint(relayer, "k1", address));
+    const second = await drive(deposit(relayer, "k1", amount));
     expect(second.statusCode).toBe(503);
     expect(second.json<ErrorBody>().error).toMatchObject({ code: "TX_EXPIRED", retryable: true, details: { txHash: hash } });
     // Mientras pudo aplicarse no se pidió otra secuencia ni salió otro sobre.
@@ -283,7 +283,7 @@ describe("sobre en vuelo", () => {
     expect(relayer.jobs()).toMatchObject([{ state: "failed", idempotencyKey: null }]);
 
     chain.behavior = "ok";
-    const third = await drive(mint(relayer, "k1", address));
+    const third = await drive(deposit(relayer, "k1", amount));
     expect(third.statusCode).toBe(200);
     expect(third.json<OkBody>().txHash).not.toBe(hash);
     expect(chain.applied()).toHaveLength(1);
@@ -293,9 +293,9 @@ describe("sobre en vuelo", () => {
   it("[TM-DUR-05] a la cabeza de otra tarea: si el sobre anterior todavía puede aplicarse, esa tarea no firma nada", async () => {
     const { chain, boot } = setup("expire");
     const before = await boot();
-    const [addressA, addressB] = [freshAddr(), freshAddr()];
+    const [amountA, amountB] = [freshAmount(), freshAmount()];
     chain.freezeAt = "send:after";
-    await hang(chain, mint(before, "kA", addressA));
+    await hang(chain, deposit(before, "kA", amountA));
     before.kill();
 
     // El proceso nuevo arranca con el RPC caído: no puede asentar el sobre heredado.
@@ -305,7 +305,7 @@ describe("sobre en vuelo", () => {
     await advance(12_000);
     chain.down = false;
 
-    const blocked = await drive(mint(after, "kB", addressB));
+    const blocked = await drive(deposit(after, "kB", amountB));
     expect(blocked.statusCode).toBe(503);
     expect(blocked.json<ErrorBody>().error).toMatchObject({
       code: "TX_TIMEOUT",
@@ -320,7 +320,7 @@ describe("sobre en vuelo", () => {
     await advance(26_000);
     expect(after.jobs()[0]).toMatchObject({ state: "failed", idempotencyKey: null });
     chain.behavior = "ok";
-    const retried = await drive(mint(after, "kB", addressB));
+    const retried = await drive(deposit(after, "kB", amountB));
     expect(retried.statusCode).toBe(200);
     expect(after.jobs().map((job) => [job.idempotencyKey ?? errorOf(job).code, job.state])).toEqual([
       ["TX_EXPIRED", "failed"],
@@ -334,9 +334,9 @@ describe("sobre en vuelo", () => {
   it("[TM-DUR-05] a la cabeza de otra tarea: si el sobre anterior ya se aplicó, se asienta primero y después se firma", async () => {
     const { chain, boot } = setup("ok");
     const before = await boot();
-    const [addressA, addressB] = [freshAddr(), freshAddr()];
+    const [amountA, amountB] = [freshAmount(), freshAmount()];
     chain.freezeAt = "send:after";
-    await hang(chain, mint(before, "kA", addressA));
+    await hang(chain, deposit(before, "kA", amountA));
     before.kill();
 
     chain.down = true;
@@ -344,7 +344,7 @@ describe("sobre en vuelo", () => {
     await advance(12_000);
     chain.down = false;
 
-    const resB = await drive(mint(after, "kB", addressB));
+    const resB = await drive(deposit(after, "kB", amountB));
     expect(resB.statusCode).toBe(200);
     const [jobA, jobB] = after.jobs();
     expect(jobA).toMatchObject({ state: "succeeded", idempotencyKey: "kA" });
@@ -354,7 +354,7 @@ describe("sobre en vuelo", () => {
     expect(chain.violations).toEqual([]);
 
     // Quien pidió A y se quedó sin respuesta recibe ahora lo que pasó, sin que salga nada más.
-    const resA = await drive(mint(after, "kA", addressA));
+    const resA = await drive(deposit(after, "kA", amountA));
     expect(resA.statusCode).toBe(200);
     expect(resA.json<OkBody>().txHash).toBe(chain.applied()[0]?.hash);
     expect(chain.seen()).toHaveLength(2);
@@ -365,13 +365,13 @@ describe("sobre en vuelo", () => {
     const file = join(tmpDir(), "relayer.db");
     // Espera corta ante bloqueos: el test no tiene por qué tardar los 5 s por defecto.
     const relayer = await bootRelayer(file, chain, { busyTimeoutMs: 50 });
-    const address = freshAddr();
+    const amount = freshAmount();
     const quotasBefore = relayer.state.quotas.size();
 
     // Otra conexión a mitad de una escritura: tiene el bloqueo y no lo suelta.
     const other = closing(openDatabase(file));
     other.exec("BEGIN IMMEDIATE");
-    const blocked = await drive(mint(relayer, "k1", address));
+    const blocked = await drive(deposit(relayer, "k1", amount));
     expect(blocked.statusCode).toBe(500);
     expect(blocked.json<ErrorBody>().error.code).toBe("INTERNAL");
     expect(relayer.jobs()).toEqual([]);
@@ -380,7 +380,7 @@ describe("sobre en vuelo", () => {
     expect(chain.sendAttempts).toEqual([]);
 
     other.exec("ROLLBACK");
-    const retry = await drive(mint(relayer, "k1", address));
+    const retry = await drive(deposit(relayer, "k1", amount));
     expect(retry.statusCode).toBe(200);
     expect(chain.applied()).toHaveLength(1);
     expect(relayer.jobs()).toMatchObject([{ state: "succeeded", idempotencyKey: "k1" }]);
@@ -391,11 +391,11 @@ describe("sobre en vuelo", () => {
     const chain = fakeNetwork({ behavior: "ok" });
     const file = join(tmpDir(), "relayer.db");
     const relayer = await bootRelayer(file, chain, { busyTimeoutMs: 50, logger: logs.logger });
-    const address = freshAddr();
+    const amount = freshAmount();
 
     // La petición espera a la red con la tarea ya aceptada…
     chain.freezeAt = "getAccount";
-    const first = mint(relayer, "k1", address);
+    const first = deposit(relayer, "k1", amount);
     await flush();
     expect(relayer.jobs()).toMatchObject([{ state: "accepted", idempotencyKey: "k1" }]);
     // …otra conexión toma la base y no la suelta, y la red se cae: la tarea
@@ -411,7 +411,7 @@ describe("sobre en vuelo", () => {
     expect(chain.sendAttempts).toEqual([]);
 
     // El reintento no ejecuta nada: cierra la tarea, que no dejó nada en vuelo, y lo dice.
-    const closingRetry = await drive(mint(relayer, "k1", address));
+    const closingRetry = await drive(deposit(relayer, "k1", amount));
     expect(closingRetry.statusCode).toBe(503);
     expect(closingRetry.json<ErrorBody>().error).toMatchObject({ code: "TX_TIMEOUT", retryable: true, details: { txHash: null } });
     expect(relayer.jobs()).toMatchObject([{ state: "failed", idempotencyKey: null }]);
@@ -420,7 +420,7 @@ describe("sobre en vuelo", () => {
 
     // Con la red de vuelta, el siguiente se ejecuta.
     chain.down = false;
-    const done = await drive(mint(relayer, "k1", address));
+    const done = await drive(deposit(relayer, "k1", amount));
     expect(done.statusCode).toBe(200);
     expect(chain.applied()).toHaveLength(1);
     expect(chain.violations).toEqual([]);
@@ -432,7 +432,7 @@ describe("sobre en vuelo", () => {
     const relayer = await boot();
 
     // El servicio real, llamado sin la capa HTTP: nadie registró la tarea.
-    await expect(relayer.service.mintResident({ address: freshAddr(), barrioId: BARRIO })).rejects.toMatchObject({
+    await expect(relayer.service.vaultDeposit({ barrioId: BARRIO, amountStroops: 5n })).rejects.toMatchObject({
       code: "INTERNAL",
       message: "La operación no quedó registrada en el diario de tareas: no se firma.",
     });
@@ -446,10 +446,10 @@ describe("sobre en vuelo", () => {
     const config = testConfig({ QUEUE_CAP: "1" });
     const chain = fakeNetwork({ behavior: "never" });
     const relayer = await bootRelayer(join(tmpDir(), "relayer.db"), chain, { config, logger: logs.logger });
-    const address = freshAddr();
+    const amount = freshAmount();
 
     // El envío falla una y otra vez; la tarea termina con su sobre sin resultado y la única plaza de la cola ocupada por ella.
-    const res = await drive(mint(relayer, "k1", address));
+    const res = await drive(deposit(relayer, "k1", amount));
     expect(res.statusCode).toBe(503);
     const hash = String(res.json<ErrorBody>().error.details?.["txHash"]);
     expect(res.json<ErrorBody>().error.code).toBe("TX_TIMEOUT");
@@ -462,7 +462,7 @@ describe("sobre en vuelo", () => {
     expect(errorOf(relayer.jobs()[0])).toMatchObject({ code: "TX_EXPIRED", details: { txHash: hash } });
 
     chain.behavior = "ok";
-    const retry = await drive(mint(relayer, "k1", address));
+    const retry = await drive(deposit(relayer, "k1", amount));
     expect(retry.statusCode).toBe(200);
     expect(chain.applied()).toHaveLength(1);
     expect(chain.violations).toEqual([]);
@@ -472,7 +472,7 @@ describe("sobre en vuelo", () => {
     const { chain, boot } = setup();
     const relayer = await boot();
     chain.freezeAt = "getAccount";
-    const slow = await drive(mint(relayer, "k1", freshAddr()));
+    const slow = await drive(deposit(relayer, "k1", freshAmount()));
 
     expect(slow.statusCode).toBe(503);
     expect(slow.json<ErrorBody>().error).toMatchObject({ code: "TX_TIMEOUT", details: { txHash: null } });
@@ -489,9 +489,9 @@ describe("sobre en vuelo", () => {
   it("[TM-DUR-05] si rebasó el tiempo de la cola con su sobre ya enviado, se responde con ese hash y la tarea se cierra con lo que diga la red", async () => {
     const { chain, boot } = setup();
     const relayer = await boot();
-    const address = freshAddr();
+    const amount = freshAmount();
     chain.freezeAt = "send:after";
-    const slow = await drive(mint(relayer, "k1", address));
+    const slow = await drive(deposit(relayer, "k1", amount));
 
     expect(slow.statusCode).toBe(503);
     const error = slow.json<ErrorBody>().error;
@@ -503,7 +503,7 @@ describe("sobre en vuelo", () => {
     // Nadie más pregunta: el vigilante ya lo tenía en cola y lo asienta solo.
     await flush();
     expect(relayer.jobs()).toMatchObject([{ state: "succeeded", idempotencyKey: "k1" }]);
-    const retry = await drive(mint(relayer, "k1", address));
+    const retry = await drive(deposit(relayer, "k1", amount));
     expect(retry.statusCode).toBe(200);
     expect(retry.json<OkBody>().txHash).toBe(hash);
 
@@ -520,10 +520,10 @@ describe("sobre en vuelo", () => {
     // El sobre vale 120 s: sigue vigente cuando la cola da la tarea por perdida, a los 90 s.
     const { chain, boot } = setup("ok", { TX_TIMEOUT_SECONDS: "120" });
     const relayer = await boot();
-    const address = freshAddr();
+    const amount = freshAmount();
     // El primer envío se queda colgado antes de llegar a la red.
     chain.freezeAt = "send:before";
-    const slow = await drive(mint(relayer, "k1", address));
+    const slow = await drive(deposit(relayer, "k1", amount));
     expect(slow.statusCode).toBe(503);
     const hash = String(slow.json<ErrorBody>().error.details?.["txHash"]);
     expect(relayer.journal.pendingAttempt()?.txHash).toBe(hash);
@@ -547,7 +547,7 @@ describe("sobre en vuelo", () => {
     await advance(10_000);
     expect(relayer.journal.attempts(1)).toMatchObject([{ txHash: hash, state: "success" }]);
     expect(relayer.jobs()).toMatchObject([{ state: "succeeded", idempotencyKey: "k1" }]);
-    const retry = await drive(mint(relayer, "k1", address));
+    const retry = await drive(deposit(relayer, "k1", amount));
     expect(retry.statusCode).toBe(200);
     expect(retry.json<OkBody>().txHash).toBe(hash);
     // Nadie pidió otra secuencia ni firmó otro sobre: una sola aplicación.
@@ -559,10 +559,10 @@ describe("sobre en vuelo", () => {
   it("[TM-DUR-03] si esa tarea perdida ve que su sobre falló en la cadena, la tarea queda cerrada: no se queda abierta sin nadie que la corra", async () => {
     const { chain, boot } = setup("fail");
     const relayer = await boot();
-    const address = freshAddr();
+    const amount = freshAmount();
     // La consulta por el hash se queda colgada hasta después de que la cola se rinda…
     chain.freezeAt = "poll";
-    const request = mint(relayer, "k1", address);
+    const request = deposit(relayer, "k1", amount);
     await advance(10_000);
     // …y, con el sobre ya aplicado (con fallo), el RPC deja de contestar a todos los demás.
     chain.down = true;
@@ -586,9 +586,9 @@ describe("después de un reinicio", () => {
   it("[TM-DUR-03] la tarea que no llegó a firmar nada se aborta (RELAYER_RESTARTED) y su llave queda libre para reintentar", async () => {
     const { chain, boot } = setup();
     const before = await boot();
-    const address = freshAddr();
+    const amount = freshAmount();
     chain.freezeAt = "getAccount";
-    await hang(chain, mint(before, "k1", address));
+    await hang(chain, deposit(before, "k1", amount));
     expect(before.jobs()).toMatchObject([{ state: "accepted" }]);
     before.kill();
 
@@ -597,7 +597,7 @@ describe("después de un reinicio", () => {
     expect(after.jobs()).toMatchObject([{ state: "aborted", idempotencyKey: null }]);
     expect(errorOf(after.jobs()[0])).toMatchObject({ code: "RELAYER_RESTARTED", retryable: true });
 
-    const retry = await drive(mint(after, "k1", address));
+    const retry = await drive(deposit(after, "k1", amount));
     expect(retry.statusCode).toBe(200);
     expect(chain.applied()).toHaveLength(1);
   });
@@ -605,9 +605,9 @@ describe("después de un reinicio", () => {
   it("[TM-DUR-05] más tiempo caído que la historia del RPC, con la secuencia sin consumir: caducó, y se prueba sin Horizon", async () => {
     const { chain, boot } = setup("expire");
     const before = await boot();
-    const address = freshAddr();
+    const amount = freshAmount();
     chain.freezeAt = "send:after";
-    await hang(chain, mint(before, "k1", address));
+    await hang(chain, deposit(before, "k1", amount));
     before.kill();
 
     // La red nunca lo incluyó. Ocho días después el RPC solo recuerda la última
@@ -623,7 +623,7 @@ describe("después de un reinicio", () => {
     expect(errorOf(after.jobs()[0]).code).toBe("TX_EXPIRED");
     expect(after.journal.attempts(after.jobs()[0]?.id ?? 0)).toMatchObject([{ state: "expired" }]);
 
-    const retry = await drive(mint(after, "k1", address));
+    const retry = await drive(deposit(after, "k1", amount));
     expect(retry.statusCode).toBe(200);
     expect(chain.applied()).toHaveLength(1);
     expect(chain.violations).toEqual([]);
@@ -632,9 +632,9 @@ describe("después de un reinicio", () => {
   it("[TM-DUR-05] si nadie puede decir qué pasó, la tarea queda en revisión: no se repite, no bloquea a las demás, el health lo dice y la cierra quien opera", async () => {
     const { chain, boot, file } = setup("ok");
     const before = await boot();
-    const address = freshAddr();
+    const amount = freshAmount();
     chain.freezeAt = "send:after";
-    await hang(chain, mint(before, "k1", address));
+    await hang(chain, deposit(before, "k1", amount));
     before.kill();
 
     // La red sí aplicó el sobre. Pero el relayer vuelve ocho días después, el RPC
@@ -651,7 +651,7 @@ describe("después de un reinicio", () => {
     expect(job).toMatchObject({ state: "needs_review", idempotencyKey: "k1" });
 
     // El reintento no ejecuta nada: dice que no se sabe, con el hash para comprobarlo.
-    const retry = await drive(mint(after, "k1", address));
+    const retry = await drive(deposit(after, "k1", amount));
     expect(retry.statusCode).toBe(503);
     expect(retry.json<ErrorBody>().error).toMatchObject({
       code: "TX_OUTCOME_UNKNOWN",
@@ -664,14 +664,14 @@ describe("después de un reinicio", () => {
     expect(health.json()).toMatchObject({ ok: true, jobs: { inFlight: 0, needsReview: 1 } });
 
     // Otra operación pasa con normalidad: el sobre en duda ya no puede aplicarse.
-    expect((await drive(mint(after, "k2", freshAddr()))).statusCode).toBe(200);
+    expect((await drive(deposit(after, "k2", freshAmount()))).statusCode).toBe(200);
 
     // Quien opera lo comprueba en un explorador y la cierra.
     const out: string[] = [];
     const io: CliIo = { env: {}, out: (line) => out.push(line), err: (line) => out.push(line) };
     expect(runCli(["jobs", "settle", String(job?.id), "--applied", "--ledger", String(applied?.ledger), "--db", file], io)).toBe(0);
 
-    const settled = await drive(mint(after, "k1", address));
+    const settled = await drive(deposit(after, "k1", amount));
     expect(settled.statusCode).toBe(200);
     expect(settled.json()).toEqual({ ok: true, txHash: applied?.hash, ledger: applied?.ledger });
     expect(chain.applied()).toHaveLength(2);

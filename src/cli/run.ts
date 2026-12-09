@@ -1,20 +1,35 @@
 /**
  * CLI de operación del relayer.
  *
+ * Sobre la base de datos de esta máquina:
+ *
  *   raiz-relayer migrate            aplica las migraciones pendientes
  *   raiz-relayer backup <archivo>   instantánea consistente + <archivo>.sha256
  *   raiz-relayer restore <archivo>  restaura una instantánea verificada
  *   raiz-relayer jobs list          tareas del diario, las más recientes primero
  *   raiz-relayer jobs settle <id>   cierra a mano una tarea en revisión
+ *   raiz-relayer audit verify       recorre la cadena de auditoría
+ *   raiz-relayer audit tail         los últimos eventos de auditoría
  *
- * No carga la configuración del servidor: estos comandos no firman nada y no
- * necesitan RELAYER_ADMIN_SECRET. Solo leen `DATABASE_PATH` (o `--db`).
- * `jobs` tampoco toca la red: lo que pasó con una transacción lo comprueba
- * quien opera, en un explorador, antes de cerrarla.
+ * Estos no cargan la configuración del servidor: no firman nada y no necesitan
+ * RELAYER_ADMIN_SECRET. Solo leen `DATABASE_PATH` (o `--db`) y no tocan la
+ * red: lo que pasó con una transacción lo comprueba quien opera, en un
+ * explorador, antes de cerrarla.
+ *
+ * Contra un relayer, por HTTP, desde la máquina del operador (src/cli/invites.ts):
+ *
+ *   raiz-relayer invites keygen     crea la llave del operador
+ *   raiz-relayer invites issue      genera códigos aquí y sube solo sus hashes
+ *   raiz-relayer invites list       metadatos de las invitaciones
+ *   raiz-relayer invites revoke     revoca invitaciones
+ *
+ * `runCli` ejecuta los primeros y es síncrono. `runCliAsync` es la entrada del
+ * binario: los ejecuta todos.
  *
  * Códigos de salida: 0 bien, 1 el comando falló, 2 uso incorrecto.
  */
 import { parseArgs } from "node:util";
+import { AuditLog } from "../audit/log.js";
 import { createBackup } from "../db/backup.js";
 import { isDbError } from "../db/errors.js";
 import { type Migration, ensureSchemaReady, migrate } from "../db/migrate.js";
@@ -22,7 +37,9 @@ import { type Db, openDatabase } from "../db/open.js";
 import { resolveDatabasePath } from "../db/path.js";
 import { restoreBackup } from "../db/restore.js";
 import { type Job, type JobState, Journal, type StoredError } from "../journal/store.js";
+import { sqliteState } from "../state.js";
 import { VERSION } from "../version.js";
+import { CliUsageError, type InvitesFlags, runInvites } from "./invites.js";
 
 export interface CliIo {
   env: NodeJS.ProcessEnv;
@@ -32,6 +49,10 @@ export interface CliIo {
   now?: (() => number) | undefined;
   /** Lista de migraciones inyectable. Solo para los tests; por defecto, la del código. */
   migrations?: readonly Migration[] | undefined;
+  /** `fetch` inyectable, para `invites`. Solo para los tests. */
+  fetch?: typeof fetch | undefined;
+  /** Espera entre reintentos, para `invites issue`. Solo para los tests. */
+  sleep?: ((ms: number) => Promise<void>) | undefined;
 }
 
 export const USAGE = `raiz-relayer ${VERSION} — herramientas de operación
@@ -48,6 +69,31 @@ Uso:
                                     su hash en un explorador:
                                       --applied --ledger <n>   la transacción SÍ se aplicó, en ese ledger
                                       --not-applied            la transacción NO se aplicó
+  raiz-relayer audit verify         Recorre la cadena de auditoría y falla en la primera fila alterada.
+                                    --checkpoint <n>:<hash> la compara además con un punto de control
+                                    guardado fuera (lo que publicó /v1/health en audit.count y audit.head).
+  raiz-relayer audit tail           Muestra los últimos eventos de auditoría. --limit <n> (20); --json.
+
+Invitaciones (desde la máquina del operador, contra un relayer por HTTP):
+  raiz-relayer invites keygen       Crea la llave del operador. --out <archivo> guarda ahí la clave secreta
+                                    (nunca sobrescribe); muestra la entrada pública para OPERATOR_KEYS.
+                                    --key-id <id> le pone nombre (por defecto, op-<año>-<mes>).
+  raiz-relayer invites issue        Genera códigos en esta máquina, sube solo sus hashes y los muestra una vez:
+                                      --territory <hex64>      territorio para el que valen (el id del barrio)
+                                      --count <n>              cuántos, de 1 a 500
+                                      --expires-in <duración>  en cuánto vencen, de 5m a 90d (30m, 12h, 7d…)
+                                    Los códigos salen por la salida estándar, uno por línea; --json.
+  raiz-relayer invites list         Lista invitaciones (metadatos; nunca códigos). Filtros: --batch <id>,
+                                    --issuer <id de llave>, --status <issued|reserved|redeemed|revoked>;
+                                    --after <n> y --limit <n> (100) para paginar; --json.
+  raiz-relayer invites revoke       Revoca lo que no esté canjeado. Una de: --ids <n,n,…>, --batch <id>,
+                                    --issuer <id de llave> o --all.
+  Conexión, para issue, list y revoke (opción o variable de entorno):
+    --url <https://…>               RAIZ_RELAYER_URL          el relayer
+    --key-id <id>                   RAIZ_OPERATOR_KEY_ID      tu llave, como está en OPERATOR_KEYS
+    --audience <red>:<cuenta>       RAIZ_OPERATOR_AUDIENCE    la de ese relayer (invites.audience en /v1/health)
+    --secret-file <archivo>         RAIZ_OPERATOR_SECRET_FILE la clave secreta de tu llave; o, sin archivo,
+                                    RAIZ_OPERATOR_SECRET. No hay opción para escribirla en la orden.
 
 Opciones:
   --db <ruta>      Base de datos. Por defecto: DATABASE_PATH, o ./data/relayer.db.
@@ -107,11 +153,11 @@ function isJobState(value: string): value is JobState {
 }
 
 /**
- * El diario de una base que ya existe y está al día. `jobs` nunca crea ni
- * migra una base: se abre primero en solo lectura, porque abrirla para
- * escribir crearía un archivo vacío si la ruta está mal escrita.
+ * Una base que ya existe y está al día. `jobs` y `audit` nunca crean ni migran
+ * una base: se abre primero en solo lectura, porque abrirla para escribir
+ * crearía un archivo vacío si la ruta está mal escrita.
  */
-function openJournal(dbPath: string, readOnly: boolean, io: CliIo): { db: Db; journal: Journal } {
+function openCurrent(dbPath: string, readOnly: boolean, io: CliIo): Db {
   let db = openDatabase(dbPath, { readOnly: true });
   try {
     ensureSchemaReady(db, { migrateOnStart: false, migrations: io.migrations });
@@ -119,7 +165,7 @@ function openJournal(dbPath: string, readOnly: boolean, io: CliIo): { db: Db; jo
       db.close();
       db = openDatabase(dbPath);
     }
-    return { db, journal: new Journal(db, { now: io.now }) };
+    return db;
   } catch (e) {
     db.close();
     throw e;
@@ -133,8 +179,9 @@ function errorCodeOf(job: Job): string | null {
 }
 
 function cmdJobsList(dbPath: string, opts: { state: JobState | undefined; limit: number; json: boolean }, io: CliIo): number {
-  const { db, journal } = openJournal(dbPath, true, io);
+  const db = openCurrent(dbPath, true, io);
   try {
+    const journal = new Journal(db, { now: io.now });
     const jobs = journal.list({ state: opts.state, limit: opts.limit });
     if (opts.json) {
       // Sin la entrada de la tarea ni el sobre: basta para decidir, y no copia datos a una terminal.
@@ -179,17 +226,38 @@ function cmdJobsList(dbPath: string, opts: { state: JobState | undefined; limit:
   }
 }
 
+/**
+ * Cierra a mano una tarea en revisión. Pasa por el estado completo y no solo
+ * por el diario: si la tarea es el canje de una invitación, la invitación se
+ * cierra con ella (queda canjeada o vuelve a quedar libre), y la decisión queda
+ * en la auditoría. Todo en una sola transacción.
+ */
 function cmdJobsSettle(dbPath: string, id: number, outcome: { applied: true; ledger: number } | { applied: false }, io: CliIo): number {
-  const { db, journal } = openJournal(dbPath, false, io);
+  const db = openCurrent(dbPath, false, io);
   try {
-    const job = journal.get(id);
-    if (job === undefined) {
+    const state = sqliteState(db, { now: io.now });
+    const journal = state.journal;
+    const found = state.atomic((): Job | undefined | "settled" => {
+      const job = journal.get(id);
+      const attempt = journal.attempts(id).at(-1);
+      if (job === undefined || job.state !== "needs_review" || attempt === undefined) return job;
+      state.audit.append({
+        kind: "job.settled",
+        // Quien tiene esta terminal y el archivo de la base. No hay una llave que lo firme.
+        actor: "operator:cli",
+        subject: `job:${id}`,
+        detail: { jobKind: job.kind, applied: outcome.applied, ledger: outcome.applied ? outcome.ledger : null, txHash: attempt.txHash },
+      });
+      if (!journal.settleByOperator(id, outcome)) throw new Error(`La tarea #${id} no se pudo cerrar: el diario no la aceptó.`);
+      return "settled";
+    });
+    if (found === undefined) {
       io.err(`Error: no existe la tarea #${id}.`);
       return 1;
     }
-    if (!journal.settleByOperator(id, outcome)) {
+    if (found !== "settled") {
       io.err(
-        `Error: la tarea #${id} está en estado ${job.state}. Solo se cierran a mano las que están en revisión (needs_review).`,
+        `Error: la tarea #${id} está en estado ${found.state}. Solo se cierran a mano las que están en revisión (needs_review).`,
       );
       return 1;
     }
@@ -204,28 +272,122 @@ function cmdJobsSettle(dbPath: string, id: number, outcome: { applied: true; led
   }
 }
 
+const CHECKPOINT_RE = /^([1-9]\d{0,14}):([0-9a-fA-F]{64})$/;
+
+function cmdAuditVerify(dbPath: string, checkpoint: { count: number; head: string } | undefined, io: CliIo): number {
+  const db = openCurrent(dbPath, true, io);
+  try {
+    const result = new AuditLog(db).verify(checkpoint);
+    if (!result.ok) {
+      io.err(
+        result.brokenAt === null
+          ? `Error: la auditoría NO cuadra con el punto de control: ${result.reason}.`
+          : `Error: la auditoría NO cuadra. Evento #${result.brokenAt}: ${result.reason}.`,
+      );
+      io.err(`  Eventos que sí cuadran, desde el primero: ${result.verified}.`);
+      return 1;
+    }
+    if (result.head === null) {
+      io.out("La auditoría no tiene eventos.");
+      return 0;
+    }
+    io.out(`Auditoría íntegra: ${result.count} ${result.count === 1 ? "evento" : "eventos"}, cada uno encadenado con el anterior.`);
+    if (checkpoint !== undefined) io.out(`  El punto de control ${checkpoint.count}:${checkpoint.head} sigue en la cadena.`);
+    // Lo que conviene guardar fuera de esta máquina para la próxima vez.
+    io.out(`  Punto de control de ahora: ${result.count}:${result.head}`);
+    if (checkpoint === undefined) {
+      io.out("  Sin --checkpoint esto no detecta una cadena recortada o reescrita entera: para eso hace falta un punto de control guardado fuera.");
+    }
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
+function cmdAuditTail(dbPath: string, opts: { limit: number; json: boolean }, io: CliIo): number {
+  const db = openCurrent(dbPath, true, io);
+  try {
+    const events = new AuditLog(db).tail(opts.limit);
+    if (opts.json) {
+      io.out(JSON.stringify(events, null, 2));
+      return 0;
+    }
+    if (events.length === 0) {
+      io.out("La auditoría no tiene eventos.");
+      return 0;
+    }
+    for (const e of events) {
+      io.out(`#${e.id}  ${iso(e.at)}  ${e.kind}  ${e.actor}  ${e.subject ?? "-"}  ${JSON.stringify(e.detail)}${e.requestId === null ? "" : `  petición ${e.requestId}`}`);
+    }
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
 /** Entero no negativo escrito solo con dígitos; `undefined` si no lo es. */
 function parseCount(text: string | undefined): number | undefined {
   if (text === undefined || !/^\d{1,15}$/.test(text)) return undefined;
   return Number(text);
 }
 
-/** Ejecuta el CLI y devuelve el código de salida. No llama a `process.exit`. */
-export function runCli(argv: readonly string[], io: CliIo): number {
-  let parsed: {
-    values: {
-      db?: string;
-      help?: boolean;
-      version?: boolean;
-      state?: string;
-      limit?: string;
-      json?: boolean;
-      applied?: boolean;
-      "not-applied"?: boolean;
-      ledger?: string;
-    };
-    positionals: string[];
-  };
+type Flags = InvitesFlags & {
+  db?: string;
+  help?: boolean;
+  version?: boolean;
+  state?: string;
+  applied?: boolean;
+  "not-applied"?: boolean;
+  ledger?: string;
+  checkpoint?: string;
+};
+
+interface Parsed {
+  values: Flags;
+  command: string | undefined;
+  rest: string[];
+}
+
+const CONNECTION_OPTIONS: readonly string[] = ["url", "key-id", "audience", "secret-file"];
+
+/**
+ * Las opciones que admite cada orden. `parseArgs` las conoce todas juntas; sin
+ * esta tabla, una opción de otra orden se aceptaría en silencio y, por ejemplo,
+ * `invites list --state issued` listaría todo sin filtrar.
+ */
+const OPTIONS_OF: Readonly<Record<string, readonly string[]>> = {
+  migrate: ["db"],
+  backup: ["db"],
+  restore: ["db"],
+  "jobs list": ["db", "state", "limit", "json"],
+  "jobs settle": ["db", "applied", "not-applied", "ledger"],
+  "audit verify": ["db", "checkpoint"],
+  "audit tail": ["db", "limit", "json"],
+  "invites keygen": ["out", "key-id"],
+  "invites issue": [...CONNECTION_OPTIONS, "territory", "count", "expires-in", "json"],
+  "invites list": [...CONNECTION_OPTIONS, "batch", "issuer", "status", "after", "limit", "json"],
+  "invites revoke": [...CONNECTION_OPTIONS, "ids", "batch", "issuer", "all", "json"],
+};
+
+/** La primera opción que no va con esa orden, si hay alguna. */
+function strayOption(parsed: Parsed): string | undefined {
+  const [action] = parsed.rest;
+  const order = parsed.command !== undefined && Object.hasOwn(OPTIONS_OF, parsed.command) ? parsed.command : `${parsed.command ?? ""} ${action ?? ""}`;
+  const allowed = Object.hasOwn(OPTIONS_OF, order) ? OPTIONS_OF[order] : undefined;
+  if (allowed === undefined) return undefined;
+  const stray = Object.keys(parsed.values).find((name) => !allowed.includes(name));
+  return stray === undefined ? undefined : `la opción --${stray} no va con ${order}.`;
+}
+
+function usage(io: CliIo, message: string): number {
+  io.err(`Uso incorrecto: ${message}`);
+  io.err(USAGE);
+  return 2;
+}
+
+/** Lee la línea de órdenes. Devuelve un código de salida si ya no hay nada más que hacer (ayuda, versión, uso incorrecto). */
+function parseCli(argv: readonly string[], io: CliIo): Parsed | number {
+  let parsed: { values: Flags; positionals: string[] };
   try {
     parsed = parseArgs({
       args: [...argv],
@@ -239,14 +401,27 @@ export function runCli(argv: readonly string[], io: CliIo): number {
         applied: { type: "boolean" },
         "not-applied": { type: "boolean" },
         ledger: { type: "string" },
+        checkpoint: { type: "string" },
+        url: { type: "string" },
+        "key-id": { type: "string" },
+        audience: { type: "string" },
+        "secret-file": { type: "string" },
+        territory: { type: "string" },
+        count: { type: "string" },
+        "expires-in": { type: "string" },
+        batch: { type: "string" },
+        issuer: { type: "string" },
+        status: { type: "string" },
+        after: { type: "string" },
+        ids: { type: "string" },
+        all: { type: "boolean" },
+        out: { type: "string" },
       },
       allowPositionals: true,
       strict: true,
     });
   } catch (e) {
-    io.err(`Uso incorrecto: ${(e as Error).message}`);
-    io.err(USAGE);
-    return 2;
+    return usage(io, (e as Error).message);
   }
   const { values, positionals } = parsed;
   if (values.help === true) {
@@ -257,14 +432,41 @@ export function runCli(argv: readonly string[], io: CliIo): number {
     io.out(VERSION);
     return 0;
   }
-
   const [command, ...rest] = positionals;
+  const result: Parsed = { values, command, rest };
+  const stray = strayOption(result);
+  return stray === undefined ? result : usage(io, stray);
+}
+
+/**
+ * Ejecuta una orden que trabaja sobre la base de esta máquina y devuelve el
+ * código de salida. No llama a `process.exit`. Es síncrono: `invites`, que
+ * habla con un relayer por HTTP, va por `runCliAsync`.
+ */
+export function runCli(argv: readonly string[], io: CliIo): number {
+  const parsed = parseCli(argv, io);
+  if (typeof parsed === "number") return parsed;
+  if (parsed.command === "invites") throw new TypeError("`invites` es asíncrono: se ejecuta con runCliAsync.");
+  return runLocal(parsed, io);
+}
+
+/** El CLI completo: la entrada del binario. No llama a `process.exit`. */
+export async function runCliAsync(argv: readonly string[], io: CliIo): Promise<number> {
+  const parsed = parseCli(argv, io);
+  if (typeof parsed === "number") return parsed;
+  if (parsed.command !== "invites") return runLocal(parsed, io);
+  const [action, ...extra] = parsed.rest;
+  try {
+    return await runInvites(action, extra, parsed.values, io);
+  } catch (e) {
+    if (e instanceof CliUsageError) return usage(io, e.message);
+    throw e;
+  }
+}
+
+function runLocal({ values, command, rest }: Parsed, io: CliIo): number {
   const dbPath = resolveDatabasePath(values.db ?? io.env.DATABASE_PATH);
-  const usageError = (message: string): number => {
-    io.err(`Uso incorrecto: ${message}`);
-    io.err(USAGE);
-    return 2;
-  };
+  const usageError = (message: string): number => usage(io, message);
 
   try {
     switch (command) {
@@ -310,6 +512,25 @@ export function runCli(argv: readonly string[], io: CliIo): number {
           return cmdJobsSettle(dbPath, id, { applied: true, ledger }, io);
         }
         return usageError("jobs recibe una acción: list o settle.");
+      }
+      case "audit": {
+        const [action, ...args] = rest;
+        if (action === "verify") {
+          if (args.length > 0) return usageError("audit verify no recibe argumentos.");
+          const match = values.checkpoint === undefined ? null : CHECKPOINT_RE.exec(values.checkpoint);
+          if (values.checkpoint !== undefined && match === null) {
+            return usageError("--checkpoint tiene la forma <número de eventos>:<hash de la cabeza, 64 caracteres hex>.");
+          }
+          const checkpoint = match === null ? undefined : { count: Number(match[1]), head: (match[2] ?? "").toLowerCase() };
+          return cmdAuditVerify(dbPath, checkpoint, io);
+        }
+        if (action === "tail") {
+          if (args.length > 0) return usageError("audit tail no recibe argumentos.");
+          const limit = values.limit === undefined ? 20 : parseCount(values.limit);
+          if (limit === undefined || limit < 1) return usageError("--limit debe ser un entero mayor que cero.");
+          return cmdAuditTail(dbPath, { limit, json: values.json === true }, io);
+        }
+        return usageError("audit recibe una acción: verify o tail.");
       }
       default:
         return usageError(`comando desconocido "${command}".`);
