@@ -371,7 +371,7 @@ describe("TM-LOG-01: lo que llega a los logs", () => {
 
       // Control: la batería llegó al servidor, hubo peticiones atendidas y peticiones que el parser rechazó.
       expect(inject).toEqual([200, 404, 200, 200]);
-      expect(Object.fromEntries(replies)).toMatchObject({ "URL mal formada": 400, HEAD: 200, "cabeceras enormes": 431, directo: 200, "canje con JSON roto": 400 });
+      expect(Object.fromEntries(replies)).toMatchObject({ "URL mal formada": 400, HEAD: 404, "cabeceras enormes": 431, directo: 200, "canje con JSON roto": 400 });
       expect(incoming(lines).length).toBeGreaterThanOrEqual(14);
       expect(lines.filter((line) => String(line["msg"]).startsWith("client ")).length).toBeGreaterThanOrEqual(3);
 

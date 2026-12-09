@@ -235,16 +235,20 @@ async function expectAppliedOnce(relayer: Relayer, chain: FakeChain, amount: str
 /**
  * Caídas que la matriz (test/journal/crashMatrix.test.ts) no recorre: las del
  * segundo recorrido de una misma tarea. Otra transacción de la cuenta gasta la
- * secuencia entre la lectura y el envío, la red rechaza el primer sobre con
- * txBadSeq y el relayer reconstruye. `armOnSend` dice en qué envío se arma la
- * caída: 0, durante el del primer sobre; 1, durante el del segundo.
+ * secuencia entre la lectura y el envío y la red rechaza el primer sobre con
+ * txBadSeq. Ese rechazo no prueba que el sobre no entrara (TM-DUR-05): el
+ * relayer pregunta por su hash y, mientras el primero pueda aplicarse, no firma
+ * otro, así que la petición acaba en TX_TIMEOUT. El reintento, con la misma
+ * llave, prueba que el primero caducó y reconstruye. Con `retry`, la caída
+ * ocurre en ese reintento. `armOnSend` dice en qué envío se arma: 0, durante
+ * el del primer sobre; 1, durante el del segundo.
  */
-const REBUILD_CRASHES: Array<{ name: string; point: FreezePoint; armOnSend: number; envelopes: number }> = [
-  { name: "sin que vuelva el rechazo del primer sobre", point: "send:after", armOnSend: 0, envelopes: 1 },
-  { name: "al pedir la secuencia para el segundo", point: "getAccount", armOnSend: 0, envelopes: 1 },
-  { name: "con el segundo firmado y sin salir", point: "send:before", armOnSend: 0, envelopes: 1 },
-  { name: "con el segundo ya en la red", point: "send:after", armOnSend: 1, envelopes: 2 },
-  { name: "con el segundo aplicado y sin enterarse", point: "poll", armOnSend: 0, envelopes: 2 },
+const REBUILD_CRASHES: Array<{ name: string; point: FreezePoint; armOnSend: number; envelopes: number; retry: boolean }> = [
+  { name: "sin que vuelva el rechazo del primer sobre", point: "send:after", armOnSend: 0, envelopes: 1, retry: false },
+  { name: "al pedir la secuencia para el segundo", point: "getAccount", armOnSend: 0, envelopes: 1, retry: true },
+  { name: "con el segundo firmado y sin salir", point: "send:before", armOnSend: 0, envelopes: 1, retry: true },
+  { name: "con el segundo ya en la red", point: "send:after", armOnSend: 1, envelopes: 2, retry: true },
+  { name: "con el segundo aplicado y sin enterarse", point: "poll", armOnSend: 1, envelopes: 2, retry: true },
 ];
 
 /** Dónde muere el SEGUNDO proceso, el que heredó un sobre firmado y sin enviar. */
@@ -255,7 +259,7 @@ const RECOVERY_CRASHES: Array<{ name: string; point: FreezePoint }> = [
 ];
 
 describe("sondas que pasan · caídas fuera de la matriz", () => {
-  it.each(REBUILD_CRASHES)("sonda TM-DUR-03: caída durante la reconstrucción, $name: una sola aplicación y reintentos veraces", async ({ point, armOnSend, envelopes }) => {
+  it.each(REBUILD_CRASHES)("sonda TM-DUR-03: caída durante la reconstrucción, $name: una sola aplicación y reintentos veraces", async ({ point, armOnSend, envelopes, retry }) => {
     const config = testConfig();
     const chain = fakeNetwork();
     const file = join(tmpDir(), "relayer.db");
@@ -268,6 +272,12 @@ describe("sondas que pasan · caídas fuera de la matriz", () => {
     chain.onSend = () => {
       if (chain.sendAttempts.length === armOnSend) chain.freezeAt = point;
     };
+    if (retry) {
+      const timeout = await drive(deposit(first, KEY, amount));
+      expect(timeout.statusCode).toBe(503);
+      expect(errorCode(timeout)).toBe("TX_TIMEOUT");
+      expect(chain.seen()).toEqual([expect.objectContaining({ state: "rejected" })]);
+    }
     lost(deposit(first, KEY, amount));
     await flush();
     if (point === "poll") await advance(8_000);
