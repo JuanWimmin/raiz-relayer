@@ -316,6 +316,16 @@ export function dockerOk(args: readonly string[]): string {
 }
 
 /**
+ * Corre con `bash` una línea de comandos escrita como en la documentación
+ * (con sus comillas y sus redirecciones). No lanza si sale mal: devuelve el código.
+ */
+export function shell(line: string): DockerRun {
+  const run = spawnSync("bash", ["-c", line], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  if (run.error) throw new CheckFailed("bash", `no se pudo ejecutar «${line}»: ${run.error.message}`);
+  return { code: run.status ?? 1, stdout: run.stdout, stderr: run.stderr };
+}
+
+/**
  * El digest con el que se identifica la imagen que corrió.
  *  - Si la referencia ya lo trae (`…@sha256:…`), es ese: es el del registro.
  *  - Si no, y la imagen vino de un registro, el primero de sus `RepoDigests`.

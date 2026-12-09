@@ -14,4 +14,7 @@ data/
 *.db-wal
 *.db-shm
 !test/fixtures/*.db
+# Respaldos sacados del volumen (docs/deployment.md): llevan la base entera.
+*.snapshot
+*.snapshot.sha256
 reports/

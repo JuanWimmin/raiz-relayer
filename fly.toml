@@ -2,7 +2,7 @@
 #
 # ⚠️  NO DESPLEGAR `main` EN ESTA APP. La app `raiz-relayer` de Fly sirve a los
 # contratos v1 con la versión 0.3.1 (commit e18b9ec) y así se queda. Desde que el
-# relayer guarda su estado en SQLite (hacia la 0.4.0), `main` necesita un volumen y
+# relayer guarda su estado en SQLite (desde la 0.4.0), `main` necesita un volumen y
 # una base migrada; este archivo todavía no declara ninguno, así que un `fly deploy`
 # desde `main` dejaría la máquina sin arrancar. El despliegue con volumen llega con
 # la imagen de referencia de la 0.4.0 y va a otra app.
@@ -17,7 +17,7 @@
 #
 # Secretos (nunca aquí):  fly secrets set RELAYER_ADMIN_SECRET=…
 # (RELAYER_APP_KEY ya no se usa desde la 0.3.0: si sigue como secret se ignora
-#  con un warn. Bórralo DESPUÉS de desplegar la 0.3.0; ver README § Docker y Fly.io.)
+#  con un warn. Bórralo DESPUÉS de desplegar la 0.3.0; ver docs/deployment.md § Fly.io.)
 
 app = "raiz-relayer"
 primary_region = "iad"  # bog (Bogotá) y mia (Miami) están deprecadas en Fly (2026); iad (Ashburn) es la región activa más cercana a Colombia
@@ -31,7 +31,7 @@ kill_timeout = 120
   NETWORK = "testnet"
   PORT = "8080"
   LOG_LEVEL = "info"
-  # De dónde sale la IP del cliente (README § La IP del cliente). Medido en esta app
+  # De dónde sale la IP del cliente (docs/deployment.md § Detrás de un proxy). Medido en esta app
   # el 2026-12-08: fly-proxy llega a la máquina desde 172.16.0.0/12 (también sus
   # health checks) y escribe Fly-Client-IP, pisando lo que mande el cliente. Si Fly
   # cambia ese rango el relayer lo avisa en el log ("llegó la cabecera de IP…") y,

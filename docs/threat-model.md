@@ -1,0 +1,302 @@
+# Modelo de amenazas de raiz-relayer
+
+> **Solo testnet, sin auditoría de seguridad, no apto para dinero real.**
+
+Qué promete la versión 0.4.0, ante quién, y qué no promete.
+
+Lo que se puede comprobar con un test está escrito como una **afirmación**, con su identificador
+(`TM-…`): la tabla de [Afirmaciones](#afirmaciones). Lo demás va como lo que
+es: [límites](#límites) y [cosas que no se impiden](#qué-no-impide). Nadie de
+fuera ha revisado este diseño ni este código.
+
+## Qué se protege
+
+| Qué | Por qué importa |
+|---|---|
+| La firma por la cuenta admin (`RELAYER_ADMIN_SECRET`) | Con ella se puede hacer todo lo que los contratos le dejan al admin. Es lo único que este servicio guarda de verdad: existe para que no viaje en el APK |
+| La credencial de residente | Es intransferible y da voto en su barrio. El contrato v1 no tiene forma de retirarla |
+| El saldo de la cuenta admin | USDC de testnet para el faucet y XLM para las comisiones. No es dinero, pero sin él la demo se para |
+| El estado del relayer | Cupos, diario de tareas, invitaciones, auditoría e índice de eventos: de él depende que una operación no se aplique dos veces y que un código valga una sola vez |
+| Los datos de quien llama | Su IP y lo que manda en cada petición ([inventario de datos](data-inventory.md)) |
+
+## Quién actúa
+
+| Quién | Qué tiene | Qué puede hacer |
+|---|---|---|
+| Cualquiera en internet | Nada: los endpoints de la app no piden credenciales | Lo que dice [Qué puede hacer cualquiera](#qué-puede-hacer-cualquiera), dentro de los cupos |
+| Quien tiene un código de invitación | El código, que es al portador | Canjearlo una vez, para la dirección que quiera, en el territorio del código |
+| El operador | La clave secreta de una llave de `OPERATOR_KEYS`, en su máquina | Emitir, consultar y revocar invitaciones. No puede firmar transacciones ni leer la base |
+| Quien opera el relayer | La máquina, el volumen y `RELAYER_ADMIN_SECRET` | Todo lo que puede el relayer, y firmar por la cuenta admin sin pasar por él. Contra esta persona no hay defensa: lo que hay es registro, la [auditoría](operations.md#auditoría) encadenada, con su punto de control en `/v1/health` |
+| El RPC y Horizon de testnet | Lo que el relayer les pregunta | Se confía en lo que responden. El relayer no decide que un sobre «no se aplicó» sin una prueba suya ([cómo se decide](operations.md#cómo-se-decide-qué-pasó-con-un-sobre)) |
+| GitHub | Actions construye y firma la imagen; GHCR la guarda | Se confía en ellos para la procedencia. Lo que puede comprobar quien recibe una versión está en [`docs/build.md`](build.md) |
+
+## Límites
+
+Valen para todo lo que sigue.
+
+- **Solo testnet, sin auditoría de seguridad, no apto para dinero real.** El relayer se niega a
+  arrancar con otra red, y nada de lo que hay aquí pretende ser seguridad de mainnet
+  ([camino a mainnet](#camino-a-mainnet-autenticación-por-wallet)).
+- **`node:sqlite` está en "release candidate" en Node 24.** No es un módulo estable. Por eso la
+  versión de Node va fijada y todo el acceso a la base pasa por un solo archivo
+  ([Base de datos](deployment.md#base-de-datos-sqlite)).
+- **Una sola instancia por cuenta firmante. Dos instancias con volúmenes distintos no se ven entre sí.**
+  Cada una llevaría sus cupos, su diario y sus invitaciones, y las dos se pisarían el número de
+  secuencia. Nada en el relayer detecta a la otra.
+- **El código de invitación es al portador y no prueba control de la dirección.** Quien tenga el
+  código lo canjea para la dirección que quiera, y nadie comprueba que esa persona viva en el
+  barrio.
+- **La IP se seudonimiza, no se anonimiza.** Mientras existe la sal del día —dos días—, quien
+  tenga la base puede deshacer el seudónimo ([lo que esto no es](data-inventory.md#lo-que-esto-no-es)).
+- **El índice de eventos puede tener huecos si el relayer estuvo caído más que la retención del RPC; se reportan.**
+  El RPC público de testnet conserva unos siete días. Lo que faltó ya no se puede pedir: queda
+  anotado y la API lo dice ([huecos](operations.md#huecos)).
+- **No se afirma reproducibilidad bit a bit de la imagen.** Lo que se puede comprobar es de qué
+  commit y de qué workflow salió ([`docs/build.md`](build.md)).
+
+## Afirmaciones
+
+Cada fila es una promesa con al menos un test que la respalda. El test lleva el identificador en
+su nombre, por ejemplo `[TM-INV-06]`, y un informe cruza la tabla con el resultado de los tests:
+
+```bash
+npm run test:ci    # los tests, con su reporte JUnit en reports/junit.xml
+npm run claims     # escribe reports/claims-report.json y sale con 1 si algo no cuadra
+```
+
+El informe falla si una afirmación no tiene ningún test que pase, si un test cita una afirmación
+que no existe, o si un test etiquetado falla o está saltado. Corre en cada push (workflow `ci`), y
+el de cada versión va adjunto a su Release, con el JUnit del que sale. La lista que lee es
+[`docs/threat-model.claims.json`](threat-model.claims.json); un test comprueba que dice lo
+mismo que esta tabla, palabra por palabra.
+
+Un test que pasa demuestra lo que ese test ejercita, no más. Casi todos corren contra una red de
+mentira que se comporta como se midió la de testnet; los que matan el proceso con `SIGKILL` y los
+que arrancan el servidor lo hacen de verdad, pero ninguno prueba un corte de luz ni un disco que
+falla.
+
+### Invitaciones
+
+| ID | Afirmación | Dónde se prueba |
+|---|---|---|
+| TM-INV-01 | Un código ya canjeado se rechaza y hubo una sola emisión | `test/invites/redeem.test.ts`, `test/invites/store.test.ts` |
+| TM-INV-02 | Un código revocado se rechaza | `test/cli/invites.test.ts`, `test/invites/redeem.test.ts`, `test/invites/store.test.ts`, `test/operator/routes.test.ts` |
+| TM-INV-03 | Un código vencido se rechaza | `test/invites/redeem.test.ts` |
+| TM-INV-04 | Un código mal formado se rechaza sin consultar la base | `test/invites/code.test.ts`, `test/invites/redeem.test.ts` |
+| TM-INV-05 | Un código bien formado pero inexistente se rechaza | `test/invites/redeem.test.ts` |
+| TM-INV-06 | Canjes concurrentes del mismo código: exactamente una emisión | `test/invites/redeem.test.ts`, `test/invites/store.test.ts` |
+| TM-INV-07 | Tras N fallos desde una IP responde 429 con `Retry-After`; los canjes exitosos no gastan ese cupo | `test/invites/redeem.test.ts`, `test/rateLimit.test.ts`, `test/submit.test.ts` |
+| TM-INV-08 | Emisión, revocación, canje, liberación y rechazo de un código existente dejan un evento encadenado; alterar una fila rompe la verificación; la tabla no admite `UPDATE` ni `DELETE` | `test/audit/log.test.ts`, `test/cli/audit.test.ts`, `test/db/migrate.test.ts`, `test/invites/redeem.test.ts`, `test/invites/store.test.ts`, `test/operator/routes.test.ts` |
+| TM-INV-09 | Ningún código en texto plano en reposo: base, WAL, respaldo y logs | `test/db/migrate.test.ts`, `test/invites/redeem.test.ts`, `test/invites/store.test.ts` |
+| TM-INV-10 | Los códigos emitidos con una llave retirada se rechazan | `test/invites/redeem.test.ts` |
+| TM-INV-11 | El endpoint anónimo ya no emite credenciales, con o sin llaves de operador configuradas | `test/invites/redeem.test.ts`, `test/routes.test.ts` |
+| TM-INV-12 | La API de emisión no recibe ni devuelve códigos, solo hashes | `test/cli/invites.test.ts`, `test/cli/invitesHttp.test.ts`, `test/operator/routes.test.ts` |
+
+### Autoridad del operador
+
+| ID | Afirmación | Dónde se prueba |
+|---|---|---|
+| TM-OP-01 | Sin firma, con firma inválida o con llave desconocida: 401 | `test/cli/invites.test.ts`, `test/operator/auth.test.ts`, `test/operator/routes.test.ts` |
+| TM-OP-02 | Un nonce repetido o un timestamp fuera de ventana se rechazan | `test/maintenance.test.ts`, `test/operator/auth.test.ts`, `test/operator/routes.test.ts` |
+| TM-OP-03 | Una firma válida para otra audiencia, otra ruta u otro cuerpo se rechaza | `test/cli/invitesHttp.test.ts`, `test/operator/auth.test.ts`, `test/operator/routes.test.ts` |
+| TM-OP-04 | Una llave retirada no emite ni revoca, y no puede reactivarse por configuración | `test/operator/auth.test.ts`, `test/operator/keys.test.ts`, `test/operator/routes.test.ts` |
+
+### Durabilidad
+
+| ID | Afirmación | Dónde se prueba |
+|---|---|---|
+| TM-DUR-01 | Migración: de vacío a la última versión; repetirla no cambia nada; un checksum alterado se detecta; una base de versión anterior migra con sus filas | `test/db/migrate.test.ts` |
+| TM-DUR-02 | Cupos, idempotencia, diario, invitaciones y cursor sobreviven a un reinicio, incluido un `SIGKILL` real del proceso | `test/durability.test.ts`, `test/events/durability.test.ts`, `test/events/indexer.test.ts`, `test/events/store.test.ts`, `test/invites/redeem.test.ts`, `test/journal/requests.test.ts`, `test/journal/sigkill.test.ts`, `test/journal/store.test.ts` |
+| TM-DUR-03 | Matriz de puntos de caída: como mucho una aplicación en cadena por tarea, y el reintento con la misma llave devuelve lo que pasó en la cadena | `test/journal/crashMatrix.test.ts`, `test/journal/requests.test.ts`, `test/journal/sigkill.test.ts`, `test/journal/startup.test.ts`, `test/journal/store.test.ts`, `test/maintenance.test.ts` |
+| TM-DUR-04 | Respaldo y restauración: la instantánea conocida verifica su checksum y deja las filas exactas esperadas | `test/db/backup.test.ts` |
+| TM-DUR-05 | Nunca se construye un segundo envelope mientras el primero pueda aplicarse; "no aplicado" solo se declara con prueba | `test/db/migrate.test.ts`, `test/journal/requests.test.ts`, `test/journal/resolve.test.ts`, `test/journal/startup.test.ts`, `test/journal/store.test.ts`, `test/reads.test.ts`, `test/routes.test.ts`, `test/submit.test.ts` |
+
+### Cupos
+
+| ID | Afirmación | Dónde se prueba |
+|---|---|---|
+| TM-LIM-01 | El cliente no elige su clave de IP: en modo socket las cabeceras se ignoran; en modo cabecera solo valen desde un proxy confiable | `test/clientIp.test.ts`, `test/clientKey.test.ts` |
+
+### Privacidad
+
+| ID | Afirmación | Dónde se prueba |
+|---|---|---|
+| TM-LOG-01 | Los logs no contienen IP en claro, nombres, coordenadas ni códigos | `test/invites/redeem.test.ts`, `test/privacy.test.ts` |
+| TM-DB-01 | La base no guarda IP en claro; sales y ventanas vencidas se purgan | `test/maintenance.test.ts` |
+
+### Índice de eventos
+
+| ID | Afirmación | Dónde se prueba |
+|---|---|---|
+| TM-EVT-01 | Cada evento del índice se guarda una sola vez, también tras un reinicio, un `SIGKILL` o una página repetida | `test/db/migrate.test.ts`, `test/events/durability.test.ts`, `test/events/indexer.test.ts`, `test/events/routes.test.ts`, `test/events/store.test.ts`, `test/maintenance.test.ts` |
+| TM-EVT-02 | Lo que el índice no pudo leer consta como hueco, y la API no presenta como completo un tramo que lo tiene | `test/db/migrate.test.ts`, `test/events/indexer.test.ts`, `test/events/routes.test.ts`, `test/events/store.test.ts`, `test/maintenance.test.ts` |
+| TM-EVT-03 | Los decodificadores solo aceptan la forma exacta de los eventos de v1; lo que no cuadra no se guarda y queda anotado | `test/events/decode.test.ts`, `test/events/indexer.test.ts`, `test/events/routes.test.ts` |
+
+Las tres últimas (`TM-EVT-…`) no vienen del plan del SOW 2: se añadieron con el índice de eventos.
+
+## Abuso: qué se puede hacer y qué lo acota
+
+Este servicio protege **una cosa**: que la clave admin no viaje en el APK. Todo lo demás son
+mitigaciones de abuso, no autenticación. Desde la 0.3.0 es, sin disimulo, un **servicio público de
+testnet**, como friendbot: no sabe quién llama ni comprueba que sea dueño de la dirección que envía.
+Desde la 0.4.0 hay una excepción, la credencial de residente, que exige un código emitido por el
+operador.
+
+### Qué puede hacer cualquiera
+
+Cualquiera con `curl` —no hace falta la app— puede pedir al relayer que firme como admin, dentro de
+los cupos:
+
+- **Pedir el faucet**: 20 USDC de testnet para cualquier cuenta `G…` que exista y tenga trustline, o
+  para cualquier smart account `C…` desplegada.
+- **Registrar un comercio**: cualquier dirección, en cualquier barrio, con el nombre, la categoría y
+  las coordenadas que quiera; queda `verified = true`. Lo que no puede es sobrescribir uno que ya
+  existe (`MERCHANT_EXISTS`).
+- **Mover el fondo ocioso** de un barrio entre líquido y Blend (`vault/deposit`, `vault/redeem`),
+  siempre dentro del colchón que impone el contrato. No puede sacarlo del protocolo.
+
+**Lo que ya no puede cualquiera: acuñar un residente.** Hasta la 0.3.1 bastaba un `curl` para dar a
+cualquier dirección el soulbound de cualquier barrio, y un residente vota. Desde la 0.4.0 la
+credencial solo se emite al canjear un [código de invitación](operations.md#invitaciones) que emitió el
+operador, y para el territorio de ese código. Sigue sin ser KYC —nadie comprueba que esa persona
+viva ahí—: lo que cambia es que hace falta un código, y los códigos los reparte alguien.
+
+Tampoco hay prueba de propiedad del `address`: un tercero puede registrar como comercio una
+dirección ajena antes que su dueño, y quien tiene un código de invitación puede canjearlo para la
+dirección que quiera. En testnet el daño posible es una demo rota y datos basura on-chain, no
+dinero.
+
+### Qué lo acota
+
+- **Cupos del lado del servidor** ([tabla](api.md#límites-y-cupos)):
+  - por IP y minuto: 60, en cualquier ruta (los 404 también cuentan);
+  - por IP y día: faucet 10, registro 10, vault 20. Una sola IP ya no puede agotar el cupo global
+    de faucet ni de registro;
+  - por IP y hora: 10 canjes de invitación rechazados;
+  - por dirección: 1 faucet cada 10 min, un soulbound por dirección y para siempre
+    (`ALREADY_RESIDENT`, nunca se re-mintea) y un comercio por dirección (`MERCHANT_EXISTS`);
+  - globales por día: faucet 50, registro 20, credenciales 20, vault 20. Son el techo de lo que el
+    relayer firma en un día, lo pida quien lo pida: 1 000 USDC de faucet, 20 comercios, 20
+    residentes.
+- **La credencial de residente exige una invitación** ([Invitaciones](operations.md#invitaciones)):
+  - el endpoint anónimo está cerrado, con llaves de operador configuradas o sin ellas;
+  - un código vale una vez: canjes simultáneos del mismo código acaban en una sola emisión, y uno
+    ya canjeado, revocado, vencido o de una llave retirada se rechaza;
+  - emitir y revocar códigos exige la firma de una llave del operador, atada a ese despliegue, a esa
+    ruta y a ese cuerpo, y que no se puede repetir; el relayer solo tiene la clave pública;
+  - los códigos no están en reposo en ninguna parte del servidor: la base guarda su hash, y ni los
+    logs ni la auditoría llevan el código;
+  - emisión, revocación y canje quedan en un registro de solo inserción, encadenado.
+- **La clave de IP no la elige el cliente.** De dónde sale es [configuración explícita](data-inventory.md#la-ip-del-cliente):
+  la dirección de la conexión o, detrás de un proxy, una cabecera que solo se acepta si la conexión
+  viene de ese proxy. Ninguna otra cabecera cuenta (`X-Forwarded-For` tampoco) y Fastify corre sin
+  `trustProxy`. IPv6 se agrupa por /64.
+- **Los cupos sobreviven a un reinicio.** Están en la base de datos y se consumen en una
+  transacción: reiniciar el relayer —o tumbarlo— no devuelve cupo a nadie.
+- **Una operación no se aplica dos veces porque el relayer se caiga.** Cada sobre se escribe en el
+  [diario](operations.md#diario-de-tareas) antes de enviarse y no se firma otro mientras no se sepa qué pasó con
+  él; un reintento con la misma `idempotency-key` devuelve lo que pasó en la cadena.
+- **El faucet exige que el destino exista en la red.** Una `G…` tiene que estar creada (friendbot)
+  y con trustline; una `C…` tiene que estar **desplegada** (`404 ACCOUNT_NOT_FOUND` si no). Derivar
+  direcciones de contrato es gratis; desplegarlas cuesta XLM y una transacción por dirección, así
+  que no sirven para rotar destinos y saltarse la ventana por address.
+- **Lista blanca de 6 contratos** (los 5 de RAÍZ + el SAC de USDC que exige el faucet; el SOW
+  decía "5", la desviación es esta): `submit()` rechaza cualquier otro `contractId`. El relayer no
+  es un firmante genérico: solo construye las operaciones de arriba, con argumentos validados (zod
+  estricto, body ≤ 8 KB) y `verified` / `admin` fijados por el servidor.
+- **Sin CORS, y solo JSON.** No se emiten cabeceras `Access-Control-*` ni se responde al preflight,
+  y un body solo se interpreta si llega como `application/json`, el tipo que obliga al navegador a
+  hacer ese preflight. Una web de terceros no puede usar los navegadores de sus visitantes para
+  repartir peticiones entre muchas IP. La app nativa no necesita CORS.
+- **Anti doble gasto** en el pipeline: reenviar el mismo envelope siempre es seguro; solo se
+  reconstruye con secuencia nueva si la tx anterior es `NOT_FOUND` y su `maxTime` venció.
+- **La clave que firma solo está en env** (`RELAYER_ADMIN_SECRET`); al arrancar el proceso
+  verifica on-chain que esa clave puede firmar por la cuenta admin (`deployments.admin`) y se niega
+  a arrancar si no; los logs no llevan secretos, cabeceras ni cuerpos
+  ([qué se escribe](data-inventory.md#qué-se-escribe-en-los-logs)).
+- **La clave maestra del admin estuvo expuesta, y se rotó.** La clave maestra de la cuenta admin
+  estuvo embebida en el APK 0.1.0 de la app (`DEMO_ADMIN_SECRET`): quien tuviera ese APK podía
+  extraerla y firmar como admin del protocolo. El **2026-10-04 se rotó**: la cuenta admin conserva
+  su dirección (`GBLS7PL5…`, la que guardan los contratos), la clave maestra queda con **peso 0**
+  —ya no autoriza nada— y el relayer firma con un firmante nuevo (`GB42NCO6…`) que nunca estuvo en
+  un APK. La rotación corta el acceso de ahí en adelante; no deshace lo que se hubiera firmado con
+  la clave vieja mientras fue válida (el historial de la cuenta es público en Horizon).
+  Procedimiento: [runbook](operations.md#runbook-rotación-de-la-clave-del-admin).
+
+### Qué NO impide
+
+- **Un atacante con muchas IPs.** Los cupos por IP reparten el servicio entre redes distintas; no
+  frenan a quien tiene varias (VPN, proxies; un `/48` de IPv6 son 65 536 claves). Con cinco IPs se
+  agota el faucet del día y con dos, el registro. Lo único que no puede superar son los
+  cupos globales: el daño de un día tiene techo, pero ese día los usuarios legítimos se quedan sin
+  servicio. Es una denegación barata.
+- **Vaciar el faucet.** 50 faucets diarios son 1 000 USDC, lo que aporta un re-fondeo: con abuso
+  sostenido la cuenta admin se queda sin USDC y hay que rellenarla a mano
+  ([runbook](operations.md#runbook-re-fondear-el-faucet)).
+- **Comercios falsos.** Hasta 20 al día.
+- **Un código en manos de otra persona.** El código es al portador: quien lo tenga —porque se lo
+  reenviaron, lo fotografió o lo encontró— lo canjea para su dirección, y el contrato no tiene forma
+  de retirar un soulbound. Tampoco se comprueba que la dirección sea de quien canjea.
+- **Un operador que emite de más, o su llave en otras manos.** Quien tiene la clave secreta de una
+  llave activa emite los códigos que quiera, hasta el cupo de credenciales del día. La auditoría lo
+  deja escrito; no lo impide. Si la llave se compromete hay que
+  [retirarla](operations.md#si-la-llave-del-operador-se-compromete).
+- **Bloquear los canjes de una red.** Diez canjes rechazados en una hora —códigos inventados, pero
+  bien formados— dejan a esa IP, y a todos los que salen por ella, sin poder canjear hasta que pase
+  la hora.
+- **Una auditoría reescrita por quien tiene el archivo.** La cadena detecta una fila alterada o
+  quitada de en medio; quien puede escribir en la base puede recalcularla entera o recortarla por
+  el final, y eso solo se nota contra un [punto de control](operations.md#auditoría) guardado fuera.
+- **Gastar el cupo de vault desde una sola IP.** Su cupo por IP es igual al global por defecto
+  (20): una IP puede consumir las operaciones del día y dejar la pantalla Yield sin poder mover
+  fondos hasta las 00:00 UTC. No se pierde nada, pero se bloquea.
+- **Gastar cupo con peticiones que fallan.** Lo que se rechaza al simular la transacción consume
+  cupo igualmente ([Límites y cupos](api.md#límites-y-cupos)): 10 registros en un barrio que no existe
+  responden `404` y aun así agotan el cupo de registro de esa IP; desde dos IPs, el global del día.
+  El cupo de credenciales no se gasta así: solo lo consume un canje con un código válido.
+- **Redes compartidas.** El cupo por IP es por red, no por persona: tras una NAT grande, un usuario
+  honesto puede encontrarse el cupo gastado por sus vecinos (y los 60/min, compartidos).
+- **Lo que sigue en memoria.** El limitador de 60 por minuto se pierde con un reinicio: su ventana
+  dura menos que un arranque.
+- **Repetir una operación sin `idempotency-key`.** Sin key, el relayer no puede saber que dos
+  peticiones iguales son la misma: se ejecutan las dos (y las acotan los cupos).
+- **Un sobre del que nadie puede decir qué pasó.** Si el relayer está caído más tiempo del que el
+  RPC y Horizon conservan su historia, la operación queda [en revisión](operations.md#runbook-una-tarea-en-revisión)
+  hasta que la cierre una persona.
+- **Relacionar las peticiones de un mismo día.** El seudónimo de una IP es estable durante el día
+  UTC: quien lea los logs sabe que dos peticiones vinieron de la misma red, aunque no de cuál. Y
+  mientras la sal existe, quien tenga la base puede [deshacer el seudónimo](data-inventory.md#lo-que-esto-no-es).
+
+### Por qué se quitó la API key
+
+Hasta la 0.2.0 los `POST` exigían una API key estática en la cabecera `x-raiz-app-key`. Esa key
+viajaba **dentro del APK** y se extrae en minutos: quien quisiera abusar la tenía, y a quien no la
+tenía ya lo frenaban los cupos. Era seguridad aparente —no autenticaba a nadie— y obligaba a
+publicar un APK con una credencial dentro, justo lo que el SOW promete que no hay ("zero secrets").
+
+En la 0.3.0 se eliminó. El relayer queda como lo que ya era en la práctica, un servicio público de
+testnet, y todo lo que lo protege está del lado del servidor; a cambio se añadieron los cupos
+diarios por IP. Los APK ya publicados siguen enviando la cabecera: el relayer la ignora.
+
+### Camino a mainnet: autenticación por wallet
+
+**Nada de lo anterior es seguridad de mainnet.** No hay firma del usuario, ni KYC, ni límites por
+identidad. Lo que falta está **planificado, no implementado**:
+
+- **Autenticación por wallet, sin secretos compartidos**:
+  [SEP-10](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0010.md) para
+  cuentas `G…` y
+  [SEP-45](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0045.md) para
+  cuentas de contrato `C…` (las wallets passkey). La wallet firma un reto y el relayer le emite una
+  **sesión JWT**.
+- **Cada petición solo puede actuar sobre la dirección autenticada**: faucet, alta de comercio o de
+  residente para *tu* dirección, no para la de otro.
+- **Cupos por wallet**, además de los de IP y los globales.
+- **KYC de residentes**
+  ([SEP-12](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0012.md)) en
+  lugar de la invitación al portador: una sesión demuestra que controlas una dirección, y un código,
+  que alguien te lo dio; ninguna de las dos cosas, que vivas en el barrio.
+
+El plan detallado (decisiones de arquitectura, fases y criterios de aceptación) vive en el monorepo
+`Protocolo_Raiz`: `docs/PLAN_CLAUDE_CODE_SOW.md`, sección **WP7**. El sucesor de fondo sigue siendo
+la custodia comunal (F3), donde la autoridad admin deja de ser una sola clave.

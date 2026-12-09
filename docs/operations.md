@@ -1,0 +1,609 @@
+# Operación de raiz-relayer
+
+> **Solo testnet, sin auditoría de seguridad, no apto para dinero real.**
+
+Lo que necesita quien lleva el relayer día a día: cómo decide qué pasó con cada transacción, cómo
+se emiten y se auditan las invitaciones, cómo se lee el índice de eventos y qué hacer cuando algo
+se tuerce. Ponerlo en marcha, respaldarlo y actualizarlo está en
+[`docs/deployment.md`](deployment.md).
+
+Qué mirar a diario, sin entrar en la máquina (`GET /v1/health`):
+
+| Campo | Lo normal | Si no |
+|---|---|---|
+| `ok` | `true`, con `200` | `503` con `ok: false`: el RPC o Horizon de testnet no responden. El motivo va en `error.details.reason` |
+| `protocolVerified` | `true` | `false`: testnet estrenó un protocolo que esta versión no ha comprobado. Toca correr [la sonda](../README.md#tests) |
+| `signerAuthorized` | `true` | `false`: la clave del relayer ya no puede firmar por la cuenta. [Rotación de la clave del admin](#runbook-rotación-de-la-clave-del-admin) |
+| `faucet.enabled` | `true` | `false`: la cuenta admin se quedó sin USDC. [Re-fondear el faucet](#runbook-re-fondear-el-faucet) |
+| `jobs.needsReview` | `0` | [Una tarea en revisión](#runbook-una-tarea-en-revisión) |
+| `events.gaps` | no crece | [Huecos](#huecos) |
+| `audit.count` y `audit.head` | — | Guárdalos fuera de vez en cuando: son el [punto de control](#auditoría) |
+
+Los comandos de `raiz-relayer` (`migrate`, `backup`, `restore`, `jobs`, `audit`, `invites`) están
+descritos en [Comandos](deployment.md#comandos).
+
+## Diario de tareas
+
+Cada operación que pasa la validación y los preflights se escribe en la base **antes** de firmar
+nada, y cada sobre firmado, **antes** de enviarse. Con eso el relayer puede contestar, también
+después de que lo maten, a la única pregunta que importa: ¿esta operación se aplicó en la cadena?
+
+- **`jobs`**: una fila por operación aceptada, creada en la misma transacción que consume sus
+  cupos. Guarda el tipo de operación, su `idempotency-key` (si vino), el hash del body, el resultado
+  o el error, y hasta cuándo responde por su key.
+- **`job_attempts`**: una fila por sobre firmado, con su hash, el sobre, su número de secuencia, su
+  `maxTime` y lo que pasó con él. **En toda la base solo puede haber un sobre sin resultado** (lo
+  impide un índice único): la cuenta admin tiene un solo número de secuencia, y firmar otro sobre
+  sin saber qué pasó con el anterior es justo el doble gasto que esto evita.
+
+| Estado de la tarea | Significa | Su `idempotency-key` |
+|---|---|---|
+| `accepted` | registrada y con sus cupos consumidos; todavía no se firmó nada | ocupada |
+| `in_flight` | se firmó un sobre y la tarea no ha terminado | ocupada |
+| `succeeded` | el sobre se aplicó; guarda su `txHash` y su `ledger` | responde lo mismo 24 h desde que terminó |
+| `failed` | terminó sin aplicarse, o se aplicó con fallo | libre |
+| `aborted` | el proceso murió antes de firmar nada (`RELAYER_RESTARTED`) | libre |
+| `needs_review` | no se pudo saber si se aplicó | ocupada hasta que una persona la cierre |
+
+Un sobre pasa de `pending` a `success`, `failed`, `expired`, `rejected` (la red no lo aceptó al
+recibirlo) o `unknown`. Las tareas terminadas se borran del diario cuando vence su plazo, con sus
+sobres; las abiertas y las que esperan revisión no se borran nunca.
+
+### Cómo se decide qué pasó con un sobre
+
+El relayer le pregunta a la red por el hash (`getTransaction`). «No se aplicó» solo se anota **con
+prueba**:
+
+1. La red dice que se aplicó, bien o con fallo: es definitivo.
+2. No lo conoce y el último ledger cerró **antes** del `maxTime` del sobre: todavía puede aplicarse.
+   Se reenvía **el mismo sobre** —la red lo aplica como mucho una vez— y se sigue preguntando.
+3. No lo conoce, el último ledger cerró **después** de `maxTime` y la historia que conserva ese RPC
+   cubre toda la vida del sobre, con una hora de margen: caducó sin aplicarse (`TX_EXPIRED`).
+4. No lo conoce pero su historia no llega tan atrás (el relayer estuvo caído más que la retención
+   del RPC —7 días en el RPC público de testnet, según [la sonda](../README.md#tests)—, o el RPC acaba de
+   arrancar): se lee la secuencia de la cuenta, en un ledger igual o posterior al que probó el
+   vencimiento. Si es menor que la del sobre, esa secuencia nunca se gastó: caducó. Si no, se le
+   pregunta a Horizon por el hash.
+5. Si Horizon tampoco lo conoce, no hay forma de saberlo: la tarea queda en `needs_review`
+   (`TX_OUTCOME_UNKNOWN`). No se reintenta sola; la cierra una persona
+   ([runbook](#runbook-una-tarea-en-revisión)).
+
+La hora del último ledger sale de la propia respuesta de `getTransaction` o, si falta, de
+`getHealth`. Nunca de `getLatestLedger`: ahí el SDK decodifica el ledger, y un protocolo nuevo lo
+rompe ([incidente](evidencia/incidente_health_protocolo30.md)). El envío tampoco lo usa ya.
+
+Esto corre en cuatro momentos: **al arrancar**; **a la cabeza de cada operación**, antes de pedir
+la secuencia (una sola consulta: si el sobre anterior sigue sin resultado, esa operación responde
+`TX_TIMEOUT` con `txHash: null` y no firma nada); **cuando llega un reintento** con la key de la
+tarea; y **cada 15 s** mientras haya un sobre pendiente, aunque no llegue nadie.
+
+### Después de una caída
+
+Al arrancar, antes de atender a nadie, el relayer cierra lo que el proceso anterior dejó a medias:
+
+- Tareas que no llegaron a firmar nada → `aborted`, con la key libre. No pasó nada en la cadena.
+- La tarea con un sobre sin resultado → se queda como está, y se le pregunta a la red en el primer
+  turno de la cola: cualquier petición que llegue espera detrás y no firma nada hasta que se sepa.
+  Si el RPC no contesta, el relayer arranca igual y sigue preguntando.
+
+Si había algo abierto lo dice en **una** línea `warn` del log, `diario de tareas: el proceso
+anterior dejó tareas abiertas`, con cuántas abortó (`aborted`), el hash del sobre pendiente
+(`pendingTxHash`) y cuántas esperan revisión (`needsReview`). El sobre no va al log.
+
+### Lo que esto no hace
+
+- **No devuelve cupos.** Los de una tarea que terminó `failed` o `aborted` quedan consumidos:
+  una petición cortada por un reinicio gasta cupo otra vez al reintentarse.
+- **No sirve de historial.** Una tarea terminada se borra a las 24 h de terminar.
+- **No adivina.** Cuando ni el RPC ni Horizon pueden decir qué pasó, hace falta una persona.
+- **`jobs settle` confía en quien lo ejecuta.** Deja un evento en la [auditoría](#auditoría)
+  (`job.settled`, con la tarea, el hash y lo que se decidió), pero el evento no dice qué persona
+  fue: lo escribe quien tenga acceso a la máquina y al archivo de la base.
+- **La regla 3 supone que el reloj de la máquina no va más de una hora por delante del de la red**
+  en el momento de firmar: compara la historia del RPC (reloj de la red) con el momento en que se
+  firmó el sobre (reloj de la máquina). Con un reloj más adelantado que eso **y** el relayer caído
+  casi tanto como la retención del RPC, podría dar por caducado un sobre que sí se aplicó. Mantén la
+  hora de la máquina sincronizada (NTP).
+- **La base no recuerda de qué red ni de qué cuenta es.** No reutilices un archivo de base en un
+  despliegue con otra cuenta admin u otra red.
+- **Protege de la muerte del proceso, no de perder el disco.** Lo confirmado sobrevive a un
+  `SIGKILL` (hay un test que mata el proceso de verdad); si se pierde el volumen, se pierde el
+  diario, y con él la memoria de qué se firmó.
+
+## Invitaciones
+
+Desde la 0.4.0 la credencial de residente se emite solo a quien trae un **código de invitación**.
+Los códigos los emite el **operador** —quien lleva el padrón de un territorio— desde su propia
+máquina y con una llave que el relayer no tiene: el relayer guarda la clave pública y verifica
+firmas.
+
+De un código, el relayer guarda su hash y nada más. El código en claro existe en dos sitios: la
+pantalla del operador en el momento de emitirlo, una sola vez, y el papel o el mensaje con el que
+llega a la persona.
+
+El formato del código, su símbolo de control y los vectores de referencia están en
+[`docs/invite-code.md`](invite-code.md).
+
+### Puesta en marcha (una vez)
+
+El CLI corre en la máquina del operador, desde un clon de este repo (`npm ci && npm run build`).
+
+```bash
+# 1. Crear la llave. La clave secreta va a un archivo nuevo y no pasa por la pantalla;
+#    lo que se muestra es la entrada PÚBLICA para el relayer.
+node dist/cli.js invites keygen --out ~/raiz-operador.secret
+#   {"id":"op-2026-12","publicKey":"G…","purpose":"invites","status":"active"}
+
+# 2. En el relayer: poner esa entrada en la variable OPERATOR_KEYS, dentro de un arreglo JSON,
+#    y reiniciarlo. Con Docker, entre comillas simples para que el shell no toque el JSON:
+docker run … -e OPERATOR_KEYS='[{"id":"op-2026-12","publicKey":"G…","purpose":"invites","status":"active"}]' raiz-relayer
+
+# 3. Comprobar que el relayer la ve, y anotar su audiencia.
+curl -s https://<relayer>/v1/health | jq .invites
+#   { "enabled": true, "audience": "testnet:GBLS7PL5…", … }
+
+# 4. Decirle al CLI con quién habla y quién firma.
+export RAIZ_RELAYER_URL=https://<relayer>
+export RAIZ_OPERATOR_KEY_ID=op-2026-12
+export RAIZ_OPERATOR_AUDIENCE=testnet:GBLS7PL5…        # red y cuenta admin del despliegue
+export RAIZ_OPERATOR_SECRET_FILE=~/raiz-operador.secret
+```
+
+En PowerShell las variables se ponen con `$env:RAIZ_RELAYER_URL = "https://<relayer>"`, y así las
+demás. Cada una tiene su opción equivalente (`--url`, `--key-id`, `--audience`, `--secret-file`).
+
+`OPERATOR_KEYS` no es un secreto: lleva claves públicas. En una plataforma con archivo de
+configuración puede ir ahí, a la vista y con historial; en `fly.toml`, por ejemplo, dentro de
+`[env]` y entre comillas simples (`OPERATOR_KEYS = '[{"id":…}]'`), que en TOML dejan el JSON tal
+cual. Si prefieres pasarla en la línea de órdenes, cuidado con el shell: PowerShell 5 quita las
+comillas dobles de un argumento antes de dárselo al programa, y el JSON llega roto (el relayer no
+arranca y dice que `OPERATOR_KEYS` no es JSON válido).
+
+- **La clave secreta no se escribe en la orden.** Se lee de un archivo o, si no hay archivo, de
+  `RAIZ_OPERATOR_SECRET`. No hay opción para pasarla: quedaría en el historial del shell y en la
+  lista de procesos. El CLI no la muestra nunca, tampoco en los errores. `keygen` no sobrescribe un
+  archivo que ya existe. Guarda una copia de respaldo fuera de esa máquina: si se pierde, no se
+  recupera (se crea otra llave y se retira esta).
+- **La audiencia la escribes tú.** Es `<red>:<cuenta admin>` del despliegue que esperas
+  (`deployments.admin`), y `/v1/health` sirve para compararla, no para copiarla a ciegas de una URL
+  que no conoces: el CLI firma para la audiencia que le digas, y un relayer con otra audiencia
+  rechaza la petición.
+- **Solo HTTPS**, salvo contra esta misma máquina (`http://localhost…`). El CLI no sigue
+  redirecciones.
+- `OPERATOR_KEYS` lleva claves **públicas**. Si alguien pega ahí una clave secreta (`S…`), el
+  relayer no arranca y el error no la repite.
+
+### Emitir, consultar y revocar
+
+```bash
+# 25 códigos para un barrio, válidos una semana. Salen por la salida estándar, uno por línea.
+node dist/cli.js invites issue --territory <hex64 del barrio> --count 25 --expires-in 7d > codigos.txt
+
+node dist/cli.js invites list --batch <id del lote>      # metadatos; nunca códigos
+node dist/cli.js invites revoke --batch <id del lote>    # o --ids 12,13 · --issuer <id de llave> · --all
+```
+
+- **`issue`** genera los códigos en esa máquina, sube sus hashes y, cuando el relayer confirma el
+  lote, los escribe. El resumen (id del lote, cuántos, cuándo vencen) va por la salida de error,
+  así que el archivo queda solo con códigos; con `--json` sale todo en un documento. **No se pueden
+  volver a mostrar**: el relayer no los tiene. Hasta 500 por lote; vencen entre 5 minutos y 90 días
+  (`30m`, `12h`, `7d`…).
+- **Si la respuesta se pierde**, `issue` repite la misma emisión —hasta tres intentos—, que el
+  relayer reconoce y no duplica. Si aun así no llega a confirmarse, no muestra ningún código y lo
+  dice: el lote puede haber quedado emitido, pero nadie conoce sus códigos y nadie puede
+  canjearlos. Se localiza con `invites list --status issued` y se revoca.
+- **`list`** filtra por `--batch`, `--issuer` y `--status` (`issued`, `reserved`, `redeemed`,
+  `revoked`) y pagina con `--limit` (100) y `--after`. De cada invitación dice su estado, su lote,
+  cuándo vence y, si se canjeó, la dirección y la transacción.
+- **`revoke`** pide un solo selector. Una invitación con un canje en curso no se puede cortar —el
+  sobre puede estar ya en la red—: queda revocada si ese canje no llega a aplicarse.
+- Ante un `401`, el CLI compara lo que sí es público —la audiencia que anuncia el relayer y su
+  reloj— y dice qué revisar. La firma solo vale con menos de 120 segundos de desfase.
+
+| Estado | Significa |
+|---|---|
+| `issued` (libre) | Emitida. Se canjea si no venció y la llave que la emitió sigue activa. "Vencida" no es un estado: lo decide la fecha |
+| `reserved` (en canje) | Un canje la tomó para una dirección y su tarea está en el [diario](#diario-de-tareas). La reserva y la tarea se escriben en la misma transacción |
+| `redeemed` (canjeada) | La credencial se emitió. Guarda la dirección y la transacción |
+| `revoked` (revocada) | La revocó el operador |
+
+Una invitación reservada la cierra su tarea, en la misma transacción en que la tarea termina: si
+el sobre se aplicó, queda canjeada; si falló de forma definitiva, vuelve a quedar libre; y si no se
+pudo saber, sigue reservada hasta que quien opera [cierre la tarea](#runbook-una-tarea-en-revisión).
+Las invitaciones no se borran nunca.
+
+### Si la llave del operador se compromete
+
+1. Crea una llave nueva (`invites keygen`) y cambia `OPERATOR_KEYS`: añade la nueva y deja la vieja
+   con `"status": "retired"` (o quítala). Reinicia el relayer.
+   Desde ese momento la llave vieja no firma nada y **sus códigos pendientes ya no se canjean**
+   (`410 INVITE_ISSUER_RETIRED`).
+2. Con la llave nueva, revoca lo que dejó la vieja: `invites revoke --issuer <id de la vieja>`.
+3. Revisa qué se hizo con ella: `invites list --issuer <id de la vieja>` y `audit tail`.
+
+Una llave retirada no vuelve: si `OPERATOR_KEYS` la trae otra vez como activa, o con otra clave
+pública bajo el mismo id, el relayer se niega a arrancar. Lo que ya se canjeó con sus códigos no
+se deshace: el contrato v1 no tiene forma de retirar una credencial.
+
+Cambiar de llave sin que se haya filtrado, y sin invalidar los códigos que ya están repartidos,
+es otro procedimiento: [rotación de la llave del operador](deployment.md#rotación-de-la-llave-del-operador).
+
+### Auditoría
+
+La tabla `audit_events` solo admite inserciones —tres triggers abortan cualquier `UPDATE`, `DELETE`
+o reemplazo de una fila— y cada fila encadena la anterior:
+`hash = SHA-256(hash anterior || JSON canónico de la fila)`.
+
+| Se registra | Con qué |
+|---|---|
+| Alta y retiro de una llave del operador | el id de la llave; en el alta, su clave pública |
+| Emisión de un lote | la llave que firmó, el lote, cuántos códigos, el territorio y el vencimiento |
+| Revocación | la llave que firmó, el selector y qué invitaciones cambió |
+| Reserva, canje y liberación de una invitación | la invitación y su tarea; en el canje, la dirección y la transacción |
+| Rechazo de un código que existe (revocado, vencido, ya canjeado…) | la invitación y el motivo; **no** la dirección que lo intentó |
+| Petición de operador rechazada | solo si nombra una llave que consta, y hasta 20 por llave y hora |
+| Cierre manual de una tarea (`jobs settle`) | la tarea, su hash y lo que se decidió |
+
+Los intentos con códigos mal formados o que nadie emitió **no** dejan evento: solo se cuentan
+(`invites.rejected` en `/v1/health`), para que desde fuera no se pueda inflar la tabla. El sujeto
+de un evento es el id de una invitación, de un lote, de una llave o de una tarea; nunca un código
+ni su hash.
+
+```bash
+node dist/cli.js audit verify                          # recorre la cadena
+node dist/cli.js audit verify --checkpoint 42:<hash>   # y la compara con un punto de control
+node dist/cli.js audit tail --limit 50
+```
+
+**Qué prueba la cadena y qué no.** Quien altera una fila, o quita una de en medio, rompe la cadena
+de ahí en adelante y `audit verify` lo dice. Pero quien puede escribir en el archivo de la base
+puede quitar los triggers y recalcular todos los hashes, o recortar las últimas filas: eso solo se
+nota comparando con un punto de control guardado **fuera** de la base. Para eso `/v1/health`
+publica `audit.count` y `audit.head`. Guárdalos de vez en cuando en otro sitio.
+
+### Lo que esto no hace
+
+- **No prueba identidad ni residencia.** Prueba que quien canjea tenía un código que emitió el
+  operador. Lo demás —a quién se le da cada código— ocurre fuera del relayer.
+- **El código es al portador.** Quien lo tenga lo canjea para la dirección que quiera: un código
+  fotografiado o reenviado vale igual. No hay prueba de control de la dirección.
+- **Una credencial emitida no se retira.** Revocar actúa sobre códigos sin canjear. Una dirección
+  solo puede ser residente una vez y de un solo territorio; eso lo impone el contrato.
+- **No limita al operador.** Quien tiene la clave secreta de una llave activa emite los códigos que
+  quiera. La auditoría lo deja escrito; no lo impide. El techo es `RATE_MINT_DAILY`, las
+  credenciales que el relayer emite en un día.
+- **Una jornada de inscripción necesita subir el cupo.** Con los valores por defecto se emiten 20
+  credenciales al día: sube `RATE_MINT_DAILY` antes. Los canjes que salen bien no gastan el cupo de
+  rechazos por IP, así que muchas personas detrás de la misma red no se bloquean entre sí. Diez
+  canjes rechazados en una hora desde esa red —códigos vencidos, revocados o ya usados; un error de
+  tecleo no cuenta— sí la dejan sin poder canjear hasta que pase la hora
+  ([Límites y cupos](api.md#límites-y-cupos)).
+
+## Índice de eventos
+
+El RPC público conserva unos siete días de eventos. Para que los pagos y las ejecuciones de
+propuestas se puedan seguir consultando después, el relayer los copia a su base a medida que
+ocurren y los sirve en [`GET /v1/events`](api.md#get-v1events-público-sin-red).
+
+- **Fuentes.** Qué contrato emite qué sale del archivo de despliegue, no de la configuración: el
+  Pool, `payment`; el Treasury, `execution`. Cada fuente lleva la versión del formato de su evento
+  (hoy, 1) y avanza por su cuenta, con su cursor.
+- **Lectura.** Cada `EVENT_INDEX_POLL_MS` (10 s) el relayer le pide al RPC, con `getEvents`, lo que
+  hay después del cursor de cada fuente, página a página, hasta alcanzar la punta de la cadena. Solo
+  lee: no firma nada ni pasa por la cola de transacciones, y empieza cuando el relayer ya está
+  atendiendo, así que un RPC lento o caído no retrasa ni detiene nada más.
+- **Una sola vez.** Los eventos de una página, los huecos que se detectaron al pedirla y el cursor
+  nuevo se confirman en **una misma transacción** de la base. Si el proceso muere antes, de esa
+  página no queda nada y se vuelve a pedir con el cursor anterior; si muere después, está entera y
+  el cursor apunta a la siguiente. No hay un estado intermedio en el que un evento se pierda o quede
+  dos veces, y además el `id` del evento es la llave primaria. Si dos procesos comparten la base, el
+  segundo ve que el cursor ya no es el que usó, descarta su página y vuelve a leer.
+- **Sin adivinar.** Un evento se guarda solo si tiene exactamente la forma que su contrato y su
+  versión dicen. El que no la tiene no se guarda a medias: su ledger queda anotado como hueco.
+
+### Qué guarda
+
+| Tabla | Qué tiene | Cuánto dura |
+|---|---|---|
+| `event_sources` | una fila por contrato y tipo de evento: desde qué ledger responde, hasta cuál lleva leído y su cursor | siempre |
+| `events` | de cada evento: su `id`, el ledger y su hora de cierre, el hash de la transacción, el territorio y los datos decodificados | siempre: no se purgan |
+| `event_gaps` | los tramos de ledgers en los que puede faltar algo, con su motivo y cuándo se detectaron | siempre: no se borran |
+
+De un pago se guardan el comercio, el monto, la propina y el territorio. **La dirección de quien
+pagó no se guarda**: el decodificador comprueba que el dato está y no lo devuelve, así que no llega
+a la base, a un respaldo ni a un log; tampoco se guarda el XDR original del evento. La transacción
+sigue siendo pública en la cadena, y su hash está aquí. Lo que el relayer no hace es mantener,
+pasados los siete días del RPC, una lista propia de quién pagó a quién. Un test indexa un pago real
+de testnet y busca los bytes de esa dirección en el archivo de la base, en su WAL y en el log.
+
+### Desde dónde empieza
+
+La primera vez que el relayer ve una fuente decide desde qué ledger responde por ella y lo deja
+escrito (`sources[].startLedger`). Se decide una sola vez:
+
+- **Sin configurar nada**, empieza en lo más antiguo que conserve el RPC en ese momento, con un
+  margen de 120 ledgers (unos diez minutos): en la práctica, una semana atrás. De antes no tiene
+  nada, y no dice tenerlo.
+- **Con `EVENT_INDEX_START_LEDGER`**, empieza en ese ledger: sirve para que el índice responda desde
+  el despliegue de los contratos. Si el RPC ya no conserva ese ledger, se lee desde lo más antiguo
+  que haya y el tramo que no se pudo leer queda como [hueco](#huecos): el índice dice desde dónde
+  debería tener datos y qué parte le falta. Si ese ledger todavía no existe, la fuente espera a que
+  la cadena llegue.
+
+La variable no cambia una fuente que ya existe: si su punto de partida es otro, el relayer lo avisa
+con un `warn` y sigue valiendo el que tiene. Con una base nueva y los contratos v1 de hoy,
+desplegados hace meses, esto significa que **los eventos anteriores a la última semana no entran**:
+el RPC público ya no los tiene, y el relayer no los busca en otra parte.
+
+### Huecos
+
+Un hueco es un tramo de ledgers de una fuente en el que el índice puede no tenerlo todo. Se anota en
+la misma transacción que la página que lo descubre, y `GET /v1/events` lo reporta con
+`complete: false`.
+
+| `reason` | Cuándo | Qué tramo |
+|---|---|---|
+| `retention` | Lo que tocaba leer ya no lo conserva el RPC: el punto de partida configurado es más antiguo, o el relayer estuvo parado —o con el índice apagado, o sin poder llegar al RPC— más de lo que el RPC conserva (unos 7 días) | Desde el primer ledger sin leer hasta el anterior a aquel desde el que se reanudó |
+| `undecodable` | Un evento de la fuente no tiene la forma que esta versión espera | El ledger de ese evento |
+
+Para saber si algo ya no se conserva no se interpreta el mensaje de error del RPC: se le pregunta a
+`getHealth` qué rango de ledgers tiene, y se compara. Después de un hueco por retención la lectura
+se reanuda 120 ledgers más allá del más antiguo disponible —ese borde se mueve mientras se
+pregunta—, y esos 120 ledgers forman parte del hueco.
+
+Un evento que no se puede decodificar no detiene la lectura: se avisa en el log (el `id` del evento,
+su ledger y qué no cuadró; nunca su contenido), se anota el ledger y se sigue. Los demás eventos de
+ese ledger sí se guardan.
+
+**Los huecos no se borran ni se rellenan.** El RPC público ya no tiene esos eventos, y no hay un
+comando para traerlos de otra parte ni para dar un hueco por cerrado.
+
+### Cuando una fuente se detiene
+
+Hay cosas que el índice no acepta, porque seguir sería adivinar. Detienen a **esa** fuente —la otra
+sigue— y de la página no se escribe nada:
+
+| `code` en el log | Qué pasó |
+|---|---|
+| `EVENT_CONFLICT` | El RPC devolvió un evento con un `id` que ya está guardado, y con otro contenido |
+| `CURSOR_REGRESSED` | El cursor que devolvió queda por detrás de lo que ya estaba leído |
+| `CURSOR_FORMAT` | Un cursor, el que devolvió el RPC o el guardado, no tiene la forma esperada |
+| `EVENT_MALFORMED` | Un evento llegó sin su `id`, su ledger, su hora o su transacción, o no cuadran entre sí |
+| `RANGE_UNKNOWN` | `getHealth` no dijo qué rango de ledgers conserva el RPC |
+
+El relayer lo vuelve a intentar en cada pasada —si la causa era pasajera, sigue solo— y lo escribe
+en el log con nivel `error`: `índice de eventos: la fuente no avanza hasta que alguien lo revise`.
+La línea sale al primer fallo y después cada vez que la racha se duplica (2, 4, 8…), para no
+repetirla cada 10 s. Un fallo de red es un `warn` con esa misma cadencia: `no se pudo leer; se
+reintenta en la próxima pasada`.
+
+**Cómo se ve desde fuera:** `events.throughLedger` de
+[`/v1/health`](api.md#get-v1health-público-cache-10-s) deja de subir. Con el índice sano sube cada pocos
+segundos. Si se quedó quieto: mirar el log y correr [`npm run sonda`](../README.md#tests), que ejecuta el
+indexador contra la red sin tocar la base. Si el RPC cambió de formato, toca actualizar el relayer.
+
+### Lo que esto no hace
+
+- **No trae historia.** Empieza donde el RPC todavía conserva datos. Lo anterior al `startLedger`
+  de una fuente no está, y un hueco no se rellena.
+- **Confía en el RPC.** Da por leído un ledger que el RPC dice haber recorrido: si el RPC omitiera
+  un evento, el índice no lo sabría. Lo que sí detecta está en la tabla de arriba. Para comprobar un
+  dato, cada evento lleva el `txHash` con el que buscarlo en la cadena.
+- **Solo dos tipos de evento, y de los contratos v1:** `payment` y `execution`. Lo demás que emiten
+  los contratos no se indexa. Los eventos de los contratos v2 entran con la 0.5.0.
+- **Un despliegue a la vez.** Las fuentes son las del archivo de despliegue. Si cambia, las
+  anteriores quedan con `active: false`: lo guardado se sigue sirviendo, y lo que esos contratos
+  emitan después ya no se lee.
+- **No es una métrica.** Sirve eventos, no totales. Quien sume tiene que mirar `complete`, `gaps` y
+  el `startLedger` de cada fuente.
+- **Necesita un RPC que entienda el comodín `**`** en el filtro de temas de `getEvents`. El de
+  testnet (30.0.1) lo entiende, y la sonda lo comprueba en cada corrida con eventos reales.
+- **Sin CORS** en la 0.4.0.
+
+## Runbook: rotación de la clave del admin
+
+**Cuándo:** la clave con la que se firma por el admin se ha expuesto (o se sospecha), o toca
+cambiarla. **Qué cambia:** solo *quién firma*. La **cuenta admin no cambia** (`deployments.admin`,
+`GBLS7PL5…`): los contratos guardan esa `G…` como admin, así que no se tocan contratos,
+`deployments.json` ni la app. Se cambian los firmantes de la cuenta (operación clásica
+`set_options`) y el secret del relayer.
+
+El orden es lo que la hace segura: **primero** se añade la clave nueva y se comprueba que el
+relayer firma con ella; **solo después** se retira la vieja. En ningún momento la cuenta se queda
+sin un firmante válido. Con Stellar CLI (≥ 23):
+
+```bash
+NETWORK=testnet
+ADMIN=$(jq -r .admin config/deployments.testnet.json)   # la CUENTA admin → GBLS7PL5… (no cambia)
+ACTUAL=raiz-admin           # identidad que firma por la cuenta ANTES de rotar (el 2026-10-04, la maestra)
+NUEVO=raiz-admin-signer     # identidad nueva (en la siguiente rotación: ACTUAL=raiz-admin-signer y NUEVO=otro nombre)
+
+# (a) Generar la clave nueva. No hace falta fondearla: es un firmante, no una cuenta.
+stellar keys generate "$NUEVO"
+NUEVO_G=$(stellar keys address "$NUEVO")
+
+# (b) Añadirla como firmante de la cuenta admin, con peso 1. Firma la clave ACTUAL.
+stellar tx new set-options --source-account "$ADMIN" --sign-with-key "$ACTUAL" --network "$NETWORK" \
+  --signer "$NUEVO_G" --signer-weight 1
+
+# (c) Desplegar el relayer con RELAYER_ADMIN_SECRET = la clave nueva y comprobar que firma.
+#     El secret entra por stdin (no queda en la línea de comandos); Fly reinicia la máquina.
+#     OJO si aún corre una versión < 0.2.0: despliega ANTES la 0.2.0 (ver notas).
+printf 'RELAYER_ADMIN_SECRET=%s\n' "$(stellar keys show "$NUEVO")" | fly secrets import -a raiz-relayer
+curl -s https://raiz-relayer.fly.dev/v1/health | jq '{version, admin, signer, signerAuthorized}'
+#   → admin = $ADMIN (igual que antes), signer = $NUEVO_G, signerAuthorized = true
+#     (si `signer` aún es el anterior, la máquina no ha terminado de reiniciar: repite el curl)
+#   + un faucet REAL (POST /v1/faucet a una G… con trustline): el txHash debe aplicarse.
+
+# (d) SOLO ENTONCES retirar la clave vieja. La transacción la firma la clave NUEVA: si no
+#     pudiera firmar por la cuenta, falla y nada cambia; así es imposible bloquear la cuenta.
+#     · La vieja es la clave MAESTRA (caso del 2026-10-04): peso 0 y umbrales 1/1/1.
+stellar tx new set-options --source-account "$ADMIN" --sign-with-key "$NUEVO" --network "$NETWORK" \
+  --master-weight 0 --low-threshold 1 --med-threshold 1 --high-threshold 1
+#     · La vieja es OTRO firmante (rotaciones posteriores; la maestra ya está en 0): quitarlo.
+#       stellar tx new set-options --source-account "$ADMIN" --sign-with-key "$NUEVO" --network "$NETWORK" \
+#         --signer "$(stellar keys address "$ACTUAL")" --signer-weight 0
+
+# (e) Verificar en Horizon los firmantes y los umbrales, y que el relayer sigue autorizado.
+curl -s "https://horizon-testnet.stellar.org/accounts/$ADMIN" | jq '{thresholds, signers}'
+curl -s https://raiz-relayer.fly.dev/v1/health | jq '{signer, signerAuthorized}'   # true (cache 10 s)
+```
+
+Resultado esperado de (e) tras la rotación del 2026-10-04 (Horizon lista la clave maestra aunque
+tenga peso 0):
+
+```jsonc
+{ "thresholds": { "low_threshold": 1, "med_threshold": 1, "high_threshold": 1 },
+  "signers": [ { "weight": 1, "key": "GB42NCO6…", "type": "ed25519_public_key" },     // firmante del relayer
+               { "weight": 0, "key": "GBLS7PL5…", "type": "ed25519_public_key" } ] }  // maestra, deshabilitada
+```
+
+Lo que se ejecutó ese día, con horas y hashes:
+[`docs/evidencia/rotacion_clave_2026-10-04.md`](evidencia/rotacion_clave_2026-10-04.md).
+
+Notas:
+
+- **(b) siempre con `--source-account "$ADMIN"`.** La transacción sale de la *cuenta* y la firma la
+  identidad actual. Solo cuando esa identidad es la clave maestra (como el 2026-10-04) vale el
+  atajo `--source-account "$ACTUAL"`, porque su dirección *es* la cuenta. Con un firmante, ese atajo
+  apuntaría a la dirección del firmante, que no es la cuenta admin.
+- **(c) partiendo de un relayer 0.1.0:** esa versión exigía que el secret derivara a
+  `deployments.admin` y **no arranca** con la clave de un firmante, así que no cambies el secret con
+  ella en marcha. Deja el secret preparado sin reiniciar (`… | fly secrets import --stage -a raiz-relayer`)
+  y despliega la 0.2.0 (`fly deploy --ha=false`), que arranca ya con la clave nueva: así se hizo el
+  2026-10-04. Con una 0.2.0 o posterior ya en marcha basta el cambio de secret de arriba.
+- **Si (c) falla** (`signerAuthorized` no es `true`, o la máquina no arranca: `fly logs` trae una
+  línea `fatal` con la cuenta, el firmante y el motivo), vuelve a poner el secret anterior: hasta
+  (d) la clave vieja sigue siendo válida y no se ha perdido nada.
+- **Pesos y umbrales en (d):** el firmante nuevo debe pesar al menos tanto como el umbral más alto
+  que fijes (aquí 1 ≥ 1/1/1). Un umbral por encima del peso total de los firmantes sí bloquearía la
+  cuenta, y eso ya no lo impide firmar con la clave nueva.
+- **Si se hace (d) sin (c)** (el relayer sigue con la clave vieja): los POST responden
+  `502 UNAUTHORIZED_ADMIN` y `/v1/health` pasa a `signerAuthorized: false`. Se arregla con (c).
+- **Fuera de este repo:** todo lo que firmaba con la identidad vieja deja de valer. En el monorepo,
+  los comandos con `--source raiz-admin` pasan a
+  `--source-account "$ADMIN" --sign-with-key raiz-admin-signer`.
+- El secret viejo se da por quemado: bórralo de donde estuviera (`fly secrets`, `.env`, gestores) y
+  no lo reutilices.
+
+## Runbook: restaurar y extender el TTL de la demo
+
+El estado de los contratos caduca: cada entrada (la instancia de un contrato, su Wasm, un comercio,
+una propuesta) tiene un TTL en ledgers y, al agotarse, se archiva. Los contratos v1 no extienden su
+propio TTL, así que hay que hacerlo desde fuera. No requiere la clave del admin: `RestoreFootprint`
+y `ExtendFootprintTTL` los puede enviar cualquier cuenta.
+
+**Síntomas.** El workflow `sonda` marca `ttl.contratos` (aviso por debajo de 14 días; el job diario
+falla por debajo de 7) o `ttl.restauracion` declara entradas por restaurar. En la app, una pantalla
+que solo lee pide firmante: una simulación sobre algo archivado deja de ser de solo lectura. El
+primer pago tras el archivado paga además la restauración.
+
+**Remedio.** Actions → `ttl-demo` → *Run workflow*. Sin marcar "aplicar" muestra el plan: qué claves
+encontró, cuáles están archivadas y cuánto le queda a cada una. Marcándolo, crea una cuenta
+desechable, la fondea con friendbot, restaura lo archivado y extiende todo hasta el objetivo (45
+días por defecto; el máximo de la red son 180). En local es lo mismo:
+
+```bash
+npm run ttl:demo                        # plan, no envía nada
+npm run ttl:demo -- --apply --dias 45   # restaura y extiende
+```
+
+Las claves no salen de una lista fija: el script simula las lecturas reales de los contratos
+(territorios, comercios, propuestas, ejecuciones, premios, posiciones) y cuida las que esas
+simulaciones declaran en su huella, más la instancia y el Wasm de cada contrato y los contadores
+que solo tocan las escrituras. No enumera las entradas por persona (credencial, voto, puntos): son
+pequeñas y se restauran solas cuando su dueña las usa. Es todo o nada: si falla una lectura no
+envía nada, al terminar relee todo y sale con código 1 si algo quedó por debajo del objetivo, y
+repetirlo no rehace lo ya hecho.
+
+**Cuánto cuesta** (testnet, 8 de diciembre de 2026, [evidencia](evidencia/ttl_demo_2026-12-08.md)):
+restaurar 60 entradas y extender 82 a 45 días, 70,78 XLM. Casi todo es el Wasm de los cinco
+contratos (72,5 KB): mantenerlo vivo cuesta del orden de 1,5 XLM al día.
+
+## Runbook: re-fondear el faucet
+
+**Síntoma:** `POST /v1/faucet` responde `503 FAUCET_EMPTY`, o `GET /v1/health` muestra
+`faucet.enabled = false` / `adminUsdcStroops` bajo. El admin (`GBLS7PL5Y65DHQIPMJO6HVQLX4FXEEHQDWHGSBUTGT4V6ZV2IOACYC2P`)
+se ha quedado sin USDC de Blend (issuer `GATALTGTWIOT6BUDBCZM3Q4OQ4BO2COLOAZ7IYSKPLC2PMSOPPGF5V56`,
+SAC `CAQCFVLOBK5GIULPNZRGATJJMIZL5BSP7X5YJVMGCPTUEPFM4AVSRCJU`). El admin **no puede acuñarlo**: hay
+que pedirlo al faucet público de Blend (~1 000 USDC por cuenta), que devuelve un XDR ya construido
+que se firma con la clave de la cuenta y se envía.
+
+**El faucet de Blend sirve UNA sola vez por cuenta** (verificado el 2026-08-27: para el admin, que ya
+reclamó, devuelve un envelope sin operaciones que el CLI rechaza con "failed to decode XDR"). Por eso
+el procedimiento es: identidad donante nueva → faucet → pago clásico de 1 000 USDC al admin.
+Con Stellar CLI (≥ 23); no hace falta ninguna clave del admin (el donante firma lo suyo):
+
+```bash
+NETWORK=testnet
+ADMIN=$(jq -r .admin config/deployments.testnet.json)   # la CUENTA admin → GBLS7PL5…
+USDC_ISSUER=GATALTGTWIOT6BUDBCZM3Q4OQ4BO2COLOAZ7IYSKPLC2PMSOPPGF5V56
+DONOR=raiz-faucet-donor-$(date +%s)               # identidad temporal, una por re-fondeo
+
+# 1. Donante nuevo con XLM (friendbot)
+stellar keys generate "$DONOR" --fund --network "$NETWORK"
+DONOR_ADDR=$(stellar keys address "$DONOR")
+
+# 2. Reclamar el faucet de Blend con el donante (trustlines + ~1 000 USDC)
+XDR=$(curl -s "https://ewqw4hx7oa.execute-api.us-east-1.amazonaws.com/getAssets?userId=$DONOR_ADDR" | tr -d '"')
+[[ "$XDR" == AAAA* && ${#XDR} -gt 500 ]] || { echo "faucet: respuesta inesperada (${#XDR} chars)"; exit 1; }
+printf '%s' "$XDR" | stellar tx sign --sign-with-key "$DONOR" --network "$NETWORK"     | stellar tx send --network "$NETWORK"
+
+# 3. Pagar los 1 000 USDC al admin (monto en stroops: 1 000 × 10^7)
+stellar tx new payment --source "$DONOR" --network "$NETWORK"     --destination "$ADMIN" --asset "USDC:$USDC_ISSUER" --amount 10000000000
+```
+
+Repite con otro donante si hace falta más (objetivo: ≥ 1 000 USDC ≈ 50 faucets de 20). La
+respuesta del faucet puede tardar o fallar por rate-limit: reintenta pasados unos segundos.
+
+Verificación:
+
+```bash
+curl -s "https://horizon-testnet.stellar.org/accounts/$ADMIN" \
+  | jq '.balances[] | select(.asset_code=="USDC" and .asset_issuer=="GATALTGTWIOT6BUDBCZM3Q4OQ4BO2COLOAZ7IYSKPLC2PMSOPPGF5V56") | .balance'
+curl -s https://raiz-relayer.fly.dev/v1/health | jq .faucet     # enabled=true, adminUsdcStroops actualizado (cache 10 s)
+```
+
+Si el admin también anda corto de XLM (fees), `curl -s "https://friendbot.stellar.org/?addr=$ADMIN"`
+(friendbot) o cualquier faucet de XLM de testnet.
+
+## Runbook: una tarea en revisión
+
+**Síntoma.** `GET /v1/health` muestra `jobs.needsReview` mayor que cero. En el log hay una línea
+`error`, `recuperación: no se pudo determinar si la transacción se aplicó…`, con el `txHash` y el
+`jobId`. Quien reintenta con la key de esa operación recibe `503 TX_OUTCOME_UNKNOWN`.
+
+**Qué significa.** El relayer firmó y envió un sobre y dejó de poder preguntar por él (estuvo
+caído, o el RPC no respondía). Cuando volvió, ni el RPC ni Horizon conservaban ese hash, y la
+secuencia de la cuenta admin ya había avanzado. Pudo aplicarse o no. El relayer **no adivina**: esa
+operación no se repite sola y su key sigue ocupada. El resto del servicio funciona con normalidad.
+
+```bash
+# 1. Ver la tarea: su número, el hash del sobre y su número de secuencia.
+node dist/cli.js jobs list --state needs_review
+#   #41  needs_review  faucet  2026-12-09T15:04:05.000Z  TX_OUTCOME_UNKNOWN
+#       sobre 1: unknown  3f9c…e21a  secuencia 18749219012345
+
+# 2. Comprobar el hash en un explorador que conserve más historia que el RPC.
+#    · Aparece y fue exitosa        → se aplicó. Anota su ledger.
+#    · Aparece como fallida         → no tuvo efecto (solo pagó la comisión).
+#    · No aparece                   → mira el historial de la cuenta admin: si la transacción con
+#                                     ese número de secuencia es otra, o el historial se lo salta,
+#                                     el sobre no se aplicó y ya no puede hacerlo.
+
+# 3. Cerrar la tarea. Se puede hacer con el relayer encendido.
+node dist/cli.js jobs settle 41 --applied --ledger 4365500   # se aplicó
+node dist/cli.js jobs settle 41 --not-applied                # no se aplicó, o se aplicó con fallo
+```
+
+Con `--applied`, quien reintente con la key recibe el `200` con ese hash y ese ledger, durante 24 h.
+Con `--not-applied`, la key queda libre y la operación se puede pedir de nuevo.
+
+Si la tarea era el canje de una invitación (`redeem-invite`), cerrarla cierra también la
+invitación, en la misma transacción: con `--applied` queda canjeada con ese hash; con
+`--not-applied` vuelve a quedar libre (o revocada, si la revocaron mientras tanto). Mientras la
+tarea siga en revisión la invitación sigue reservada y nadie más puede usarla. El cierre queda en
+la [auditoría](#auditoría) como `job.settled`.
+
+**Si no puedes comprobarlo, no la cierres.** Mientras siga en revisión la operación no se repite;
+cerrarla como «no aplicada» sin saberlo es lo único que puede acabar en una doble ejecución.

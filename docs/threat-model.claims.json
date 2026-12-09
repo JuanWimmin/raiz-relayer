@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "document": "docs/threat-model.md",
+  "claims": [
+    { "id": "TM-INV-01", "group": "invitaciones", "claim": "Un código ya canjeado se rechaza y hubo una sola emisión" },
+    { "id": "TM-INV-02", "group": "invitaciones", "claim": "Un código revocado se rechaza" },
+    { "id": "TM-INV-03", "group": "invitaciones", "claim": "Un código vencido se rechaza" },
+    { "id": "TM-INV-04", "group": "invitaciones", "claim": "Un código mal formado se rechaza sin consultar la base" },
+    { "id": "TM-INV-05", "group": "invitaciones", "claim": "Un código bien formado pero inexistente se rechaza" },
+    { "id": "TM-INV-06", "group": "invitaciones", "claim": "Canjes concurrentes del mismo código: exactamente una emisión" },
+    { "id": "TM-INV-07", "group": "invitaciones", "claim": "Tras N fallos desde una IP responde 429 con `Retry-After`; los canjes exitosos no gastan ese cupo" },
+    { "id": "TM-INV-08", "group": "invitaciones", "claim": "Emisión, revocación, canje, liberación y rechazo de un código existente dejan un evento encadenado; alterar una fila rompe la verificación; la tabla no admite `UPDATE` ni `DELETE`" },
+    { "id": "TM-INV-09", "group": "invitaciones", "claim": "Ningún código en texto plano en reposo: base, WAL, respaldo y logs" },
+    { "id": "TM-INV-10", "group": "invitaciones", "claim": "Los códigos emitidos con una llave retirada se rechazan" },
+    { "id": "TM-INV-11", "group": "invitaciones", "claim": "El endpoint anónimo ya no emite credenciales, con o sin llaves de operador configuradas" },
+    { "id": "TM-INV-12", "group": "invitaciones", "claim": "La API de emisión no recibe ni devuelve códigos, solo hashes" },
+    { "id": "TM-OP-01", "group": "operador", "claim": "Sin firma, con firma inválida o con llave desconocida: 401" },
+    { "id": "TM-OP-02", "group": "operador", "claim": "Un nonce repetido o un timestamp fuera de ventana se rechazan" },
+    { "id": "TM-OP-03", "group": "operador", "claim": "Una firma válida para otra audiencia, otra ruta u otro cuerpo se rechaza" },
+    { "id": "TM-OP-04", "group": "operador", "claim": "Una llave retirada no emite ni revoca, y no puede reactivarse por configuración" },
+    { "id": "TM-DUR-01", "group": "durabilidad", "claim": "Migración: de vacío a la última versión; repetirla no cambia nada; un checksum alterado se detecta; una base de versión anterior migra con sus filas" },
+    { "id": "TM-DUR-02", "group": "durabilidad", "claim": "Cupos, idempotencia, diario, invitaciones y cursor sobreviven a un reinicio, incluido un `SIGKILL` real del proceso" },
+    { "id": "TM-DUR-03", "group": "durabilidad", "claim": "Matriz de puntos de caída: como mucho una aplicación en cadena por tarea, y el reintento con la misma llave devuelve lo que pasó en la cadena" },
+    { "id": "TM-DUR-04", "group": "durabilidad", "claim": "Respaldo y restauración: la instantánea conocida verifica su checksum y deja las filas exactas esperadas" },
+    { "id": "TM-DUR-05", "group": "durabilidad", "claim": "Nunca se construye un segundo envelope mientras el primero pueda aplicarse; \"no aplicado\" solo se declara con prueba" },
+    { "id": "TM-LIM-01", "group": "límites", "claim": "El cliente no elige su clave de IP: en modo socket las cabeceras se ignoran; en modo cabecera solo valen desde un proxy confiable" },
+    { "id": "TM-LOG-01", "group": "privacidad", "claim": "Los logs no contienen IP en claro, nombres, coordenadas ni códigos" },
+    { "id": "TM-DB-01", "group": "privacidad", "claim": "La base no guarda IP en claro; sales y ventanas vencidas se purgan" },
+    { "id": "TM-EVT-01", "group": "eventos", "claim": "Cada evento del índice se guarda una sola vez, también tras un reinicio, un `SIGKILL` o una página repetida" },
+    { "id": "TM-EVT-02", "group": "eventos", "claim": "Lo que el índice no pudo leer consta como hueco, y la API no presenta como completo un tramo que lo tiene" },
+    { "id": "TM-EVT-03", "group": "eventos", "claim": "Los decodificadores solo aceptan la forma exacta de los eventos de v1; lo que no cuadra no se guarda y queda anotado" }
+  ]
+}

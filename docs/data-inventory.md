@@ -1,0 +1,142 @@
+# Inventario de datos de raiz-relayer
+
+> **Solo testnet, sin auditoría de seguridad, no apto para dinero real.**
+
+Qué datos pasan por el relayer 0.4.0, cuáles guarda, dónde, cuánto tiempo y quién puede verlos.
+Cubre el relayer: su base, sus logs y lo que manda a la cadena. Lo que guardan la app y los
+contratos por su cuenta no está aquí.
+
+## En corto
+
+- **No hay cuentas de usuario.** El relayer no pide ni guarda nombres de personas, correos,
+  teléfonos ni documentos.
+- **De quien llama** conoce dos cosas: su IP, que usa en memoria y no guarda (guarda un seudónimo
+  que cambia cada día), y la dirección de Stellar que viene en la petición, que es pública.
+- **De un código de invitación** guarda su hash, nunca el código.
+- **De un pago** que indexa no guarda quién pagó; guarda el hash de la transacción, que es pública.
+- **Lo que el relayer manda a la cadena es público y no se borra:** el nombre, la categoría y las
+  coordenadas de un comercio, y que una dirección es residente de un territorio. Eso no depende de
+  este servicio ni de lo que conserve su base.
+
+## Lo que entra en una petición
+
+| Ruta | Qué manda el cliente | Qué queda en el relayer | Qué va a la cadena |
+|---|---|---|---|
+| `POST /v1/faucet` | una dirección | la dirección, en la tarea y en su cupo | un pago de USDC a esa dirección |
+| `POST /v1/register-merchant` | dirección, barrio, nombre, categoría y coordenadas del comercio | todo eso, en la tarea y en su sobre firmado, hasta que la tarea se borra | todo eso, en el contrato Pool: público |
+| `POST /v1/invites/redeem` | un código y una dirección | el hash del código (ya estaba), la dirección, el territorio y la transacción; **no** el código | la credencial de residente de esa dirección en ese territorio: pública |
+| `POST /v1/vault/deposit` y `POST /v1/vault/redeem` | un barrio y un monto, o las participaciones que se rescatan | eso mismo, en la tarea | el movimiento del fondo de ese barrio |
+| `/v1/operator/*` | hashes de códigos, un territorio, un vencimiento; la firma del operador | las invitaciones y el evento de auditoría, con el id de la llave que firmó | nada |
+| Cualquiera | la IP de la conexión y la cabecera `idempotency-key`, si la manda | el seudónimo del día de la IP; la `idempotency-key`, en la tarea | nada |
+
+La `idempotency-key` la elige el cliente y se guarda tal cual mientras dure la tarea: no conviene
+poner en ella nada que identifique a una persona.
+
+## Lo que queda en la base
+
+La base es un archivo de SQLite en el volumen del relayer, sin cifrar. La ve quien tiene acceso a
+esa máquina o a un respaldo.
+
+| Tabla | Qué guarda | De personas | Cuánto dura |
+|---|---|---|---|
+| `quota_windows` | Un contador por cupo y por a quién se le cuenta | La dirección de Stellar (cupo del faucet por dirección) o el seudónimo del día de una IP. Los contadores globales y los de una llave del operador no llevan nada de nadie | Hasta que vence su ventana: diez minutos, una hora o el día UTC, más la hora que puede tardar la purga |
+| `daily_salts` | La sal con la que se calculan los seudónimos de cada día | Con ella se puede deshacer un seudónimo de ese día | Dos días: la de hoy y la de ayer |
+| `jobs` | Una fila por operación aceptada: el tipo, la entrada ya validada, la `idempotency-key`, el estado y el resultado | La dirección; en el registro de un comercio, su nombre, categoría y coordenadas; en un canje, el id de la invitación y la dirección, nunca el código | 24 h desde que la tarea termina (`IDEMPOTENCY_TTL_MS`). Las abiertas y las que están en revisión no se borran solas |
+| `job_attempts` | Cada sobre firmado, con su hash y su número de secuencia | Lo mismo que su tarea: el sobre lleva los argumentos de la operación | Se borra con su tarea |
+| `invites` | Por invitación: el hash del código, el territorio, el lote, la llave que la emitió, sus fechas y su estado; si se canjeó, la dirección, la transacción y el ledger | Que una dirección canjeó una invitación de un territorio (lo mismo que dice la cadena) | No se borra |
+| `operator_keys` | El id y la clave pública de cada llave del operador, y si está retirada | Nada: son claves públicas | No se borra |
+| `operator_nonces` | El nonce de cada petición del operador que se aceptó | Nada | Diez minutos |
+| `audit_events` | Altas y retiros de llaves del operador, emisiones, revocaciones, reservas, canjes, liberaciones, rechazos de códigos que existen, peticiones del operador rechazadas y cierres manuales de tareas, encadenados | El id de la llave que firmó; en un canje, la dirección y la transacción. De un rechazo, **no** la dirección que lo intentó. Nunca un código ni su hash | No se borra, y la tabla no admite `UPDATE` ni `DELETE` |
+| `event_sources`, `events`, `event_gaps` | Los eventos `payment` del Pool y `execution` del Treasury, tal como están en la red, y los tramos que no se pudieron leer | De un pago: el comercio, el monto, la propina, el territorio y el hash de la transacción, **sin la dirección de quien pagó** (en la red, esa transacción sí la dice). De una ejecución: la propuesta, el monto y el destinatario | No se borra |
+| `schema_migrations` | Qué migraciones se aplicaron, con su checksum | Nada | No se borra |
+
+Lo vencido lo borra una pasada de mantenimiento, al arrancar y después cada hora, haya tráfico o
+no. La base corre con `secure_delete`: lo borrado se sobrescribe con ceros dentro del archivo, y la
+misma pasada vacía el WAL.
+
+**Los respaldos conservan lo que había.** Una instantánea —las de `backup` y las automáticas
+`pre-migrate` y `pre-restore`— guarda todo lo anterior tal como estaba cuando se sacó, y nadie la
+purga. Quien quiera mantener esos plazos tiene que borrar las suyas.
+
+**Lo que no se borra** —invitaciones, auditoría e índice de eventos— es el registro de a quién se
+le emitió una credencial y con qué invitación, y una copia de eventos que ya son públicos. No hay
+un procedimiento para borrar la fila de una persona: la tabla de auditoría no lo admite, y la
+credencial seguiría en la cadena.
+
+## La IP del cliente
+
+El relayer usa la IP de quien llama para una sola cosa: repartir los cupos entre redes. No la guarda
+y no la escribe en ningún log.
+
+### Qué se guarda
+
+La clave de los cupos por IP, y lo que aparece en los logs en lugar de la IP, es un **seudónimo
+del día**:
+
+```
+HMAC-SHA-256(sal del día, IP normalizada), recortado a 22 caracteres (base64url)
+```
+
+La sal son 32 bytes aleatorios, una por día UTC, guardada en la base (`daily_salts`). Por eso el
+seudónimo de una IP no cambia con un reinicio, y sí cambia cada día.
+
+| Dato | Dónde está | Cuánto dura |
+|---|---|---|
+| IP en claro | en memoria | lo que tarda en calcularse el seudónimo de la petición |
+| Seudónimo | `quota_windows`, como clave del cupo por IP | hasta que vence su ventana: el día UTC, más la hora que puede tardar la purga |
+| Seudónimo | logs (`req.client`) | lo que conserve los logs quien opera el relayer |
+| Sal del día | `daily_salts` | dos días: se conservan la de hoy y la de ayer |
+
+Una pasada de mantenimiento borra lo vencido al arrancar y después cada hora, haya tráfico o no.
+Borrada la sal de un día, nadie —tampoco quien opera el relayer— puede comprobar a qué IP
+correspondía un seudónimo de ese día. La base corre con `secure_delete`, así que lo borrado se
+sobrescribe con ceros, y la misma pasada vacía el WAL; hay un test que busca los bytes de la sal en
+el archivo y en el WAL después de purgarla.
+
+### Qué se escribe en los logs
+
+| De… | Se escribe | Nunca |
+|---|---|---|
+| una petición (`req`) | método, **ruta registrada** (`/v1/faucet`; `null` en un 404) y seudónimo (`client`) | la IP, el puerto, `host`, la URL que mandó el cliente (ruta, parámetros y query), las cabeceras, el cuerpo |
+| una respuesta | código de estado y duración | el cuerpo |
+| un error (`err`) | tipo, mensaje, pila, código y causa | sus demás propiedades: el error de un cliente HTTP suele llevar colgada la petición entera |
+| una simulación fallida (`simError`, nivel `debug`) | el error del host (`HostError: Error(Auth, InvalidAction)`) y cuántos caracteres se omitieron | el resto del texto: trae el registro de eventos, y con él los argumentos de la llamada (el nombre y las coordenadas de un comercio, por ejemplo) |
+
+Las líneas del envío (`submit`, `send`, `poll`) llevan el nombre de la operación, el hash y el
+resultado, no sus argumentos. Un test registra un comercio de punta a punta con el log en `trace` y
+falla si en lo escrito aparece la IP, el nombre o una coordenada.
+
+### Lo que esto no es
+
+- **Es seudonimización, no anonimato.** Mientras existe la sal de un día —dos días— quien tenga la
+  base puede probar las 2^32 direcciones IPv4 y dar con la que produce un seudónimo. Lo que se gana
+  es otra cosa: un log o un respaldo filtrados no traen direcciones, y pasados dos días el vínculo
+  ya no se puede reconstruir.
+- **Los respaldos conservan lo que había.** Una instantánea (`backup`, y las automáticas
+  `pre-migrate` y `pre-restore`) guarda las sales y los seudónimos del momento en que se sacó, y
+  nadie las purga. Quien quiera mantener el plazo de dos días tiene que borrar las suyas.
+- **Con el relayer apagado no se purga nada.** Lo primero que hace al arrancar es ponerse al día.
+- **Borrar no es triturar.** Lo borrado se sobrescribe dentro del archivo de la base; los bloques
+  que el sistema de archivos ya había liberado (un WAL truncado, por ejemplo) quedan fuera de su
+  alcance.
+- **El proxy que está delante ve las IP.** Lo que registre la plataforma (Fly, un balanceador) no
+  lo decide el relayer.
+- **El mensaje de un error inesperado se escribe tal cual.** Si una librería mete en su mensaje un
+  dato de la petición, ese dato sale en el log. Los errores que el relayer conoce no lo hacen.
+- **Las direcciones Stellar no son un dato oculto:** aparecen en algunas líneas (y son públicas en
+  la red).
+
+De dónde sale la IP —la conexión o una cabecera que escribe un proxy de confianza— es
+configuración: [Detrás de un proxy](deployment.md#detrás-de-un-proxy-de-dónde-sale-la-ip-del-cliente).
+
+## Lo que sale del relayer
+
+- **Hacia el RPC y Horizon de testnet:** las transacciones que firma y las consultas que hace
+  (cuentas, contratos, hashes). Esos servicios ven la IP del relayer, no la del cliente.
+- **En las respuestas:** `GET /v1/health` y `GET /v1/events` son públicos y no llevan datos de
+  quien llama. Las rutas del operador devuelven metadatos de las invitaciones —estado, lote,
+  vencimiento y, si se canjeó, la dirección y la transacción—, nunca códigos.
+- **En los logs:** lo que dice la tabla de arriba, a la salida estándar del proceso. Dónde acaban y
+  cuánto se conservan lo decide quien opera el relayer; con `compose.yaml`, en los archivos de log
+  de Docker de esa máquina, hasta 50 MB.
+- **A nadie más.** El relayer no manda telemetría ni usa otros servicios.

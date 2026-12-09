@@ -170,6 +170,8 @@ jobs:
           path: ${{ env.E2E_DIR }}/e1-redeem.json
           if-no-files-found: warn
           retention-days: 90
+          # Si se repite un job que falló, lo que subió antes se sustituye.
+          overwrite: true
 
       # El .env lleva la clave del firmante: se borra pase lo que pase.
       - name: Apagar y borrar

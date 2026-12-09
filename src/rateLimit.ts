@@ -6,7 +6,7 @@
  * Dos tipos de ventana, las dos FIJAS (no deslizantes):
  *  - `windowMs === DAY_MS` → ventana = día UTC. Todos los contadores "diarios"
  *    (los globales y los de cada IP) se reinician a las 00:00 UTC, que es lo
- *    que el runbook del README promete ("50 faucets al día").
+ *    que el runbook de docs/operations.md promete ("50 faucets al día").
  *  - cualquier otro `windowMs` → ventana fija que arranca en el PRIMER hit
  *    (p. ej. "1 faucet por address cada 10 minutos": el segundo intento
  *    espera hasta que pasen 10 min desde el primero).

@@ -2,7 +2,7 @@
 
 Registro de lo que se ejecutó en testnet al rotar la clave con la que se firma por la cuenta admin
 (`GBLS7PL5Y65DHQIPMJO6HVQLX4FXEEHQDWHGSBUTGT4V6ZV2IOACYC2P`). El procedimiento general está en el
-[runbook del README](../../README.md#runbook-rotación-de-la-clave-del-admin).
+[runbook](../operations.md#runbook-rotación-de-la-clave-del-admin).
 
 **Motivo.** La clave maestra de la cuenta admin iba embebida en el APK 0.1.0 de la app (junio de
 2026), que seguía siendo descargable. El redeploy de contratos del 31-jul reutilizó la misma cuenta,

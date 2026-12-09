@@ -8,7 +8,18 @@ import { join } from "node:path";
 import { Keypair } from "@stellar/stellar-sdk";
 import { describe, expect, it } from "vitest";
 import { Checklist } from "../../scripts/deploy/common.js";
-import { BOOT_TERRITORY, bootSettings, ciDeployments, expectedSchemaVersion, recordPhase, summaryMarkdown } from "../../scripts/deploy/boot.js";
+import {
+  BOOT_BACKUP_FILE,
+  BOOT_TERRITORY,
+  PHASES,
+  backupCommands,
+  bootSettings,
+  ciDeployments,
+  expectedSchemaVersion,
+  recordPhase,
+  restoreCommands,
+  summaryMarkdown,
+} from "../../scripts/deploy/boot.js";
 import { loadConfig } from "../../src/config.js";
 import { MIGRATIONS } from "../../src/db/migrations/index.js";
 import { tmpDir } from "../helpers/tmp.js";
@@ -104,5 +115,47 @@ describe("test de arranque: la evidencia", () => {
     expect(summary).toContain("- **FALLO** · /v1/health: firmante autorizado: signerAuthorized: null");
     expect(summary).toContain("- aviso · el índice anotó 1 huecos en una base nueva");
     expect(summary).toContain("**recheck**: no corrió");
+    expect(summary).toContain("**restore**: no corrió");
+    expect(PHASES).toEqual(["prepare", "check", "recheck", "restore"]);
+  });
+});
+
+describe("test de arranque: respaldar y restaurar", () => {
+  /** Los comandos de un bloque de código del documento, sin comentarios ni líneas vacías. */
+  function commandsAfter(doc: string, marker: string): string[] {
+    const from = doc.indexOf(marker);
+    expect(from, marker).toBeGreaterThanOrEqual(0);
+    const block = /```bash\n([\s\S]*?)\n```/.exec(doc.slice(from));
+    return (block?.[1] ?? "")
+      .split("\n")
+      .map((line) => line.replace(/\s+# .*$/, "").trimEnd())
+      .filter((line) => line !== "" && !line.startsWith("#"));
+  }
+
+  it("los comandos que corre son los de docs/deployment.md, línea por línea", () => {
+    const doc = readFileSync(new URL("../../docs/deployment.md", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+    const section = doc.slice(doc.indexOf("\n## Respaldo y restauración\n"));
+    const file = "respaldo-2026-12-11.snapshot";
+
+    expect(commandsAfter(section, "**Respaldar**")).toEqual(backupCommands(file));
+
+    const documented = commandsAfter(section, "**Restaurar**");
+    // La última línea del documento es mirar /v1/health: el test lo hace con más detalle.
+    expect(documented.at(-1)).toMatch(/^curl -s http:\/\/127\.0\.0\.1:8080\/v1\/health /);
+    expect(documented.slice(0, -1)).toEqual(restoreCommands(file));
+  });
+
+  it("el respaldo de la pasada lleva otro nombre, y los comandos lo usan en todas partes", () => {
+    expect(BOOT_BACKUP_FILE).toMatch(/^[a-z0-9.-]+\.snapshot$/);
+    const commands = [...backupCommands(BOOT_BACKUP_FILE), ...restoreCommands(BOOT_BACKUP_FILE)];
+    expect(commands.join("\n")).not.toContain("2026");
+    // Se para antes de restaurar y se arranca después; el archivo entra al volumen por el servicio `migrate`, que no recibe el .env.
+    expect(restoreCommands("x.snapshot")).toEqual([
+      "docker compose stop relayer",
+      "docker compose run --rm -T migrate sh -c 'cat > /data/x.snapshot' < x.snapshot",
+      "docker compose run --rm -T migrate sh -c 'cat > /data/x.snapshot.sha256' < x.snapshot.sha256",
+      "docker compose run --rm migrate node dist/cli.js restore /data/x.snapshot",
+      "docker compose up -d",
+    ]);
   });
 });

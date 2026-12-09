@@ -7,7 +7,9 @@
 # autorizado), que la base está en la versión de esquema de este commit, que el
 # cursor del índice de eventos avanza y que el contenedor corre con las
 # restricciones que declara compose.yaml. Después reinicia el contenedor y
-# comprueba que el estado sigue ahí. El detalle está en scripts/deploy/boot.ts.
+# comprueba que el estado sigue ahí. Por último respalda y restaura con los
+# comandos de docs/deployment.md, tal cual, y comprueba que la base vuelve a ser
+# la del respaldo. El detalle está en scripts/deploy/boot.ts.
 #
 # Como no usa secretos, corre también en forks y en los PR que llegan de ellos.
 name: compose-boot
@@ -91,6 +93,11 @@ jobs:
       - name: El estado sigue ahí
         run: npm run boot -- recheck
 
+      # Los comandos son los de docs/deployment.md § Respaldo y restauración:
+      # scripts/deploy/boot.ts los corre tal cual y un test comprueba que son los mismos.
+      - name: Respaldar y restaurar, como dice la documentación
+        run: npm run boot -- restore
+
       - name: Resumen
         if: always()
         run: npx tsx scripts/compose-boot.ts summary >> "$GITHUB_STEP_SUMMARY" || true
@@ -110,10 +117,12 @@ jobs:
           path: ${{ env.BOOT_DIR }}/compose-boot.json
           if-no-files-found: warn
           retention-days: 90
+          # Si se repite un job que falló, lo que subió antes se sustituye.
+          overwrite: true
 
       # La cuenta era de un solo uso; su clave se va con el runner. Se borra igual.
       - name: Apagar y borrar
         if: always()
         run: |
           docker compose down --volumes || true
-          rm -f .env "$BOOT_DIR/operator.key"
+          rm -f .env "$BOOT_DIR/operator.key" respaldo-compose-boot.snapshot respaldo-compose-boot.snapshot.sha256
