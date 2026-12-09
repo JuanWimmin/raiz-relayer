@@ -17,8 +17,9 @@
  *  - Nonces de las peticiones del operador: pasados diez minutos su petición ya
  *    no puede repetirse (la rechaza su fecha) y el nonce sobra.
  *
- * Lo que NO se purga: las invitaciones y la auditoría. Son el registro de a
- * quién se le emitió una credencial y con qué código.
+ * Lo que NO se purga: las invitaciones y la auditoría, que son el registro de
+ * a quién se le emitió una credencial y con qué código; y el índice de eventos,
+ * porque lo que se borrara de ahí ya no se podría volver a pedir al RPC.
  *
  * Borrar una fila no basta para que el dato deje de estar en disco. La base
  * corre con `secure_delete=ON` (SQLite sobrescribe con ceros lo que borra), y

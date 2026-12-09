@@ -18,7 +18,9 @@
  * `invites.audience` es lo que el operador firma en cada petición, y `audit` (el
  * número de eventos y el hash del último) es un punto de control: quien lo
  * guarde puede comprobar después con `raiz-relayer audit verify --checkpoint`
- * que la auditoría no se recortó ni se reescribió. Un fallo
+ * que la auditoría no se recortó ni se reescribió. `events` resume el índice
+ * de eventos (el detalle está en `GET /v1/events`): si `throughLedger` deja de
+ * subir, el índice no está leyendo. Un fallo
  * del servicio NO se cachea: el siguiente GET vuelve a probar. La ida al
  * upstream tiene un tope de `HEALTH_UPSTREAM_TIMEOUT_MS` para que el 503 con
  * envelope salga aunque RPC/Horizon se cuelguen sin cerrar el socket.
@@ -26,6 +28,8 @@
 import type { FastifyInstance } from "fastify";
 import type { RouteContext } from "../app.js";
 import { RelayerError, isRelayerError } from "../errors.js";
+import { eventSourcesFor } from "../events/sources.js";
+import { readThrough } from "../events/store.js";
 import { operatorAudience } from "../operator/auth.js";
 import { OPERATOR_PURPOSE_INVITES } from "../operator/keys.js";
 import { VERIFIED_PROTOCOL } from "../stellar/reads.js";
@@ -54,6 +58,8 @@ export function registerHealthRoute(app: FastifyInstance, ctx: RouteContext): vo
   const { config, service, limits, state } = ctx;
   let cached: { snapshot: HealthSnapshot; expiresAt: number } | undefined;
   let inflight: Promise<HealthSnapshot> | undefined;
+
+  const eventSources = eventSourcesFor(config.deployments);
 
   const contracts = {
     pool: config.contracts.pool,
@@ -153,6 +159,14 @@ export function registerHealthRoute(app: FastifyInstance, ctx: RouteContext): vo
       },
       /* Punto de control de la auditoría: cuántos eventos hay y el hash del último. */
       audit: state.audit.head(),
+      /* Índice de eventos. `throughLedger`: hasta qué ledger están leídas todas
+       * las fuentes (`null` si alguna no ha empezado). `gaps`: tramos en los que
+       * puede faltar algo; el detalle va en `GET /v1/events`. */
+      events: {
+        enabled: config.eventIndex.enabled,
+        throughLedger: readThrough(eventSources, state.events.sources()),
+        gaps: state.events.gapCount(),
+      },
       version: config.version,
       uptimeSeconds: Math.floor(process.uptime()),
     };

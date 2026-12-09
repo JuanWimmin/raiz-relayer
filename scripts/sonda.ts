@@ -20,7 +20,16 @@
  *      SONDA_RESIDENTE=<dirección que ya es residente>, también para ella
  *   7. las lecturas con las que la recuperación decide qué pasó con un sobre
  *      (src/journal/resolve.ts): los tests las fingen; aquí responde la red
- *   8. TTL de las instancias y del código de los contratos de deployments,
+ *   8. el índice de eventos: el indexador de producción (src/events) contra el
+ *      `getEvents` de la red, sobre una base en memoria. Lee desde lo más
+ *      antiguo que conserva el RPC hasta la punta, vuelve a preguntar en la
+ *      punta, y con un punto de partida anterior a la retención comprueba que
+ *      queda anotado el hueco. Como el Pool y el Treasury pueden no haber
+ *      emitido nada esta semana, lee además los `transfer` del SAC de USDC con
+ *      el mismo filtro: eventos de verdad, que tienen que pasar las
+ *      comprobaciones de cabecera y quedar anotados como no decodificables (no
+ *      son pagos). Los tests usan un RPC de mentira que imita lo que aquí se mide
+ *   9. TTL de las instancias y del código de los contratos de deployments,
  *      y qué tendría que restaurar (y cuánto costaría) una llamada real
  *
  * No firma ni envía nada. `loadConfig` exige una clave: se usa una ALEATORIA
@@ -28,7 +37,7 @@
  * health de la sonda dice `signerAuthorized: false` (esperado).
  *
  * Código de salida: 1 si falla cualquier comprobación (el relayer no podría
- * operar, o no se pudo leer el estado). El TTL del punto 8 se informa y, si a
+ * operar, o no se pudo leer el estado). El TTL del punto 9 se informa y, si a
  * alguna entrada le quedan menos de 14 días, se marca como aviso sin fallar;
  * con SONDA_TTL_MIN_DIAS > 0 sí falla por debajo de esos días (así el job
  * programado avisa ANTES de que el estado se archive).
@@ -38,7 +47,13 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { BASE_FEE, Contract, Keypair, TransactionBuilder, rpc as sdkRpc, scValToNative, xdr } from "@stellar/stellar-sdk";
 import { buildApp } from "../src/app.js";
 import { loadConfig, type Config } from "../src/config.js";
+import { migrate } from "../src/db/migrate.js";
+import { openMemoryDatabase } from "../src/db/open.js";
 import { RelayerError } from "../src/errors.js";
+import { parseCursor } from "../src/events/cursor.js";
+import { EventIndexer, START_MARGIN_LEDGERS, type SourceReport } from "../src/events/indexer.js";
+import { eventSourcesFor } from "../src/events/sources.js";
+import { EventStore } from "../src/events/store.js";
 import { RETENTION_MARGIN_SECONDS, historyCovers } from "../src/journal/resolve.js";
 import { createLogger } from "../src/logger.js";
 import { createClients } from "../src/stellar/client.js";
@@ -61,6 +76,8 @@ interface Check {
 }
 
 const checks: Check[] = [];
+/** Cuántos ledgers hacia atrás se leen los `transfer` del SAC de USDC (unas 3 h): suficientes para que haya alguno. */
+const CONTROL_WINDOW_LEDGERS = 2_000;
 const inActions = process.env.GITHUB_ACTIONS === "true";
 const ttlMinDays = Number(process.env.SONDA_TTL_MIN_DIAS ?? "0");
 
@@ -342,6 +359,181 @@ async function main(): Promise<void> {
       status: problems.length > 0 ? "fallo" : warnings.length > 0 ? "aviso" : "ok",
       detail: notes.length > 0 ? `${detail}\n${notes.join("\n")}` : detail,
       data: { status: got.status, retentionDays, skewSeconds, accountLedger: account.ledger, horizonTransaction: real ?? null },
+    };
+  });
+
+  await check("eventos.indice", "el indexador de eventos contra el getEvents de la red: hasta la punta, en la punta, con un hueco y con eventos reales", async () => {
+    const sources = eventSourcesFor(config.deployments);
+    const problems: string[] = [];
+    const warnings: string[] = [];
+    /**
+     * Lo que el indexador escribe en su log. Un `error` es algo que el índice no
+     * acepta (un cursor o un evento que no cuadran): aquí siempre es un problema.
+     * Un `warn` es un fallo que el indexador reintenta, o el aviso de un hueco o de
+     * un evento que no supo leer: cuenta según lo que se esté comprobando.
+     */
+    const recorder = () => {
+      const errors: string[] = [];
+      const warns: string[] = [];
+      let undecodable = 0;
+      const text = (fields: unknown, message?: string): string => {
+        const f = (typeof fields === "object" && fields !== null ? fields : {}) as { kind?: unknown; code?: unknown; err?: unknown };
+        return `${String(f.kind ?? "")} ${message ?? String(fields)}${f.code === undefined ? "" : ` [${String(f.code)}]`}${f.err === undefined ? "" : ` — ${describe(f.err)}`}`.trim();
+      };
+      return {
+        errors,
+        warns,
+        undecodable: (): number => undecodable,
+        logger: {
+          debug: (): void => undefined,
+          info: (): void => undefined,
+          warn: (fields: unknown, message?: string): void => {
+            if (typeof (fields as { eventId?: unknown } | null)?.eventId === "string") undecodable += 1;
+            else warns.push(text(fields, message));
+          },
+          error: (fields: unknown, message?: string): void => {
+            errors.push(text(fields, message));
+          },
+        },
+      };
+    };
+    const memoryStore = (): EventStore => {
+      const db = openMemoryDatabase();
+      migrate(db);
+      return new EventStore(db);
+    };
+    /**
+     * Pasadas hasta que ninguna fuente se queda a medias: una pasada tiene un tope
+     * de páginas. Un fallo se reintenta hasta tres veces, con espera, como el resto
+     * de la sonda: un parpadeo de la red pública no debe poner el job en rojo.
+     */
+    const run = async (indexer: EventIndexer): Promise<{ reports: SourceReport[]; pages: number; inserted: number }> => {
+      let reports: SourceReport[] = [];
+      let pages = 0;
+      let inserted = 0;
+      let failures = 0;
+      for (let pass = 0; pass < 8; pass += 1) {
+        reports = await indexer.tick();
+        pages += reports.reduce((sum, r) => sum + r.pages, 0);
+        inserted += reports.reduce((sum, r) => sum + r.inserted, 0);
+        if (reports.some((r) => r.outcome === "failed")) {
+          failures += 1;
+          if (failures >= 3) break;
+          await new Promise((resolve) => setTimeout(resolve, 2_500 * failures));
+        } else if (!reports.some((r) => r.outcome === "behind")) {
+          break;
+        }
+      }
+      return { reports, pages, inserted };
+    };
+    const outcomes = (reports: SourceReport[]): string => reports.map((r) => `${r.kind} ${r.outcome}`).join(", ");
+
+    // 1. Desde lo más antiguo que conserva el RPC (con margen) hasta la punta.
+    const range = await retrying(() => server.getHealth());
+    const store = memoryStore();
+    const main = recorder();
+    const indexer = new EventIndexer({ rpc: server, store, sources, logger: main.logger });
+    const first = await run(indexer);
+    if (first.reports.length !== sources.length || first.reports.some((r) => r.outcome !== "caught-up")) {
+      problems.push(`la primera lectura no llegó a la punta (${outcomes(first.reports)}): ${main.warns.join(" | ")}`);
+    }
+    for (const r of first.reports) {
+      if (r.outcome === "caught-up" && (r.lastLedger === null || r.lastLedger < range.latestLedger)) {
+        problems.push(`${r.kind}: leyó hasta ${String(r.lastLedger)} y la punta estaba en ${range.latestLedger}`);
+      }
+    }
+    const started = store.sources();
+    if (started.length !== sources.length) problems.push(`se esperaban ${sources.length} fuentes y hay ${started.length}`);
+    for (const s of started) {
+      // El cursor que devuelve el RPC cuando una página no se llena: el final del último ledger recorrido.
+      const position = s.cursor === null ? undefined : parseCursor(s.cursor);
+      if (position === undefined) problems.push(`${s.kind}: el cursor ${String(s.cursor)} no tiene la forma esperada`);
+      else if (!position.endOfLedger && first.inserted === 0) problems.push(`${s.kind}: sin eventos, el cursor ${String(s.cursor)} debería ser un final de ledger`);
+      if (s.startLedger < range.oldestLedger) problems.push(`${s.kind}: empezó en ${s.startLedger}, antes de lo que conserva el RPC (${range.oldestLedger})`);
+    }
+    if (store.gapCount() !== 0) problems.push(`la lectura dentro de lo que conserva el RPC anotó ${store.gapCount()} huecos: ${JSON.stringify(store.gaps(undefined, 3))}`);
+
+    // 2. En la punta: unos segundos después el mismo cursor sigue sirviendo, y no retrocede.
+    await new Promise((resolve) => setTimeout(resolve, 7_000));
+    const again = await run(indexer);
+    indexer.stop();
+    if (again.reports.some((r) => r.outcome !== "caught-up" && r.outcome !== "waiting")) {
+      problems.push(`la segunda lectura, en la punta, no terminó bien (${outcomes(again.reports)}): ${main.warns.join(" | ")}`);
+    }
+    for (const r of again.reports) {
+      const before = first.reports.find((f) => f.kind === r.kind)?.lastLedger ?? 0;
+      if (r.lastLedger !== null && r.lastLedger < before) problems.push(`${r.kind}: el cursor retrocedió de ${before} a ${r.lastLedger}`);
+    }
+    problems.push(...main.errors);
+
+    // 3. Un punto de partida que el RPC ya no conserva: tiene que quedar un hueco, y solo uno, con el rango que falta.
+    const gapStore = memoryStore();
+    const gapLog = recorder();
+    const [firstSource] = sources;
+    const gapIndexer = new EventIndexer({ rpc: server, store: gapStore, sources: firstSource === undefined ? [] : [firstSource], startLedger: 1, logger: gapLog.logger });
+    const withGap = await run(gapIndexer);
+    gapIndexer.stop();
+    const gaps = gapStore.gaps();
+    const gap = gaps[0];
+    if (withGap.reports[0]?.outcome !== "caught-up") {
+      problems.push(`con el punto de partida en el ledger 1 la lectura no llegó a la punta (${outcomes(withGap.reports)}): ${gapLog.warns.join(" | ")}`);
+    } else if (gaps.length !== 1 || gap === undefined || gap.reason !== "retention" || gap.fromLedger !== 1) {
+      problems.push(`con el punto de partida en el ledger 1 se esperaba un hueco por retención desde el 1 y hay ${JSON.stringify(gaps)}`);
+    } else if (gap.toLedger < range.oldestLedger - 1 || gap.toLedger > range.oldestLedger + START_MARGIN_LEDGERS + 100) {
+      problems.push(`el hueco llega hasta ${gap.toLedger}, lejos de lo más antiguo que conserva el RPC (${range.oldestLedger})`);
+    }
+    problems.push(...gapLog.errors);
+
+    // 4. Con eventos de verdad. Lo anterior puede pasar sin haber visto un solo evento: ni el Pool ni el
+    //    Treasury tienen por qué haber emitido algo esta semana. El SAC de USDC sí tiene movimiento, así que se
+    //    leen sus `transfer` con el mismo filtro, como si fueran pagos. Tienen que pasar las comprobaciones de
+    //    cabecera (id, ledger, hora, transacción) y, como no son pagos, quedar anotados sin detener la lectura.
+    //    Es un contrato ajeno: si el RPC no lo deja leer, es un aviso; si lo leído no cuadra, es un fallo.
+    const controlStore = memoryStore();
+    const controlLog = recorder();
+    const control = new EventIndexer({
+      rpc: server,
+      store: controlStore,
+      sources: [{ contractId: config.contracts.usdc_sac, kind: "payment", schemaVersion: 1, topic: "transfer" }],
+      startLedger: Math.max(range.oldestLedger + START_MARGIN_LEDGERS, range.latestLedger - CONTROL_WINDOW_LEDGERS),
+      logger: controlLog.logger,
+    });
+    const withEvents = await run(control);
+    control.stop();
+    const read = controlLog.undecodable();
+    const controlGaps = controlStore.gaps();
+    problems.push(...controlLog.errors.map((e) => `con los transfer del SAC de USDC: ${e}`));
+    if (withEvents.inserted !== 0) problems.push(`${withEvents.inserted} transfer del SAC de USDC se guardaron como si fueran pagos`);
+    if (controlGaps.some((g) => g.reason !== "undecodable")) {
+      problems.push(`con los transfer del SAC de USDC se esperaban solo huecos "undecodable" y hay ${JSON.stringify(controlGaps.slice(0, 3))}`);
+    }
+    if (read > 0 && controlStore.gapCount() === 0) problems.push("los transfer del SAC de USDC no dejaron ningún hueco anotado");
+    if (controlLog.errors.length === 0 && withEvents.reports[0]?.outcome !== "caught-up") {
+      warnings.push(`no se pudo comprobar con eventos reales: la lectura de los transfer del SAC de USDC no llegó a la punta (${outcomes(withEvents.reports)}): ${controlLog.warns.join(" | ")}`);
+    } else if (read === 0 && controlLog.errors.length === 0) {
+      warnings.push(`no se pudo comprobar con eventos reales: el SAC de USDC no emitió ningún transfer en los últimos ${CONTROL_WINDOW_LEDGERS} ledgers`);
+    }
+
+    const perSource = first.reports.map((r) => `${r.kind}: hasta el ledger ${String(r.lastLedger)}`).join(" · ");
+    const detail =
+      `${first.pages} páginas desde el ledger ${started[0]?.startLedger ?? "?"} (el RPC conserva ${range.oldestLedger}–${range.latestLedger}) · ${perSource}\n` +
+      `${first.inserted + again.inserted} eventos decodificados · ${store.gapCount()} huecos · en la punta, 7 s después: ${again.reports.map((r) => `${r.kind} ${r.outcome} (${String(r.lastLedger)})`).join(", ")}\n` +
+      `con el punto de partida en el ledger 1: ${gap === undefined ? "sin hueco" : `hueco ${gap.fromLedger}–${gap.toLedger} (${gap.reason})`}\n` +
+      `con eventos reales (transfer del SAC de USDC, mismo filtro): ${read} leídos y anotados como no decodificables en ${controlStore.gapCount()} ledgers; ninguno guardado como pago`;
+    const notes = [...problems, ...warnings];
+    return {
+      status: problems.length > 0 ? "fallo" : warnings.length > 0 ? "aviso" : "ok",
+      detail: notes.length > 0 ? `${detail}\n${notes.join("\n")}` : detail,
+      data: {
+        oldestLedger: range.oldestLedger,
+        latestLedger: range.latestLedger,
+        pages: first.pages,
+        events: first.inserted + again.inserted,
+        sources: store.sources().map((s) => ({ kind: s.kind, startLedger: s.startLedger, lastLedger: s.lastLedger, cursor: s.cursor })),
+        gap: gap ?? null,
+        realEvents: { read, ledgers: controlStore.gapCount() },
+        retried: main.warns.length + gapLog.warns.filter((w) => !w.includes("queda un hueco")).length + controlLog.warns.length,
+      },
     };
   });
 

@@ -207,7 +207,7 @@ describe("GET /v1/health", () => {
     }
   });
 
-  it("conserva TODOS los campos que parsea la app (RelayerHealth); `signer`, `signerAuthorized`, `protocolVerified`, `jobs`, `invites` y `audit` solo se añaden", async () => {
+  it("conserva TODOS los campos que parsea la app (RelayerHealth); `signer`, `signerAuthorized`, `protocolVerified`, `jobs`, `invites`, `audit` y `events` solo se añaden", async () => {
     const { app } = await makeApp();
     const body = (await app.inject({ method: "GET", url: "/v1/health" })).json();
     expect(Object.keys(body).sort()).toEqual(
@@ -232,6 +232,7 @@ describe("GET /v1/health", () => {
         "jobs",
         "invites",
         "audit",
+        "events",
       ].sort(),
     );
     // `version` sale del package.json (no hay otra fuente que se pueda desfasar).

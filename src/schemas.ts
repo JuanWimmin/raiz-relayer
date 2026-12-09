@@ -8,6 +8,9 @@
 import { StrKey } from "@stellar/stellar-sdk";
 import { z } from "zod";
 import { RelayerError } from "./errors.js";
+import { isEventId } from "./events/cursor.js";
+import { EVENT_KINDS } from "./events/sources.js";
+import { EVENT_LIST_MAX } from "./events/store.js";
 import { INVITE_BATCH_MAX, INVITE_LIST_MAX } from "./invites/store.js";
 import { OPERATOR_KEY_ID_RE } from "./operator/keys.js";
 import { MERCHANT_CATEGORIES } from "./types.js";
@@ -107,6 +110,16 @@ export const listInvitesQuery = z.strictObject({
   limit: z.coerce.number().int().min(1).max(INVITE_LIST_MAX).optional(),
 });
 export type ListInvitesQuery = z.infer<typeof listInvitesQuery>;
+
+/** `GET /v1/events`. Estricto: un parámetro que no esté aquí se rechaza. */
+export const listEventsQuery = z.strictObject({
+  kind: z.enum(EVENT_KINDS).optional(),
+  territoryId: hex64.transform((s) => s.toLowerCase()).optional(),
+  /** El `id` del último evento que ya se tiene: devuelve los posteriores. */
+  after: z.string().refine(isEventId, "debe ser el id de un evento").optional(),
+  limit: z.coerce.number().int().min(1).max(EVENT_LIST_MAX).optional(),
+});
+export type ListEventsQuery = z.infer<typeof listEventsQuery>;
 
 export const faucetBody = z.object({
   address: strkey,

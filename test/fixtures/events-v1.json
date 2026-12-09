@@ -1,0 +1,75 @@
+{
+  "descripcion": "Eventos reales de los contratos v1 en testnet, para probar los decodificadores (src/events/decode.ts). Cada uno salio del meta de su transaccion: el RPC ya no conserva esos ledgers. `topic` y `value` van en XDR base64, como los entrega getEvents; `expected` es lo que el indice guarda de cada uno.",
+  "network": "testnet",
+  "events": [
+    {
+      "name": "pago: 0,75 USDC con 2 % de propina (2026-10-26)",
+      "kind": "payment",
+      "schemaVersion": 1,
+      "txHash": "41619717f2b636ba861023fc70923e711c776c7151c73d43f95876816c5ce559",
+      "ledger": 5393540,
+      "closedAt": 1792991287,
+      "eventIndex": 3,
+      "contractId": "CD775D33SPEO3BTAZIEQTQGN6HERTR5YNEQOZWWKXLDKLJ2B34LCKBE2",
+      "topic": [
+        "AAAADwAAAAdwYXltZW50AA==",
+        "AAAADQAAACDORxIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=="
+      ],
+      "value": "AAAAEAAAAAEAAAAEAAAAEgAAAAAAAAAA1mwN3L49gXptk/JF4I/+4OXyVHVfRiXnwL9pzjBrowQAAAASAAAAAAAAAAA+IeRwTVVIGZjuRTw4Q3XRYg4vJ3ADHMnLg8gz1mUqTgAAAAoAAAAAAAAAAAAAAAAAcnDgAAAACgAAAAAAAAAAAAAAAAACSfA=",
+      "expected": {
+        "territoryId": "ce47120000000000000000000000000000000000000000000000000000000001",
+        "payload": {
+          "merchant": "GA7CDZDQJVKUQGMY5ZCTYOCDOXIWEDRPE5YAGHGJZOB4QM6WMUVE4TSN",
+          "amount": "7500000",
+          "tip": "150000"
+        }
+      }
+    },
+    {
+      "name": "ejecución: propuesta 8, 0,05 USDC (2026-10-04)",
+      "kind": "execution",
+      "schemaVersion": 1,
+      "txHash": "811f6d080a8110fc67c82583c34dcd8b756f8d3f860661d137e9a9069228ba3b",
+      "ledger": 5023532,
+      "closedAt": 1791141247,
+      "eventIndex": 2,
+      "contractId": "CACZWU3BXMCHI23CFN2GTPWCGSQKABMYF7EOMA2J63RMGAEZVXDFPATB",
+      "topic": [
+        "AAAADwAAAAlleGVjdXRpb24AAAA=",
+        "AAAADQAAACDAV6kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACg=="
+      ],
+      "value": "AAAAEAAAAAEAAAADAAAABQAAAAAAAAAIAAAACgAAAAAAAAAAAAAAAAAHoSAAAAASAAAAAAAAAADcEWlF7mX+GYZhb8VOrREWGnzatIjoYHJmBoKX9cHgJQ==",
+      "expected": {
+        "territoryId": "c057a9000000000000000000000000000000000000000000000000000000000a",
+        "payload": {
+          "proposalId": "8",
+          "amount": "500000",
+          "recipient": "GDOBC2KF5ZS74GMGMFX4KTVNCELBU7G2WSEOQYDSMYDIFF7VYHQCKLXM"
+        }
+      }
+    },
+    {
+      "name": "ejecución: propuesta 1, 0,15 USDC (2026-09-06)",
+      "kind": "execution",
+      "schemaVersion": 1,
+      "txHash": "91c1c35c0a796970bbb5bf59da1c79d23339969eb0325c3d00206219cf04596d",
+      "ledger": 4537950,
+      "closedAt": 1788713337,
+      "eventIndex": 2,
+      "contractId": "CACZWU3BXMCHI23CFN2GTPWCGSQKABMYF7EOMA2J63RMGAEZVXDFPATB",
+      "topic": [
+        "AAAADwAAAAlleGVjdXRpb24AAAA=",
+        "AAAADQAAACC7oX4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAg=="
+      ],
+      "value": "AAAAEAAAAAEAAAADAAAABQAAAAAAAAABAAAACgAAAAAAAAAAAAAAAAAW42AAAAASAAAAAAAAAADsKjp5AFUxefiuKV181AupL/1VrqyWvcmpAx1K6WfAIg==",
+      "expected": {
+        "territoryId": "bba17e0000000000000000000000000000000000000000000000000000000002",
+        "payload": {
+          "proposalId": "1",
+          "amount": "1500000",
+          "recipient": "GDWCUOTZABKTC6PYVYUV27GUBOUS77KVV2WJNPOJVEBR2SXJM7ACFJTN"
+        }
+      }
+    }
+  ]
+}

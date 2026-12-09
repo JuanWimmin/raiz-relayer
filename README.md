@@ -43,7 +43,7 @@ firmante (`GB42NCO6…`): la maestra —la que viajó en el APK 0.1.0— tiene p
 ## Arquitectura en 10 líneas
 
 1. **Node 24 + TypeScript ESM**, **Fastify 5**, **`@stellar/stellar-sdk` 17** (≥ 17.3 para el Protocolo 30; RPC + Horizon), zod, pino.
-2. **Público, salvo el operador**: `GET /v1/live`, `GET /v1/health` y los `POST` de la app no piden credenciales (desde la 0.3.0 no hay API key); el abuso se acota con los cupos del punto 4. Las rutas `/v1/operator/*` —emitir, consultar y revocar [invitaciones](#invitaciones)— van firmadas con una llave del operador, de la que el relayer solo tiene la parte pública.
+2. **Público, salvo el operador**: `GET /v1/live`, `GET /v1/health`, `GET /v1/events` y los `POST` de la app no piden credenciales (desde la 0.3.0 no hay API key); el abuso se acota con los cupos del punto 4. Las rutas `/v1/operator/*` —emitir, consultar y revocar [invitaciones](#invitaciones)— van firmadas con una llave del operador, de la que el relayer solo tiene la parte pública.
 3. Validación zod estricta de bodies (≤ 8 KB) → **preflights** (existencia de cuenta/contrato, trustline, `get_merchant`, balance del admin).
 4. **Cupos durables** (tabla `quota_windows` de SQLite): por IP y día en faucet, registro y vault; por IP y hora para los canjes de invitación rechazados; por address (faucet 1/10 min) y diarios UTC globales por endpoint; sobreviven a un reinicio. El limitador por IP y minuto (60/min) sigue en memoria. La IP [no se guarda ni se escribe en un log](#la-ip-del-cliente): la clave es su seudónimo del día.
 5. **Cola serializada** (`SerialQueue`): una transacción a la vez porque hay **una** cuenta admin = **un** sequence number.
@@ -63,7 +63,7 @@ operador).
 **Sin autenticación para la app:** ningún endpoint de la app pide credenciales (no hay API key).
 Las únicas rutas con credenciales son las del operador, `/v1/operator/*`: van
 [firmadas](#rutas-del-operador-firmadas) y sin una firma válida responden `401`.
-Todas las rutas —también `GET /v1/live`, `GET /v1/health`, las del operador y las inexistentes: un
+Todas las rutas —también `GET /v1/live`, `GET /v1/health`, `GET /v1/events`, las del operador y las inexistentes: un
 404 cuenta— están bajo el limitador por IP y minuto, y cada `POST` de la app tiene además sus
 [cupos](#límites-y-cupos).
 
@@ -175,6 +175,7 @@ Es lo que sondean el `[[http_service.checks]]` de `fly.toml` y el `HEALTHCHECK` 
       "vaultEndpoints": true, "queue": { "pending": 0 }, "jobs": { "inFlight": 0, "needsReview": 0 },
       "invites": { "enabled": true, "audience": "testnet:GBLS7PL5…", "rejected": { "malformed": 0, "unknown": 0 } },
       "audit": { "count": 42, "head": "<hex64>" },
+      "events": { "enabled": true, "throughLedger": 6155229, "gaps": 0 },
       "version": "0.3.1", "uptimeSeconds": 123 }
 503 { "ok": false, "error": { "code": "RPC_UNREACHABLE", "message": "…", "retryable": true,
                               "details": { "stage": "networkInfo", "reason": "network" } } }
@@ -229,6 +230,14 @@ normal es 0, o 1 durante unos segundos—, y `needsReview`, las que el relayer n
 **`needsReview` distinto de cero pide una persona** ([runbook](#runbook-una-tarea-en-revisión)). Se
 leen de la base en cada llamada, sin caché y sin red.
 
+`events` resume el [índice de eventos](#índice-de-eventos) (para quien opera; la app no usa este
+campo): `enabled` dice si este proceso lo está leyendo (`EVENT_INDEX_ENABLED`); `throughLedger`,
+hasta qué ledger están leídas todas las fuentes —`null` mientras alguna no haya leído nada—; y
+`gaps`, cuántos tramos hay anotados en los que puede faltar algo. Con el índice encendido,
+`throughLedger` sube cada pocos segundos: **si se queda quieto, el índice no está leyendo**
+([qué mirar](#cuando-una-fuente-se-detiene)). El detalle está en
+[`GET /v1/events`](#get-v1events-público-sin-red). Se lee de la base en cada llamada, sin caché.
+
 **Quién firma** (para quien opera; la app no usa estos campos): `admin` es la **cuenta** admin
 (`deployments.admin`: origen de las transacciones y dueña del USDC del faucet). `signer` es la
 clave pública con la que firma el relayer —la que deriva de `RELAYER_ADMIN_SECRET`: la maestra de
@@ -250,6 +259,84 @@ marcha. Una comprobación que falla no borra el último resultado verificado.
 | Quién la usa | Fly / Docker (proceso vivo) | La app (feature-flag) |
 | Toca la red | No | Sí (RPC + Horizon, cache 10 s, tope 8 s) |
 | 503 posible | Nunca | Sí, cuando cae Stellar |
+
+### `GET /v1/events` (público, sin red)
+
+Los pagos (`payment`, del Pool) y las ejecuciones de propuestas (`execution`, del Treasury) que el
+relayer tiene en su [índice de eventos](#índice-de-eventos). Son datos que ya están en la cadena:
+aquí salen decodificados, y siguen disponibles cuando el RPC, que conserva unos siete días, ya no
+los tiene. Responde desde la base, sin ir a la red, así que contesta también cuando Stellar no lo
+hace.
+
+```jsonc
+GET /v1/events?kind=payment&territoryId=ce4712…0001&limit=100
+
+200 { "ok": true,
+      "events": [
+        { "id": "00231650…-0000000003", "kind": "payment", "schemaVersion": 1, "contractId": "CD775D33…",
+          "ledger": 5393540, "closedAt": 1792991287, "txHash": "41619717…e559", "eventIndex": 3,
+          "territoryId": "ce4712…0001",
+          "payload": { "merchant": "GA7CDZDQ…", "amount": "7500000", "tip": "150000" } } ],
+      "nextAfter": null,
+      "throughLedger": 6155229, "complete": true,
+      "sources": [ { "kind": "payment", "contractId": "CD775D33…", "schemaVersion": 1, "active": true,
+                     "startLedger": 5380000, "lastLedger": 6155229, "updatedAt": 1796799796 } ],
+      "gaps": [], "gapCount": 0 }
+```
+
+| Parámetro | Valores | Qué hace |
+|---|---|---|
+| `kind` | `payment` o `execution` | Solo ese tipo. `sources`, `gaps`, `throughLedger` y `complete` pasan a hablar solo de sus fuentes |
+| `territoryId` | 64 caracteres hex | Solo los eventos de ese territorio (en v1, el barrio) |
+| `after` | el `id` de un evento | Solo los posteriores a ese, en el orden de la cadena |
+| `limit` | de 1 a 200 (por defecto, 100) | Cuántos eventos como mucho |
+
+Los cuatro son opcionales. Un parámetro que no esté en la tabla, o con otro formato, es un
+`400 VALIDATION_ERROR`.
+
+**De cada evento:** `id` es el que le da el RPC —19 dígitos con el ledger, la transacción y la
+operación, un guion y 10 dígitos con el número del evento— y ordena los eventos como la cadena.
+`closedAt` es el cierre de su ledger, en segundos Unix, y `eventIndex`, su posición entre los
+eventos de su transacción. `payload` depende del tipo:
+
+| `kind` | `payload` |
+|---|---|
+| `payment` | `merchant` (el comercio que cobró), `amount` y `tip` |
+| `execution` | `proposalId`, `amount` y `recipient` (quien recibió los fondos) |
+
+Los montos van en stroops y, como todos los enteros de 64 bits o más, en un string decimal: igual
+que en el resto de la API. **La dirección de quien pagó no está**: el evento de la cadena la trae y
+el relayer no la guarda ni la sirve ([qué guarda](#qué-guarda)).
+
+**Para leerlo todo y seguir al día:** pedir sin `after`; mientras `nextAfter` no sea `null`, repetir
+con `after=<nextAfter>`; y más tarde, para ver lo nuevo, repetir con `after` igual al `id` del
+último evento recibido. Así no se pierde ni se repite ninguno, porque solo se sirven eventos de
+ledgers hasta `throughLedger`, que es hasta donde están leídas **todas** las fuentes de la consulta.
+Lo que una fuente ya tenga de ledgers posteriores no sale hasta que las demás lleguen ahí, de modo
+que nunca aparece más tarde un evento con un `id` anterior a uno ya servido. `throughLedger` es
+`null` —y `events` viene vacío— mientras alguna fuente no haya leído nada.
+
+**¿Está todo?** `sources` dice desde qué ledger responde cada fuente (`startLedger`) y hasta cuál
+lleva leído (`lastLedger`). De antes de `startLedger` el índice no tiene nada, y no dice tenerlo.
+`complete: true` significa que entre el `startLedger` de cada fuente y `throughLedger` no consta que
+falte nada. Si falta, `complete` es `false` y `gaps` trae los tramos, con su motivo:
+
+```jsonc
+"complete": false, "gapCount": 1,
+"gaps": [ { "kind": "payment", "contractId": "CD775D33…", "fromLedger": 5380000, "toLedger": 6034357,
+            "reason": "retention", "detectedAt": 1796799796 } ]
+```
+
+`reason` es `retention` (el RPC ya no conservaba esos ledgers cuando el relayer fue a leerlos) o
+`undecodable` (en ese ledger hay un evento que esta versión no supo leer); el detalle está en
+[Huecos](#huecos). `gaps` trae como mucho 100, del ledger más antiguo al más reciente, y `gapCount`
+es el total. `active: false` en una fuente dice que es de un despliegue anterior: lo que tiene se
+sigue sirviendo, y ya no se lee. **Quien use estos datos para dar una cifra debe mirar `complete` y
+`sources` antes de presentarla como un total.**
+
+Público, como `/v1/health`, y solo bajo el limitador por IP y minuto. Sin caché: cada llamada lee
+la base. **Sin CORS en la 0.4.0**: una página de otro origen todavía no puede leerlo desde el
+navegador.
 
 ### `POST /v1/register-merchant` → `Pool.register_merchant(MerchantData)`
 
@@ -459,6 +546,9 @@ Opcionales (default entre paréntesis):
 | `HEALTH_CACHE_MS` | `10000` | Caché de `/v1/health` (la ida a RPC/Horizon se corta a los 8 s, fijo) |
 | `DATABASE_PATH` | `./data/relayer.db` | Archivo de la [base de datos](#base-de-datos-sqlite). En la imagen de contenedor, `/data/relayer.db`. Debe estar en un sistema de archivos local |
 | `MIGRATE_ON_START` | `false` | `true` → si faltan migraciones, el servidor las aplica al arrancar en vez de negarse. Para plataformas donde no se puede correr un paso previo con el volumen montado |
+| `EVENT_INDEX_ENABLED` | `true` | `false` → este proceso no lee eventos de la red. `GET /v1/events` sigue sirviendo lo que ya está guardado. Si pasa apagado más de lo que conserva el RPC (unos 7 días), al encenderlo queda un [hueco](#huecos) |
+| `EVENT_INDEX_POLL_MS` | `10000` | Cada cuánto se le pregunta al RPC por eventos nuevos, contado desde que termina la pasada anterior. Mínimo, 1000 |
+| `EVENT_INDEX_START_LEDGER` | — | Desde qué ledger responde el [índice de eventos](#índice-de-eventos): por ejemplo, el del despliegue de los contratos. Solo vale para una fuente que todavía no existe en la base. Sin ella, una fuente nueva empieza en lo más antiguo que conserve el RPC. Ver [Desde dónde empieza](#desde-dónde-empieza) |
 | `CLIENT_IP_SOURCE` | `socket` | De dónde sale [la IP del cliente](#la-ip-del-cliente): `socket` (la dirección de la conexión; las cabeceras se ignoran) o `header` (una cabecera que escribe tu proxy). **Detrás de un proxy hay que poner `header`**: con `socket` todos los clientes comparten cupo |
 | `CLIENT_IP_HEADER` | — | Con `header`: la cabecera que escribe el proxy (en Fly, `fly-client-ip`). Obligatoria en ese modo |
 | `TRUSTED_PROXY_CIDRS` | — | Con `header`: bloques CIDR, separados por comas, desde los que se acepta la cabecera (en Fly, `172.16.0.0/12`). Obligatoria en ese modo. Desde cualquier otra dirección la cabecera se ignora |
@@ -495,7 +585,8 @@ reintentable.
 > al arrancar. Guarda los **cupos** (`quota_windows`), las sales del seudónimo de IP
 > (`daily_salts`), el **diario de tareas**, con la idempotencia (`jobs` y `job_attempts`), y, desde
 > la migración 0002, las **invitaciones** (`invites`), las llaves públicas del operador y los nonces
-> de sus peticiones (`operator_keys`, `operator_nonces`) y la **auditoría** (`audit_events`).
+> de sus peticiones (`operator_keys`, `operator_nonces`) y la **auditoría** (`audit_events`). Desde
+> la migración 0003, también el **índice de eventos** (`event_sources`, `events`, `event_gaps`).
 
 El relayer guarda su estado en un archivo de SQLite, con el módulo `node:sqlite` que trae Node 24:
 no hay addon nativo ni binario que se descargue al instalar. Ese módulo está en "release
@@ -860,6 +951,129 @@ publica `audit.count` y `audit.head`. Guárdalos de vez en cuando en otro sitio.
 
 ---
 
+## Índice de eventos
+
+El RPC público conserva unos siete días de eventos. Para que los pagos y las ejecuciones de
+propuestas se puedan seguir consultando después, el relayer los copia a su base a medida que
+ocurren y los sirve en [`GET /v1/events`](#get-v1events-público-sin-red).
+
+- **Fuentes.** Qué contrato emite qué sale del archivo de despliegue, no de la configuración: el
+  Pool, `payment`; el Treasury, `execution`. Cada fuente lleva la versión del formato de su evento
+  (hoy, 1) y avanza por su cuenta, con su cursor.
+- **Lectura.** Cada `EVENT_INDEX_POLL_MS` (10 s) el relayer le pide al RPC, con `getEvents`, lo que
+  hay después del cursor de cada fuente, página a página, hasta alcanzar la punta de la cadena. Solo
+  lee: no firma nada ni pasa por la cola de transacciones, y empieza cuando el relayer ya está
+  atendiendo, así que un RPC lento o caído no retrasa ni detiene nada más.
+- **Una sola vez.** Los eventos de una página, los huecos que se detectaron al pedirla y el cursor
+  nuevo se confirman en **una misma transacción** de la base. Si el proceso muere antes, de esa
+  página no queda nada y se vuelve a pedir con el cursor anterior; si muere después, está entera y
+  el cursor apunta a la siguiente. No hay un estado intermedio en el que un evento se pierda o quede
+  dos veces, y además el `id` del evento es la llave primaria. Si dos procesos comparten la base, el
+  segundo ve que el cursor ya no es el que usó, descarta su página y vuelve a leer.
+- **Sin adivinar.** Un evento se guarda solo si tiene exactamente la forma que su contrato y su
+  versión dicen. El que no la tiene no se guarda a medias: su ledger queda anotado como hueco.
+
+### Qué guarda
+
+| Tabla | Qué tiene | Cuánto dura |
+|---|---|---|
+| `event_sources` | una fila por contrato y tipo de evento: desde qué ledger responde, hasta cuál lleva leído y su cursor | siempre |
+| `events` | de cada evento: su `id`, el ledger y su hora de cierre, el hash de la transacción, el territorio y los datos decodificados | siempre: no se purgan |
+| `event_gaps` | los tramos de ledgers en los que puede faltar algo, con su motivo y cuándo se detectaron | siempre: no se borran |
+
+De un pago se guardan el comercio, el monto, la propina y el territorio. **La dirección de quien
+pagó no se guarda**: el decodificador comprueba que el dato está y no lo devuelve, así que no llega
+a la base, a un respaldo ni a un log; tampoco se guarda el XDR original del evento. La transacción
+sigue siendo pública en la cadena, y su hash está aquí. Lo que el relayer no hace es mantener,
+pasados los siete días del RPC, una lista propia de quién pagó a quién. Un test indexa un pago real
+de testnet y busca los bytes de esa dirección en el archivo de la base, en su WAL y en el log.
+
+### Desde dónde empieza
+
+La primera vez que el relayer ve una fuente decide desde qué ledger responde por ella y lo deja
+escrito (`sources[].startLedger`). Se decide una sola vez:
+
+- **Sin configurar nada**, empieza en lo más antiguo que conserve el RPC en ese momento, con un
+  margen de 120 ledgers (unos diez minutos): en la práctica, una semana atrás. De antes no tiene
+  nada, y no dice tenerlo.
+- **Con `EVENT_INDEX_START_LEDGER`**, empieza en ese ledger: sirve para que el índice responda desde
+  el despliegue de los contratos. Si el RPC ya no conserva ese ledger, se lee desde lo más antiguo
+  que haya y el tramo que no se pudo leer queda como [hueco](#huecos): el índice dice desde dónde
+  debería tener datos y qué parte le falta. Si ese ledger todavía no existe, la fuente espera a que
+  la cadena llegue.
+
+La variable no cambia una fuente que ya existe: si su punto de partida es otro, el relayer lo avisa
+con un `warn` y sigue valiendo el que tiene. Con una base nueva y los contratos v1 de hoy,
+desplegados hace meses, esto significa que **los eventos anteriores a la última semana no entran**:
+el RPC público ya no los tiene, y el relayer no los busca en otra parte.
+
+### Huecos
+
+Un hueco es un tramo de ledgers de una fuente en el que el índice puede no tenerlo todo. Se anota en
+la misma transacción que la página que lo descubre, y `GET /v1/events` lo reporta con
+`complete: false`.
+
+| `reason` | Cuándo | Qué tramo |
+|---|---|---|
+| `retention` | Lo que tocaba leer ya no lo conserva el RPC: el punto de partida configurado es más antiguo, o el relayer estuvo parado —o con el índice apagado, o sin poder llegar al RPC— más de lo que el RPC conserva (unos 7 días) | Desde el primer ledger sin leer hasta el anterior a aquel desde el que se reanudó |
+| `undecodable` | Un evento de la fuente no tiene la forma que esta versión espera | El ledger de ese evento |
+
+Para saber si algo ya no se conserva no se interpreta el mensaje de error del RPC: se le pregunta a
+`getHealth` qué rango de ledgers tiene, y se compara. Después de un hueco por retención la lectura
+se reanuda 120 ledgers más allá del más antiguo disponible —ese borde se mueve mientras se
+pregunta—, y esos 120 ledgers forman parte del hueco.
+
+Un evento que no se puede decodificar no detiene la lectura: se avisa en el log (el `id` del evento,
+su ledger y qué no cuadró; nunca su contenido), se anota el ledger y se sigue. Los demás eventos de
+ese ledger sí se guardan.
+
+**Los huecos no se borran ni se rellenan.** El RPC público ya no tiene esos eventos, y no hay un
+comando para traerlos de otra parte ni para dar un hueco por cerrado.
+
+### Cuando una fuente se detiene
+
+Hay cosas que el índice no acepta, porque seguir sería adivinar. Detienen a **esa** fuente —la otra
+sigue— y de la página no se escribe nada:
+
+| `code` en el log | Qué pasó |
+|---|---|
+| `EVENT_CONFLICT` | El RPC devolvió un evento con un `id` que ya está guardado, y con otro contenido |
+| `CURSOR_REGRESSED` | El cursor que devolvió queda por detrás de lo que ya estaba leído |
+| `CURSOR_FORMAT` | Un cursor, el que devolvió el RPC o el guardado, no tiene la forma esperada |
+| `EVENT_MALFORMED` | Un evento llegó sin su `id`, su ledger, su hora o su transacción, o no cuadran entre sí |
+| `RANGE_UNKNOWN` | `getHealth` no dijo qué rango de ledgers conserva el RPC |
+
+El relayer lo vuelve a intentar en cada pasada —si la causa era pasajera, sigue solo— y lo escribe
+en el log con nivel `error`: `índice de eventos: la fuente no avanza hasta que alguien lo revise`.
+La línea sale al primer fallo y después cada vez que la racha se duplica (2, 4, 8…), para no
+repetirla cada 10 s. Un fallo de red es un `warn` con esa misma cadencia: `no se pudo leer; se
+reintenta en la próxima pasada`.
+
+**Cómo se ve desde fuera:** `events.throughLedger` de
+[`/v1/health`](#get-v1health-público-cache-10-s) deja de subir. Con el índice sano sube cada pocos
+segundos. Si se quedó quieto: mirar el log y correr [`npm run sonda`](#tests), que ejecuta el
+indexador contra la red sin tocar la base. Si el RPC cambió de formato, toca actualizar el relayer.
+
+### Lo que esto no hace
+
+- **No trae historia.** Empieza donde el RPC todavía conserva datos. Lo anterior al `startLedger`
+  de una fuente no está, y un hueco no se rellena.
+- **Confía en el RPC.** Da por leído un ledger que el RPC dice haber recorrido: si el RPC omitiera
+  un evento, el índice no lo sabría. Lo que sí detecta está en la tabla de arriba. Para comprobar un
+  dato, cada evento lleva el `txHash` con el que buscarlo en la cadena.
+- **Solo dos tipos de evento, y de los contratos v1:** `payment` y `execution`. Lo demás que emiten
+  los contratos no se indexa. Los eventos de los contratos v2 entran con la 0.5.0.
+- **Un despliegue a la vez.** Las fuentes son las del archivo de despliegue. Si cambia, las
+  anteriores quedan con `active: false`: lo guardado se sigue sirviendo, y lo que esos contratos
+  emitan después ya no se lee.
+- **No es una métrica.** Sirve eventos, no totales. Quien sume tiene que mirar `complete`, `gaps` y
+  el `startLedger` de cada fuente.
+- **Necesita un RPC que entienda el comodín `**`** en el filtro de temas de `getEvents`. El de
+  testnet (30.0.1) lo entiende, y la sonda lo comprueba en cada corrida con eventos reales.
+- **Sin CORS** en la 0.4.0.
+
+---
+
 ## Setup local
 
 Requisitos: Node **24** (la versión exacta está en `.nvmrc`), npm, [Stellar CLI](https://developers.stellar.org/docs/tools/cli)
@@ -894,14 +1108,14 @@ emite ni canjea invitaciones de verdad: para eso hace falta una llave de operado
 
 ```bash
 npm run typecheck   # tsc sobre src/ y test/
-npm test            # vitest: cupos (memoria y SQLite), seudónimo y origen de la IP, logs, cola, idempotencia, diario de tareas (matriz de caídas y SIGKILL real), invitaciones, firma del operador, auditoría, encode ScVal, errores, firmante (Horizon falso), submit (RPC falso), rutas (fastify.inject), base de datos y CLI
-npm run test:ci     # lo mismo con cobertura (umbral del 90 % en src/db, src/journal, src/invites, src/operator y src/audit) y reporte JUnit en reports/junit.xml; es lo que corre CI
+npm test            # vitest: cupos (memoria y SQLite), seudónimo y origen de la IP, logs, cola, idempotencia, diario de tareas (matriz de caídas y SIGKILL real), invitaciones, índice de eventos (RPC falso y SIGKILL real), firma del operador, auditoría, encode ScVal, errores, firmante (Horizon falso), submit (RPC falso), rutas (fastify.inject), base de datos y CLI
+npm run test:ci     # lo mismo con cobertura (umbral del 90 % en src/db, src/journal, src/invites, src/operator, src/audit y src/events) y reporte JUnit en reports/junit.xml; es lo que corre CI
 ```
 
 Los tests que respaldan una afirmación del modelo de amenazas llevan su identificador en el nombre,
 por ejemplo `[TM-DUR-04]`. Los de la base de datos trabajan sobre archivos reales en una carpeta
 temporal, con los mismos ajustes que producción; algunos lanzan un segundo proceso de Node para
-comprobar el comportamiento entre procesos (base en uso, `SIGKILL`) y tres arrancan el servidor de
+comprobar el comportamiento entre procesos (base en uso, `SIGKILL`) y cinco arrancan el servidor de
 verdad. Ninguno usa la red.
 
 Los del diario de tareas (`test/journal/`) usan una red de mentira que se comporta como la de
@@ -924,6 +1138,17 @@ vector fijo (anexo B del plan), y el CLI `invites` se prueba contra la app real:
 cada petición con `inject`, así que la firma que arma el CLI es la que verifica el relayer. Cuatro
 tests más (`test/cli/invitesHttp.test.ts`) lo hacen por HTTP de verdad, con la app escuchando en un
 puerto de la máquina y el `fetch` de Node, y uno de ellos lanza el binario en otro proceso.
+
+Los del índice de eventos (`test/events/`) usan un RPC de mentira que se comporta como se midió el
+de testnet: recorre 10.000 ledgers por llamada, devuelve cursor aunque la página venga vacía, lo
+repite en la punta y falla fuera del rango que conserva. Sobre él se comprueba que cada evento queda
+una sola vez —páginas que se cortan a mitad de un ledger, dos indexadores sobre la misma base, un
+evento repetido con otro contenido—, que cada hueco queda anotado con su tramo exacto, y que lo que
+no tiene la forma esperada no se guarda. Los decodificadores se prueban contra tres eventos reales
+de testnet (`test/fixtures/events-v1.json`). Tres tests más corren el indexador en **otro proceso**
+y lo matan con `SIGKILL`: uno en un momento al azar y dos dentro de la transacción que confirma una
+página, con los eventos escritos y el cursor todavía sin mover. Al reabrir la base no falta ni
+sobra ningún evento.
 
 
 El test de respaldo y restauración parte de una instantánea versionada,
@@ -961,7 +1186,12 @@ con la app real en memoria y un firmante desechable (por eso ahí sale `signerAu
 con `SONDA_RESIDENTE=<dirección>`, también para una que ya es residente), y las lecturas con las
 que el [diario](#cómo-se-decide-qué-pasó-con-un-sobre) decide qué pasó con un sobre: `getTransaction` de un hash que la red no conoce (con la hora del
 último ledger y la del más antiguo que conserva el RPC), la secuencia de la cuenta admin y la
-búsqueda por hash en Horizon. Al final mide —no calcula— el TTL de la instancia y del
+búsqueda por hash en Horizon. Después corre el [indexador de eventos](#índice-de-eventos) de
+producción contra el `getEvents` de la red, sobre una base en memoria: lee desde lo más antiguo que
+conserva el RPC hasta la punta, vuelve a preguntar en la punta, comprueba que un punto de partida
+anterior a la retención deja anotado su hueco y, como el Pool y el Treasury pueden no haber emitido
+nada esa semana, lee con el mismo filtro los `transfer` del SAC de USDC: eventos reales, que tienen
+que pasar las comprobaciones de cabecera y quedar anotados como no decodificables. Al final mide —no calcula— el TTL de la instancia y del
 código de cada contrato de `deployments`, con la cadencia real de la red. Sale con código 1 si
 alguna comprobación falla; con `SONDA_TTL_MIN_DIAS=7` también si a alguna entrada le quedan menos
 de 7 días.
@@ -1685,6 +1915,13 @@ Y en este repo: `git grep -E "S[A-Z0-9]{55}"` → 0 resultados.
   `403 INVITE_REQUIRED`. La app 0.4.0 ya publicada muestra el mensaje del servidor, que explica
   que hace falta un código y una versión nueva; hasta que esa versión exista, desde la app no se
   puede obtener la credencial. El resto de endpoints no cambia.
+  **Índice de eventos:** el relayer copia a su base los eventos `payment` del Pool y `execution` del
+  Treasury a medida que ocurren, cada uno una sola vez, y los sirve en `GET /v1/events` con los
+  tramos en los que puede faltar algo (`complete`, `gaps`). De un pago no se guarda quién pagó.
+  Migración 0003. Variables nuevas: `EVENT_INDEX_ENABLED`, `EVENT_INDEX_POLL_MS` y
+  `EVENT_INDEX_START_LEDGER`. `/v1/health` añade `events`. Con una base nueva el índice empieza una
+  semana atrás, que es lo que conserva el RPC: lo anterior no entra. Ver
+  [Índice de eventos](#índice-de-eventos). **No cambia nada para la app.**
 - **0.3.1 — Protocolo 30: `/v1/health` vuelve a responder.** Desde que testnet pasó al Protocolo 30,
   `/v1/health` devolvía `503 RPC_UNREACHABLE` con el RPC sano: llamaba a `getLatestLedger`, y el SDK
   17.0.1 no sabe decodificar la cabecera de un ledger de Protocolo 30

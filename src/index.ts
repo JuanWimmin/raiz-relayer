@@ -11,7 +11,9 @@
  * on-chain del firmante (¿la clave configurada puede firmar por la cuenta
  * admin?; si no, el proceso se niega a arrancar) → servicio Stellar → app HTTP
  * (si quedó un sobre firmado sin resultado, se le pregunta a la red antes de
- * firmar nada más) → listen. Apagado ordenado en SIGTERM/SIGINT: deja de
+ * firmar nada más) → listen → índice de eventos (lee del RPC cada pocos
+ * segundos; no firma y no pasa por la cola). Apagado ordenado en
+ * SIGTERM/SIGINT: deja de
  * aceptar conexiones, drena la cola de transacciones y sale con 0. Las DOS
  * fases (cerrar el servidor HTTP + drenar la cola) comparten un único tope
  * de `DRAIN_MAX_MS` = 100 s, por debajo del `kill_timeout = 120` de Fly. Un
@@ -23,6 +25,8 @@ import { ConfigError, loadConfig, redactConfig } from "./config.js";
 import { isDbError } from "./db/errors.js";
 import { ensureSchemaReady } from "./db/migrate.js";
 import { type Db, openDatabase } from "./db/open.js";
+import { EventIndexer, scheduleEventIndex } from "./events/indexer.js";
+import { eventSourcesFor } from "./events/sources.js";
 import { recoverAtStartup, watchPending } from "./journal/startup.js";
 import type { RecoveryReport } from "./journal/store.js";
 import { createLogger, type Logger } from "./logger.js";
@@ -202,6 +206,24 @@ async function main(): Promise<void> {
   await app.listen({ port: config.port, host: config.host });
   logger.info({ config: redactConfig(config) }, `raiz-relayer ${config.version} escuchando en ${config.host}:${config.port}`);
 
+  /* Índice de eventos. Arranca cuando el relayer ya atiende: si el RPC tarda o
+   * no contesta, eso no retrasa nada. Solo lee, así que no pasa por la cola. */
+  const eventIndex = config.eventIndex.enabled
+    ? scheduleEventIndex(
+        new EventIndexer({
+          rpc: clients.rpc,
+          store: state.events,
+          sources: eventSourcesFor(config.deployments),
+          startLedger: config.eventIndex.startLedger,
+          logger,
+        }),
+        config.eventIndex.pollMs,
+      )
+    : undefined;
+  if (eventIndex === undefined) {
+    logger.warn("índice de eventos apagado (EVENT_INDEX_ENABLED=false): GET /v1/events responde con lo que ya hubiera");
+  }
+
   let shuttingDown = false;
   const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
     if (shuttingDown) return;
@@ -209,6 +231,7 @@ async function main(): Promise<void> {
     logger.info({ signal }, "apagado ordenado: dejando de aceptar conexiones");
     maintenance.stop();
     pendingWatch.stop();
+    eventIndex?.stop();
 
     /* El deadline se fija ANTES de app.close(): Fastify 5 espera a que
      * terminen las respuestas en vuelo, y esas respuestas esperan a la cola
