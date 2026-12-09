@@ -13,9 +13,10 @@
  *             territorio; el mismo código con otra dirección da 409. Deja la
  *             evidencia en `e1-redeem.json`.
  *
- * Cada pasada emite UNA credencial de verdad en el territorio de la demo y
- * gasta uno de los cupos del día. La cuenta que la recibe es un par de claves
- * nuevo del que solo se usa la parte pública.
+ * Cada pasada emite UNA credencial de verdad en el territorio de la demo, y su
+ * comisión la paga la cuenta de la demo. La cuenta que la recibe es un par de
+ * claves nuevo del que solo se usa la parte pública. Los cupos de la demo no se
+ * tocan: los de esta pasada se cuentan en su propia base.
  *
  * RELAYER_ADMIN_SECRET no se imprime ni se guarda en la evidencia: va de la
  * variable de entorno al `.env`, que solo lee su dueño.

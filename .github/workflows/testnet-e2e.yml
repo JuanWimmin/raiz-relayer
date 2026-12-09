@@ -16,10 +16,12 @@
 # RELAYER_ADMIN_SECRET (la clave del firmante de la cuenta admin). Con revisores
 # obligatorios en ese entorno, cada pasada espera a que una persona la apruebe.
 #
-# Cada pasada EMITE UNA CREDENCIAL DE VERDAD en el territorio de la demo y gasta
-# uno de los cupos del día. Mientras corre hay dos procesos firmando por la
-# misma cuenta, este y la demo: si los dos envían en el mismo ledger, uno recibe
-# txBadSeq y reintenta con la secuencia nueva.
+# Cada pasada EMITE UNA CREDENCIAL DE VERDAD en el territorio de la demo: queda
+# en la red, a nombre de una cuenta nueva que nadie usa, y su comisión la paga
+# la cuenta de la demo. No gasta los cupos de la demo: los de esta pasada se
+# cuentan en su propia base, que se borra al terminar. Mientras corre hay dos
+# procesos firmando por la misma cuenta, este y la demo: si los dos envían en el
+# mismo ledger, uno recibe txBadSeq y reintenta con la secuencia nueva.
 name: testnet-e2e
 
 on:
@@ -43,16 +45,17 @@ on:
 permissions:
   contents: read
 
-# De una en una: todas las pasadas firman con la misma cuenta.
-concurrency:
-  group: testnet-e2e
-  cancel-in-progress: false
-
 jobs:
   redeem:
     name: canje real en testnet
     runs-on: ubuntu-latest
     environment: testnet
+    # De una en una, venga de donde venga (a mano o desde `release`): todas las
+    # pasadas firman con la misma cuenta. Va en el job, no en el workflow, para
+    # que valga igual cuando lo llama otro workflow.
+    concurrency:
+      group: testnet-e2e
+      cancel-in-progress: false
     timeout-minutes: 30
     permissions:
       contents: read

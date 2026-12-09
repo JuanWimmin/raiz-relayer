@@ -219,6 +219,9 @@ describe("workflows", () => {
     });
     const e2e = read(".github/workflows/testnet-e2e.yml");
     expect(e2e).toContain("    environment: testnet\n");
+    // De una en una, también cuando lo llama `release`: la concurrencia va en el job.
+    expect(e2e).toContain("    concurrency:\n      group: testnet-e2e\n      cancel-in-progress: false\n");
+    expect(e2e).not.toMatch(/^concurrency:/m);
     // `release` no lo usa: se lo pasa, por su nombre, al workflow del canje.
     const release = code(read(".github/workflows/release.yml"));
     const passed = release.findIndex((line) => line.includes("secrets.RELAYER_ADMIN_SECRET"));

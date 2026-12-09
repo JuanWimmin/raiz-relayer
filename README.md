@@ -1224,7 +1224,9 @@ Tres workflows prueban la imagen y `compose.yaml`, que `npm test` no puede levan
   `Governance.mint_resident` para esa cuenta y ese territorio. Un segundo canje del mismo código,
   para otra dirección, tiene que dar `409`. Deja `e1-redeem.json` con el hash, el ledger, el enlace
   a Stellar Expert, el contrato, el territorio, la versión y el digest de la imagen. **Cada pasada
-  emite una credencial de verdad** en el territorio de la demo y gasta uno de los cupos del día.
+  emite una credencial de verdad** en el territorio de la demo, a nombre de una cuenta nueva que
+  nadie usa; la comisión la paga la cuenta de la demo. Los cupos de la demo no se tocan: esta
+  pasada cuenta los suyos en su propia base, que se borra al terminar.
 - [`release`](.github/workflows/release.yml), **al empujar un tag `v*`**: publica la imagen en GHCR
   con procedencia y SBOM, genera su atestación y llama a `testnet-e2e` con esa imagen, traída por su
   digest. El tag tiene que ser el de la versión de `package.json` (`v0.4.0`, o un ensayo
