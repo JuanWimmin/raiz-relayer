@@ -17,7 +17,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:it": "cross-env RELAYER_IT=1 vitest run test/integration",
-    "sonda": "tsx scripts/sonda.ts"
+    "sonda": "tsx scripts/sonda.ts",
+    "ttl:demo": "tsx scripts/ttl-demo.ts"
   },
   "dependencies": {
     "@fastify/rate-limit": "^11.3.0",
