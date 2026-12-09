@@ -21,7 +21,7 @@ export function registerFaucetRoute(app: FastifyInstance, ctx: RouteContext): vo
       limits: [
         ctx.limits.faucetAddress(input.address),
         ctx.limits.faucetDaily(),
-        ctx.limits.faucetPerIpDaily(ctx.clientIp(req)),
+        ctx.limits.faucetPerIpDaily(req.clientKey),
       ],
       run: (hooks) => ctx.service.faucet(input, hooks),
     });

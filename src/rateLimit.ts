@@ -1,6 +1,7 @@
 /**
- * Limitador de cupos en memoria, puro (sin timers, sin I/O) y con reloj
- * inyectable para que los tests no duerman de verdad.
+ * Limitador de cupos, sin timers y con reloj inyectable para que los tests no
+ * duerman de verdad. Las ventanas viven en un almacén (src/quotaStore.ts): la
+ * tabla `quota_windows` en el servidor, un mapa en memoria en los tests.
  *
  * Dos tipos de ventana, ambas FIJAS (no deslizantes):
  *  - `windowMs === DAY_MS` → ventana = día UTC. Todos los contadores "diarios"
@@ -15,10 +16,12 @@
  * preflight y ANTES del submit (hook `afterPreflight`), así un 400/404/422 no
  * quema cupo pero un submit que sale sí.
  *
- * Todo vive en memoria: reiniciar el proceso reinicia los contadores. Es una
- * decisión documentada del plan (una única máquina en Fly, sin Redis).
+ * Con el almacén de SQLite un cupo consumido sigue consumido tras un reinicio.
+ * El limitador por IP y minuto (`@fastify/rate-limit`, en app.ts) es otra cosa:
+ * sigue en memoria, porque su ventana dura menos que un reinicio.
  */
 import type { Config } from "./config.js";
+import { MemoryQuotaStore, type QuotaStore, type QuotaWindow } from "./quotaStore.js";
 
 export const DAY_MS = 86_400_000;
 
@@ -36,16 +39,10 @@ export interface LimitSnapshot {
   resetsInMs: number;
 }
 
-interface Entry {
-  count: number;
-  windowStart: number;
-  windowEnd: number;
-}
-
-/* Cada cuántas operaciones de escritura se barren las entradas caducadas.
- * Barrer es O(n) sobre el mapa, así que se hace de forma perezosa y espaciada. */
+/* Cada cuántos consumos se borran las ventanas vencidas. Es un barrido de toda
+ * la tabla, así que se hace de forma perezosa y espaciada. El servidor además
+ * purga cada hora (src/maintenance.ts), haya tráfico o no. */
 const SWEEP_EVERY = 256;
-const SWEEP_WHEN_OVER = 10_000;
 
 function windowFor(now: number, windowMs: number): { windowStart: number; windowEnd: number } {
   if (windowMs === DAY_MS) {
@@ -56,12 +53,13 @@ function windowFor(now: number, windowMs: number): { windowStart: number; window
 }
 
 export class RateLimiter {
-  private readonly entries = new Map<string, Entry>();
+  private readonly store: QuotaStore;
   private readonly now: () => number;
   private writes = 0;
 
-  constructor(opts: { now?: () => number } = {}) {
+  constructor(opts: { now?: (() => number) | undefined; store?: QuotaStore | undefined } = {}) {
     this.now = opts.now ?? Date.now;
+    this.store = opts.store ?? new MemoryQuotaStore();
   }
 
   /** ¿Hay cupo? No incrementa nada. */
@@ -81,23 +79,26 @@ export class RateLimiter {
     };
   }
 
-  /** Consume una unidad si hay cupo; si no lo hay, no toca el contador. */
+  /**
+   * Consume una unidad si hay cupo; si no lo hay, no toca el contador. Leer la
+   * ventana y escribirla es una sola unidad (`atomic`): nadie escribe en medio.
+   */
   consume(bucket: string, key: string, max: number, windowMs: number): LimitDecision {
     const now = this.now();
-    this.maybeSweep(now);
-    let entry = this.live(bucket, key, now);
-    if (!entry) {
-      if (max <= 0) {
+    return this.store.atomic(() => {
+      this.maybeSweep(now);
+      const entry = this.live(bucket, key, now);
+      if (!entry && max <= 0) {
         return { allowed: false, remaining: 0, retryAfterMs: windowFor(now, windowMs).windowEnd - now };
       }
-      entry = { count: 0, ...windowFor(now, windowMs) };
-      this.entries.set(idOf(bucket, key), entry);
-    }
-    if (entry.count >= max) {
-      return { allowed: false, remaining: 0, retryAfterMs: Math.max(1, entry.windowEnd - now) };
-    }
-    entry.count += 1;
-    return { allowed: true, remaining: max - entry.count, retryAfterMs: 0 };
+      const window = entry ?? { count: 0, ...windowFor(now, windowMs) };
+      if (window.count >= max) {
+        return { allowed: false, remaining: 0, retryAfterMs: Math.max(1, window.windowEnd - now) };
+      }
+      const count = window.count + 1;
+      this.store.put(bucket, key, { ...window, count });
+      return { allowed: true, remaining: max - count, retryAfterMs: 0 };
+    });
   }
 
   /** Estado de la ventana vigente (para /v1/health). No modifica nada. */
@@ -111,34 +112,29 @@ export class RateLimiter {
     return { used, remaining: Math.max(0, max - used), resetsInMs };
   }
 
-  /** Número de entradas vivas (útil en tests de limpieza). */
+  /** Número de ventanas guardadas, vigentes o vencidas sin barrer (útil en tests de limpieza). */
   size(): number {
-    return this.entries.size;
+    return this.store.size();
   }
 
-  /** Devuelve la entrada si sigue vigente; si caducó la borra y devuelve undefined. */
-  private live(bucket: string, key: string, now: number): Entry | undefined {
-    const id = idOf(bucket, key);
-    const entry = this.entries.get(id);
-    if (!entry) return undefined;
-    if (now >= entry.windowEnd) {
-      this.entries.delete(id);
-      return undefined;
-    }
-    return entry;
+  /**
+   * Corre `fn` como una unidad: si lanza, ningún consumo hecho dentro queda.
+   * Es lo que usa la capa HTTP para consumir varios cupos "todos o ninguno".
+   */
+  atomic<T>(fn: () => T): T {
+    return this.store.atomic(fn);
+  }
+
+  /** La ventana si sigue vigente. Una vencida cuenta como si no existiera; la borra el barrido. */
+  private live(bucket: string, key: string, now: number): QuotaWindow | undefined {
+    const window = this.store.get(bucket, key);
+    return window !== undefined && now < window.windowEnd ? window : undefined;
   }
 
   private maybeSweep(now: number): void {
     this.writes += 1;
-    if (this.writes % SWEEP_EVERY !== 0 && this.entries.size <= SWEEP_WHEN_OVER) return;
-    for (const [id, entry] of this.entries) {
-      if (now >= entry.windowEnd) this.entries.delete(id);
-    }
+    if (this.writes % SWEEP_EVERY === 0) this.store.purgeExpired(now);
   }
-}
-
-function idOf(bucket: string, key: string): string {
-  return `${bucket}\u0000${key}`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -155,6 +151,8 @@ export interface LimitHandle {
 }
 
 export interface Limits {
+  /** Corre `fn` como una unidad: o quedan todos los consumos hechos dentro, o ninguno. */
+  atomic<T>(fn: () => T): T;
   /** 1 faucet por address por ventana (`RATE_FAUCET_PER_ADDRESS_MINUTES`). */
   faucetAddress(address: string): LimitHandle;
   /** Faucets al día, global (`RATE_FAUCET_DAILY`). */
@@ -166,8 +164,8 @@ export interface Limits {
   /** Operaciones de vault (deposit + redeem) al día, global (`RATE_VAULT_DAILY`). */
   vaultDaily(): LimitHandle;
   /* Cupos diarios POR IP (día UTC, como los globales): sin ellos una sola IP
-   * podría agotar el cupo global del día. `ip` es la clave del limitador por
-   * minuto (`clientIpKey` en app.ts). */
+   * podría agotar el cupo global del día. `ip` no es la IP: es su seudónimo del
+   * día (`req.clientKey`, src/pseudonym.ts), que es lo único que se guarda. */
   /** Faucets al día por IP (`FAUCET_PER_IP_DAILY`). */
   faucetPerIpDaily(ip: string): LimitHandle;
   /** Registros de comercio al día por IP (`REGISTER_PER_IP_DAILY`). */
@@ -192,6 +190,7 @@ export function makeLimits(config: Pick<Config, "rates">, limiter: RateLimiter =
    * globales dicen "global" y los de IP "de esta red/IP", para que se sepa si
    * cambiar de red sirve de algo. */
   return {
+    atomic: (fn) => limiter.atomic(fn),
     faucetAddress: (address) => handle("faucet por address", "faucet:addr", address, 1, rates.faucetPerAddressWindowMs),
     faucetDaily: () => handle("faucet diario global", "faucet:day", GLOBAL_KEY, rates.faucetDaily, DAY_MS),
     registerDaily: () => handle("registro de comercios diario global", "register:day", GLOBAL_KEY, rates.registerDaily, DAY_MS),

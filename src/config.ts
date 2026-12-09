@@ -27,6 +27,7 @@
 import { readFileSync } from "node:fs";
 import { Keypair, Networks, StrKey } from "@stellar/stellar-sdk";
 import { z } from "zod";
+import { type ClientIpConfig, parseClientIpConfig } from "./clientIp.js";
 import { resolveDatabasePath } from "./db/path.js";
 import type { ContractRole } from "./errors.js";
 import { VERSION } from "./version.js";
@@ -96,6 +97,12 @@ const envSchema = z.object({
   // Sin valor, o vacío, vale ./data/relayer.db (ver src/db/path.ts).
   DATABASE_PATH: z.string().optional().transform(resolveDatabasePath),
   MIGRATE_ON_START: boolFromEnv,
+  // De dónde sale la IP del cliente (ver src/clientIp.ts). Por defecto, de la conexión.
+  CLIENT_IP_SOURCE: z
+    .enum(["socket", "header"], { error: "CLIENT_IP_SOURCE debe ser 'socket' o 'header'." })
+    .default("socket"),
+  CLIENT_IP_HEADER: z.string().optional(),
+  TRUSTED_PROXY_CIDRS: z.string().optional(),
 });
 
 const deploymentsSchema = z.object({
@@ -124,7 +131,7 @@ export interface RateConfig {
   mintDaily: number;
   vaultDaily: number;
   perIpPerMinute: number;
-  /** Cupos diarios por IP (día UTC): que una sola IP no agote el cupo global del día. */
+  /** Cupos diarios por IP (día UTC): que una sola IP no agote el cupo global del día. La clave es el seudónimo de la IP. */
   faucetPerIpDaily: number;
   registerPerIpDaily: number;
   mintPerIpDaily: number;
@@ -173,6 +180,8 @@ export interface Config {
    * se niega a arrancar y pide correr `raiz-relayer migrate`.
    */
   migrateOnStart: boolean;
+  /** De dónde sale la IP del cliente: la conexión, o una cabecera que escribe un proxy de confianza. */
+  clientIp: ClientIpConfig;
 }
 
 export class ConfigError extends Error {
@@ -219,6 +228,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): {
   // secret de un despliegue anterior) no se lee su valor, solo se avisa.
   const warnings: string[] = [];
   if (env.RELAYER_APP_KEY !== undefined) warnings.push(APP_KEY_UNUSED_WARNING);
+
+  let clientIp: ClientIpConfig;
+  try {
+    const parsedIp = parseClientIpConfig({
+      source: e.CLIENT_IP_SOURCE,
+      header: e.CLIENT_IP_HEADER,
+      trustedProxies: e.TRUSTED_PROXY_CIDRS,
+    });
+    clientIp = parsedIp.config;
+    warnings.push(...parsedIp.warnings);
+  } catch (err) {
+    throw new ConfigError(`Configuración inválida:\n  - ${(err as Error).message}`);
+  }
 
   const deployments = loadDeployments(e.DEPLOYMENTS_FILE);
 
@@ -278,6 +300,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): {
     healthCacheMs: e.HEALTH_CACHE_MS,
     databasePath: e.DATABASE_PATH,
     migrateOnStart: e.MIGRATE_ON_START ?? false,
+    clientIp,
   };
   if (config.faucetAmountStroops <= 0n) throw new ConfigError("FAUCET_AMOUNT_STROOPS debe ser > 0.");
   // submit.ts solo inicia una llamada RPC si quedan > rpcRequestTimeoutMs de

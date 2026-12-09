@@ -15,7 +15,7 @@ export function registerMintResidentRoute(app: FastifyInstance, ctx: RouteContex
     const input = parseBody(mintResidentBody, req.body);
     const result = await ctx.relay(req, {
       scope: "mint-resident",
-      limits: [ctx.limits.mintDaily(), ctx.limits.mintPerIpDaily(ctx.clientIp(req))],
+      limits: [ctx.limits.mintDaily(), ctx.limits.mintPerIpDaily(req.clientKey)],
       run: (hooks) => ctx.service.mintResident(input, hooks),
     });
     return { ok: true, txHash: result.txHash, ledger: result.ledger };

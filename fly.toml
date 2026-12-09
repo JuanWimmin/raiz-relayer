@@ -31,12 +31,21 @@ kill_timeout = 120
   NETWORK = "testnet"
   PORT = "8080"
   LOG_LEVEL = "info"
+  # De dónde sale la IP del cliente (README § La IP del cliente). Medido en esta app
+  # el 2026-12-08: fly-proxy llega a la máquina desde 172.16.0.0/12 (también sus
+  # health checks) y escribe Fly-Client-IP, pisando lo que mande el cliente. Si Fly
+  # cambia ese rango el relayer lo avisa en el log ("llegó la cabecera de IP…") y,
+  # mientras tanto, todos los clientes comparten cupo: no se abre ningún hueco.
+  # La 0.3.1 ignora estas tres variables.
+  CLIENT_IP_SOURCE = "header"
+  CLIENT_IP_HEADER = "fly-client-ip"
+  TRUSTED_PROXY_CIDRS = "172.16.0.0/12"
 
 [http_service]
   internal_port = 8080
   force_https = true
-  # Nunca apagar la máquina: los contadores de cupos y la cola viven en memoria,
-  # y el arranque en frío añadiría latencia a un flujo que ya tarda segundos.
+  # Nunca apagar la máquina: la cola vive en memoria (y, en la 0.3.1, también los
+  # cupos), y el arranque en frío añadiría latencia a un flujo que ya tarda segundos.
   auto_stop_machines = "off"
   auto_start_machines = true
   min_machines_running = 1

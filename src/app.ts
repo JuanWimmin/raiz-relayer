@@ -12,12 +12,18 @@
  * envían los APK antiguos se ignora). Lo que acota el abuso son los cupos:
  * por IP y minuto (plugin), por IP y día, por address y globales por día.
  *
+ * La IP del cliente no se guarda ni se escribe en un log. De dónde sale lo
+ * decide la configuración (src/clientIp.ts) y lo único que se usa de ella es su
+ * seudónimo del día (`req.clientKey`, src/pseudonym.ts): es la clave de los
+ * cupos por IP y lo que aparece en el log de cada petición.
+ *
  * Flujo común de las rutas POST (`relay`):
  *   parseBody → [idempotencia] → check cupos (429 temprano, sin consumir)
  *   → service.X(input, { afterPreflight }) → 200 { ok:true, txHash, ledger, … }
  * El cupo se consume en `afterPreflight`: tras las validaciones/lecturas del
  * servicio y justo antes de encolar el submit. Así un 400/404/422 no quema
- * cupo, y un submit que sale (aunque acabe en TX_TIMEOUT) sí.
+ * cupo, y un submit que sale (aunque acabe en TX_TIMEOUT) sí. Todos los cupos de
+ * una petición se consumen en una sola unidad: o todos o ninguno.
  */
 import Fastify, {
   type FastifyBaseLogger,
@@ -25,69 +31,51 @@ import Fastify, {
   type FastifyReply,
   type FastifyRequest,
 } from "fastify";
-import rateLimit, { normalizeIP } from "@fastify/rate-limit";
+import rateLimit from "@fastify/rate-limit";
+import { createClientIpResolver } from "./clientIp.js";
 import type { Config } from "./config.js";
 import { RelayerError, isRelayerError } from "./errors.js";
 import { IdempotencyCache, hashBody } from "./idempotency.js";
 import type { Logger } from "./logger.js";
-import { makeLimits, type LimitHandle, type Limits } from "./rateLimit.js";
+import { ClientPseudonyms } from "./pseudonym.js";
+import { makeLimits, RateLimiter, type LimitHandle, type Limits } from "./rateLimit.js";
 import { registerFaucetRoute } from "./routes/faucet.js";
 import { registerHealthRoute } from "./routes/health.js";
 import { registerMintResidentRoute } from "./routes/mintResident.js";
 import { registerRegisterMerchantRoute } from "./routes/registerMerchant.js";
 import { registerVaultRoutes } from "./routes/vault.js";
+import { memoryState, type RelayerState } from "./state.js";
 import type { ServiceHooks, StellarService } from "./types.js";
+
+declare module "fastify" {
+  interface FastifyRequest {
+    /**
+     * Seudónimo del día de la IP del cliente. Es lo único de la IP que sale de
+     * la capa HTTP: clave de los cupos por IP y campo `client` de los logs.
+     */
+    readonly clientKey: string;
+  }
+}
 
 export const BODY_LIMIT_BYTES = 8192;
 export const IDEMPOTENCY_HEADER = "idempotency-key";
 export const IDEMPOTENCY_KEY_MAX_CHARS = 64;
-/** Cabecera que fly-proxy escribe con la IP real del cliente (el cliente no puede fijarla desde fuera). */
-export const CLIENT_IP_HEADER = "fly-client-ip";
-
-/**
- * `trustProxy` como FUNCIÓN: solo se confía en el proxy de Fly (red privada
- * 6PN, `fdaa::/16`) y en loopback (local / Docker / tests).
- *
- * Con `trustProxy: true` Fastify confiaba en TODOS los saltos y `req.ip`
- * acababa siendo la entrada MÁS A LA IZQUIERDA de `X-Forwarded-For`, que la
- * escribe el cliente (Fly solo APPENDEA la real al final). Resultado: el log
- * (`remoteAddress` del serializer de pino) quedaba envenenado y cualquiera
- * podía evadir el limitador por IP rotando el header. Un `trustProxy`
- * numérico (hop count) tampoco sirve: Fastify 5 (`lib/request.js`,
- * `getTrustProxyFn`) lo compila a `() => false` porque no puede validar al
- * peer inmediato. Con esta función, `req.ip` = primer salto NO confiable
- * empezando por el socket, es decir, la IP que Fly añadió al final.
- */
-export function isTrustedProxy(addr: string): boolean {
-  return addr === "127.0.0.1" || addr === "::1" || addr.startsWith("fdaa:") || addr.startsWith("::ffff:127.");
-}
-
-/**
- * Clave del limitador por IP: `Fly-Client-IP` (la escribe fly-proxy en cada
- * request; no depende de `X-Forwarded-For`, que el cliente puede rellenar) y,
- * si no viene (local, tests), la IP del socket. Se normaliza igual que hace
- * el keyGenerator por defecto del plugin (IPv6 agrupado por /64) para que un
- * cliente IPv6 no tenga 2^64 cubos gratis.
- *
- * Es también la clave de los cupos DIARIOS por IP de los POST: una request
- * sin IP resoluble cae siempre en la misma clave ("unknown"), nunca en un
- * cubo nuevo.
- */
-export function clientIpKey(req: FastifyRequest): string {
-  const raw = req.headers[CLIENT_IP_HEADER];
-  const header = Array.isArray(raw) ? raw[0] : raw;
-  const ip = (header && header.trim()) || req.socket.remoteAddress || "unknown";
-  try {
-    return normalizeIP(ip);
-  } catch {
-    return ip;
-  }
-}
+/** Aviso (una vez por proceso) de que llegó la cabecera de IP desde un salto que no es de confianza. */
+export const IGNORED_IP_HEADER_WARNING =
+  "llegó la cabecera de IP del cliente desde una conexión que no está en TRUSTED_PROXY_CIDRS: se ignora y vale la dirección de la conexión. Si todas las peticiones pasan por tu proxy, revisa TRUSTED_PROXY_CIDRS: mientras esté mal, todos los clientes comparten cupo";
 
 export interface AppDeps {
   config: Config;
   service: StellarService;
   logger: Logger;
+  /**
+   * Dónde se guardan los cupos y las sales del seudónimo. El servidor pasa el
+   * de la base de datos (`sqliteState`). Sin él, todo vive en memoria y se
+   * pierde con el proceso: es para tests.
+   */
+  state?: RelayerState | undefined;
+  /** Reloj inyectable (milisegundos Unix) para los cupos y el seudónimo. */
+  now?: (() => number) | undefined;
 }
 
 export interface RelayOptions<T> {
@@ -110,34 +98,59 @@ export interface RouteContext {
   service: StellarService;
   limits: Limits;
   idempotency: IdempotencyCache;
-  /** Clave de IP de la request para los cupos diarios por IP (= `clientIpKey`, la del limitador por minuto). */
-  clientIp(req: FastifyRequest): string;
   /** Flujo común de los POST (ver cabecera del archivo). */
   relay<T>(req: FastifyRequest, opts: RelayOptions<T>): Promise<T>;
 }
 
 export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   const { config, service } = deps;
+  const state = deps.state ?? memoryState();
+  const now = deps.now ?? Date.now;
 
   const app: FastifyInstance = Fastify({
     /* Fastify 5: `loggerInstance` recibe un pino ya creado (con el redact
      * de logger.ts); `logger` solo acepta opciones. */
     loggerInstance: deps.logger as FastifyBaseLogger,
     bodyLimit: BODY_LIMIT_BYTES,
-    /* Ver `isTrustedProxy`: nunca `true` (XFF controlable por el cliente). */
-    trustProxy: isTrustedProxy,
+    /* Sin `trustProxy`: Fastify no interpreta `X-Forwarded-*`. La IP del
+     * cliente la resuelve `createClientIpResolver` con la configuración
+     * explícita de `config.clientIp`, y nada más lee `req.ip`. */
     /* El log de cada request queda ACTIVADO (es el default). No se pasa
      * `disableRequestLogging: false` porque Fastify 5.12 lo marca deprecado
      * (FSTDEP023) y ensucia los logs con un aviso por instancia. */
   });
 
-  /* Capa por IP, con clave = `Fly-Client-IP` (ver `clientIpKey`). El plugin
-   * LANZA lo que devuelva errorResponseBuilder, así que devolvemos un
-   * RelayerError y el setErrorHandler lo serializa como cualquier otro. */
+  /* `req.clientKey`: el seudónimo del día de la IP del cliente. Se calcula la
+   * primera vez que alguien lo pide (el log de la petición entrante, que va
+   * antes que cualquier hook) y se guarda por petición. La IP en claro no sale
+   * de esta función. */
+  let warnedIgnoredHeader = false;
+  const resolveIp = createClientIpResolver(config.clientIp, () => {
+    if (warnedIgnoredHeader) return;
+    warnedIgnoredHeader = true;
+    deps.logger.warn({ header: config.clientIp.header }, IGNORED_IP_HEADER_WARNING);
+  });
+  const pseudonyms = new ClientPseudonyms(state.salts, now);
+  const clientKeys = new WeakMap<object, string>();
+  app.decorateRequest("clientKey", {
+    getter(this: FastifyRequest): string {
+      let key = clientKeys.get(this.raw);
+      if (key === undefined) {
+        key = pseudonyms.of(resolveIp(this));
+        clientKeys.set(this.raw, key);
+      }
+      return key;
+    },
+  });
+
+  /* Capa por IP y minuto, con la misma clave. Se queda en memoria: su ventana
+   * dura menos que un reinicio. El plugin LANZA lo que devuelva
+   * errorResponseBuilder, así que devolvemos un RelayerError y el
+   * setErrorHandler lo serializa como cualquier otro. */
   await app.register(rateLimit, {
     max: config.rates.perIpPerMinute,
     timeWindow: "1 minute",
-    keyGenerator: clientIpKey,
+    keyGenerator: (req) => req.clientKey,
     addHeaders: {
       "x-ratelimit-limit": true,
       "x-ratelimit-remaining": true,
@@ -150,15 +163,14 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       }),
   });
 
-  const limits = makeLimits(config);
+  const limits = makeLimits(config, new RateLimiter({ store: state.quotas, now }));
   const idempotency = new IdempotencyCache({ ttlMs: config.idempotencyTtlMs });
   const ctx: RouteContext = {
     config,
     service,
     limits,
     idempotency,
-    clientIp: clientIpKey,
-    relay: (req, opts) => relay(idempotency, req, opts),
+    relay: (req, opts) => relay(limits, idempotency, req, opts),
   };
 
   app.setErrorHandler((err: unknown, req, reply) => {
@@ -247,7 +259,12 @@ function idempotencyKeyOf(req: FastifyRequest): string | undefined {
   return key;
 }
 
-async function relay<T>(idempotency: IdempotencyCache, req: FastifyRequest, opts: RelayOptions<T>): Promise<T> {
+async function relay<T>(
+  limits: Limits,
+  idempotency: IdempotencyCache,
+  req: FastifyRequest,
+  opts: RelayOptions<T>,
+): Promise<T> {
   const execute = async (): Promise<T> => {
     /* 429 temprano: sin tocar la red y sin consumir. */
     for (const handle of opts.limits) {
@@ -256,16 +273,19 @@ async function relay<T>(idempotency: IdempotencyCache, req: FastifyRequest, opts
     }
     return opts.run({
       afterPreflight: () => {
-        /* Todo o nada: se re-chequean todos antes de consumir ninguno (esto es
-         * síncrono, así que dos requests no pueden intercalarse aquí). */
-        for (const handle of opts.limits) {
-          const decision = handle.check();
-          if (!decision.allowed) throw rateLimited(handle, decision.retryAfterMs);
-        }
-        for (const handle of opts.limits) {
-          const decision = handle.consume();
-          if (!decision.allowed) throw rateLimited(handle, decision.retryAfterMs);
-        }
+        /* Todo o nada, en una sola unidad (una transacción, con la base): se
+         * re-chequean todos antes de consumir ninguno y, si algo falla a
+         * medias, no queda consumido ninguno. */
+        limits.atomic(() => {
+          for (const handle of opts.limits) {
+            const decision = handle.check();
+            if (!decision.allowed) throw rateLimited(handle, decision.retryAfterMs);
+          }
+          for (const handle of opts.limits) {
+            const decision = handle.consume();
+            if (!decision.allowed) throw rateLimited(handle, decision.retryAfterMs);
+          }
+        });
       },
     });
   };
