@@ -69,7 +69,8 @@ Uso:
                                     su hash en un explorador:
                                       --applied --ledger <n>   la transacción SÍ se aplicó, en ese ledger
                                       --not-applied            la transacción NO se aplicó
-  raiz-relayer audit verify         Recorre la cadena de auditoría y falla en la primera fila alterada.
+  raiz-relayer audit verify         Recorre la cadena de auditoría y falla en la primera fila alterada o que
+                                    falte, y si la tabla tiene alguna fila fuera de la cadena.
                                     --checkpoint <n>:<hash> la compara además con un punto de control
                                     guardado fuera (lo que publicó /v1/health en audit.count y audit.head).
   raiz-relayer audit tail           Muestra los últimos eventos de auditoría. --limit <n> (20); --json.

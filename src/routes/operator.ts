@@ -21,6 +21,8 @@
  * Este módulo se registra en un contexto propio de Fastify: aquí el cuerpo no
  * se interpreta al llegar. La firma cubre los bytes EXACTOS del cuerpo, así que
  * se conservan tal cual, se verifica la firma y solo después se leen como JSON.
+ * Y vale solo para ellos, en cualquier método: una consulta (GET) que llega con
+ * cuerpo, que Fastify no lee, se rechaza con el mismo 401.
  */
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { RouteContext } from "../app.js";
@@ -58,6 +60,21 @@ function describe(invite: Invite, now: number) {
   };
 }
 
+/**
+ * Los bytes del cuerpo que llegaron: los que la firma tiene que cubrir. Si la
+ * petición anuncia un cuerpo (`Transfer-Encoding`, o un `Content-Length` que no
+ * es cero) y Fastify no lo leyó —no lee el de un GET—, devuelve `null` y la
+ * firma no vale: así una petición firmada para el cuerpo vacío no pasa con otro
+ * cuerpo pegado. Es la misma condición con la que Fastify decide que un POST no
+ * trae cuerpo.
+ */
+function receivedBody(req: FastifyRequest): Uint8Array | null {
+  if (Buffer.isBuffer(req.body)) return req.body;
+  const length = req.headers["content-length"];
+  const announced = req.headers["transfer-encoding"] !== undefined || (length !== undefined && length !== "0");
+  return announced ? null : NO_BODY;
+}
+
 /** El cuerpo ya autenticado, como JSON. */
 function jsonBody(req: FastifyRequest): unknown {
   const invalid = (): RelayerError => new RelayerError("VALIDATION_ERROR", "Body inválido: se esperaba JSON bien formado.");
@@ -82,7 +99,7 @@ export function registerOperatorRoutes(scope: FastifyInstance, ctx: RouteContext
 
   scope.addHook("preHandler", async (req) => {
     const result = operatorAuth.verify(
-      { method: req.method, path: req.url, headers: req.headers, body: Buffer.isBuffer(req.body) ? req.body : NO_BODY },
+      { method: req.method, path: req.url, headers: req.headers, body: receivedBody(req) },
       OPERATOR_PURPOSE_INVITES,
     );
     if (result.ok) {

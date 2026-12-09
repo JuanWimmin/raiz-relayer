@@ -8,8 +8,10 @@
  *   hash = SHA-256(prev_hash || JSON canónico de la fila)
  *
  * donde la fila es `{ actor, at, detail, id, kind, requestId, subject }` y el
- * `prev_hash` de la primera son 32 bytes a cero. `verify()` recorre la cadena y
- * se detiene en la primera fila que no cuadra.
+ * `prev_hash` de la primera son 32 bytes a cero. La tabla íntegra es exactamente
+ * los eventos 1 a n, cada uno encadenado con el anterior: `verify()` recorre la
+ * cadena, se detiene en la primera fila que no cuadra y falla también si la
+ * tabla tiene una fila que no está en ella (un id menor que 1).
  *
  * Qué prueba la cadena y qué no. Quien altera una fila, o quita una de en
  * medio, rompe la cadena de ahí en adelante, y `verify()` lo dice. Pero quien
@@ -77,16 +79,38 @@ export type AuditVerification =
   | { ok: true; count: number; head: string | null }
   | {
       ok: false;
-      /** Filas que sí cuadraban antes de la primera que no. */
+      /** Eventos seguidos que sí cuadraban, contados desde el 1. */
       verified: number;
-      /** La fila donde se rompe la cadena; `null` si lo que falla es el punto de control. */
-      brokenAt: number | null;
+      /**
+       * El id de la fila donde se rompe la cadena, o de la que está fuera de ella;
+       * `null` si lo que falla es el punto de control. Es un `bigint` solo cuando
+       * no cabe exacto en un número, cosa que el relayer no escribe nunca.
+       */
+      brokenAt: number | bigint | null;
       reason: string;
     };
 
 interface AuditRow {
   id: number;
   at: number;
+  kind: string;
+  actor: string;
+  subject: string | null;
+  request_id: string | null;
+  detail: string;
+  prev_hash: Uint8Array;
+  hash: Uint8Array;
+}
+
+/**
+ * Una fila como la lee `verify()`: con `id` y `at` en texto. `node:sqlite` no
+ * devuelve un entero que no cabe en un número de JavaScript: lanza. Leídos como
+ * texto, una fila plantada con un id o una fecha así se nombra como cualquier
+ * otra que no cuadra, en vez de cortar la verificación con un error.
+ */
+interface ChainRow {
+  id_text: string;
+  at_text: string;
   kind: string;
   actor: string;
   subject: string | null;
@@ -120,6 +144,12 @@ export function auditRowHash(
 
 const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString("hex");
 
+/** El id de una fila leído como texto: un número si cabe exacto y, si no, un `bigint`, para nombrarlo sin redondear. */
+function exactId(text: string): number | bigint {
+  const id = Number(text);
+  return Number.isSafeInteger(id) ? id : BigInt(text);
+}
+
 function toEvent(row: AuditRow): AuditEvent {
   return {
     id: row.id,
@@ -140,7 +170,8 @@ export class AuditLog {
   private readonly qLast: Statement<{ id: number; hash: Uint8Array }>;
   private readonly qInsert: Statement;
   private readonly qById: Statement<AuditRow>;
-  private readonly qPage: Statement<AuditRow>;
+  private readonly qChain: Statement<ChainRow>;
+  private readonly qOutside: Statement<{ n: number; first: string | null }>;
   private readonly qTail: Statement<AuditRow>;
 
   constructor(db: Db, opts: { now?: (() => number) | undefined } = {}) {
@@ -151,7 +182,14 @@ export class AuditLog {
       "INSERT INTO audit_events (id, at, kind, actor, subject, request_id, detail, prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );
     this.qById = db.prepare<AuditRow>("SELECT * FROM audit_events WHERE id = ?");
-    this.qPage = db.prepare<AuditRow>("SELECT * FROM audit_events WHERE id > ? ORDER BY id LIMIT ?");
+    this.qChain = db.prepare<ChainRow>(
+      "SELECT CAST(id AS TEXT) AS id_text, CAST(at AS TEXT) AS at_text, kind, actor, subject, request_id, detail, prev_hash, hash " +
+        "FROM audit_events WHERE id > ? ORDER BY id LIMIT ?",
+    );
+    /* Lo que la cadena no alcanza: empieza en el 1, y `id < 1` y `id > 0` se reparten todas las filas. */
+    this.qOutside = db.prepare<{ n: number; first: string | null }>(
+      "SELECT count(*) AS n, CAST(min(id) AS TEXT) AS first FROM audit_events WHERE id < 1",
+    );
     this.qTail = db.prepare<AuditRow>("SELECT * FROM audit_events ORDER BY id DESC LIMIT ?");
   }
 
@@ -193,9 +231,12 @@ export class AuditLog {
   }
 
   /**
-   * Recorre toda la cadena. Falla en la primera fila cuyo id no es el siguiente,
-   * cuyo `prev_hash` no es el hash de la anterior o cuyo hash no sale de su
-   * contenido. Con `checkpoint` (lo que publicó `/v1/health` en algún momento)
+   * Comprueba que la tabla es exactamente la cadena: los eventos 1 a n, cada uno
+   * encadenado con el anterior, y ninguna fila más. Recorre la cadena desde el 1
+   * y falla en la primera fila cuyo id no es el siguiente, cuyo `prev_hash` no
+   * es el hash de la anterior o cuyo hash no sale de su contenido; recorrida
+   * entera, falla si queda alguna fila con un id menor que 1, que la cadena no
+   * alcanza. Con `checkpoint` (lo que publicó `/v1/health` en algún momento)
    * comprueba además que esa fila sigue ahí con ese hash: es lo que detecta una
    * cadena recortada o recalculada entera.
    */
@@ -203,18 +244,21 @@ export class AuditLog {
     let previous: Uint8Array = AUDIT_GENESIS;
     let verified = 0;
     for (;;) {
-      const rows = this.qPage.all([verified, VERIFY_PAGE]);
+      const rows = this.qChain.all([verified, VERIFY_PAGE]);
       for (const row of rows) {
-        const broken = (reason: string): AuditVerification => ({ ok: false, verified, brokenAt: row.id, reason });
-        if (row.id !== verified + 1) {
-          return broken(`después del evento ${verified} viene el ${row.id}: falta al menos una fila`);
+        const broken = (reason: string): AuditVerification => ({ ok: false, verified, brokenAt: exactId(row.id_text), reason });
+        const id = verified + 1;
+        if (row.id_text !== String(id)) {
+          return broken(`después del evento ${verified} viene el ${row.id_text}: falta al menos una fila`);
         }
         if (!Buffer.from(row.prev_hash).equals(Buffer.from(previous))) {
           return broken("su prev_hash no es el hash de la fila anterior");
         }
+        const at = Number(row.at_text);
+        if (!Number.isSafeInteger(at)) return broken(`su fecha (${row.at_text}) no es una que el relayer pueda haber escrito`);
         const expected = auditRowHash(previous, {
-          id: row.id,
-          at: row.at,
+          id,
+          at,
           kind: row.kind,
           actor: row.actor,
           subject: row.subject,
@@ -226,6 +270,16 @@ export class AuditLog {
         verified += 1;
       }
       if (rows.length < VERIFY_PAGE) break;
+    }
+
+    const outside = this.qOutside.get();
+    if (outside !== undefined && outside.first !== null) {
+      return {
+        ok: false,
+        verified,
+        brokenAt: exactId(outside.first),
+        reason: `está fuera de la cadena, que empieza en el evento 1 (${outside.n} ${outside.n === 1 ? "fila" : "filas"} con id menor que 1)`,
+      };
     }
 
     const head = verified === 0 ? null : hex(previous);

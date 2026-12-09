@@ -238,7 +238,7 @@ o reemplazo de una fila— y cada fila encadena la anterior:
 |---|---|
 | Alta y retiro de una llave del operador | el id de la llave; en el alta, su clave pública |
 | Emisión de un lote | la llave que firmó, el lote, cuántos códigos, el territorio y el vencimiento |
-| Revocación | la llave que firmó, el selector y qué invitaciones cambió |
+| Revocación | la llave que firmó, el selector y qué invitaciones cambió. Con `--ids`, siempre; con los otros selectores, si esa lista no cabe (más de 2 000 caracteres, ya resumida en rangos), solo cuántas fueron: cada invitación guarda quién la revocó y cuándo |
 | Reserva, canje y liberación de una invitación | la invitación y su tarea; en el canje, la dirección y la transacción |
 | Rechazo de un código que existe (revocado, vencido, ya canjeado…) | la invitación y el motivo; **no** la dirección que lo intentó |
 | Petición de operador rechazada | solo si nombra una llave que consta, y hasta 20 por llave y hora |
@@ -276,7 +276,7 @@ publica `audit.count` y `audit.head`. Guárdalos de vez en cuando en otro sitio.
   credenciales al día: sube `RATE_MINT_DAILY` antes. Los canjes que salen bien no gastan el cupo de
   rechazos por IP, así que muchas personas detrás de la misma red no se bloquean entre sí. Diez
   canjes rechazados en una hora desde esa red —códigos vencidos, revocados o ya usados; un error de
-  tecleo no cuenta— sí la dejan sin poder canjear hasta que pase la hora
+  tecleo no cuenta— sí la dejan sin poder canjear hasta que pase la hora o den las 00:00 UTC
   ([Límites y cupos](api.md#límites-y-cupos)).
 
 ## Índice de eventos

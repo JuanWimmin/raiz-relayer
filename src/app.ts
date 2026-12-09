@@ -160,6 +160,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
      * de logger.ts); `logger` solo acepta opciones. */
     loggerInstance: deps.logger as FastifyBaseLogger,
     bodyLimit: BODY_LIMIT_BYTES,
+    /* Fastify añade sola una ruta HEAD por cada GET. Aquí nada las pide (los
+     * health checks piden GET), y en las rutas del operador cada una sería una
+     * operación firmada más que nadie documentó: se apagan. Un HEAD responde
+     * 404, como cualquier ruta que no existe. */
+    exposeHeadRoutes: false,
     /* Sin `trustProxy`: Fastify no interpreta `X-Forwarded-*`. La IP del
      * cliente la resuelve `createClientIpResolver` con la configuración
      * explícita de `config.clientIp`, y nada más lee `req.ip`. */

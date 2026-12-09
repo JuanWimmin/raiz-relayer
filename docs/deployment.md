@@ -307,7 +307,8 @@ operador, hablan con un relayer por HTTP y no abren ninguna base. Están en
   encendido. Si la tarea es el canje de una invitación, la invitación se cierra con ella, y la
   decisión queda en la auditoría (`job.settled`); todo en una transacción.
 - **`audit verify`** recorre la cadena de [auditoría](operations.md#auditoría) y sale con 1 en la primera fila
-  alterada o que falte. Con `--checkpoint <n>:<hash>` la compara además con un punto de control
+  alterada o que falte, y también si la tabla tiene alguna fila que no está en la cadena. Con
+  `--checkpoint <n>:<hash>` la compara además con un punto de control
   guardado fuera (el `audit.count` y el `audit.head` que publicó `/v1/health` en algún momento):
   es lo que detecta una cadena recortada por el final o reescrita entera. Al terminar muestra el
   punto de control de ese momento. Solo lectura.

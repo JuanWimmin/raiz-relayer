@@ -498,7 +498,9 @@ Aclaraciones:
   del código —no existe, revocado, vencido, de una llave retirada, ya canjeado o en uso por otra
   dirección—. No cuentan un código mal formado (un error de tecleo: `400`), `ALREADY_RESIDENT` (el
   problema es la dirección), un fallo de la red ni un cupo. Agotado el límite, esa IP recibe `429`
-  también con códigos buenos, hasta una hora después de su primer rechazo.
+  también con códigos buenos, hasta una hora después de su primer rechazo o hasta las 00:00 UTC, lo
+  que llegue antes: la cuenta va por el seudónimo del día de la IP y a esa hora empieza de cero,
+  aunque el `Retry-After` haya anunciado más ([qué no impide](threat-model.md#qué-no-impide)).
 - **Vault:** por defecto el cupo por IP (20) es igual al global (20), así que ahí una sola IP sí
   puede gastar el cupo del día. Baja `VAULT_PER_IP_DAILY` si quieres el mismo reparto que en los
   demás.

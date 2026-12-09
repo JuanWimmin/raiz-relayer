@@ -55,7 +55,11 @@ export const INVITE_MAX_LIFETIME_MS = 90 * 86_400_000;
 export const INVITE_CLOCK_TOLERANCE_MS = 120_000;
 /** Invitaciones por página al listar, como mucho. */
 export const INVITE_LIST_MAX = 500;
-/** Más allá de este largo, la lista de ids no se copia al evento de auditoría. */
+/**
+ * Más allá de este largo, la lista de ids no se copia al evento de auditoría.
+ * No vale para una revocación por `ids` de hasta `INVITE_BATCH_MAX` (lo más que
+ * la API admite en una llamada): esa lista se copia siempre, y son unos pocos KB.
+ */
 const AUDIT_IDS_MAX_CHARS = 2_000;
 
 export type InviteStatus = "issued" | "reserved" | "redeemed" | "revoked";
@@ -549,6 +553,8 @@ export class InviteStore {
       }
 
       const touched = compactIds([...result.revoked, ...result.inFlight]);
+      // Quien revoca por `ids` nombra como mucho INVITE_BATCH_MAX por llamada: el evento dice siempre cuáles cambiaron.
+      const listed = (how === "ids" && ids.length <= INVITE_BATCH_MAX) || touched.length <= AUDIT_IDS_MAX_CHARS;
       this.audit.append({
         kind: "invites.revoked",
         actor: `operator:${by.keyId}`,
@@ -560,7 +566,7 @@ export class InviteStore {
           revoked: result.revoked.length,
           inFlight: result.inFlight.length,
           // Qué invitaciones, en rangos. Si la lista no cabe, queda en cada fila (`revoked_at`, `revoked_by`).
-          ids: touched.length <= AUDIT_IDS_MAX_CHARS ? touched : null,
+          ids: listed ? touched : null,
         },
       });
       return result;

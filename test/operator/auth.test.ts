@@ -227,6 +227,9 @@ describe("lo que se rechaza", () => {
     // Otro cuerpo: un byte de más basta.
     expect(auth.verify({ ...forIssue, body: Buffer.concat([body, Buffer.from(" ")]) }, "invites")).toEqual(rejected);
     expect(auth.verify({ ...forIssue, body: new Uint8Array() }, "invites")).toEqual(rejected);
+    // Un cuerpo que llegó y no se leyó (`null`): no lo cubre la firma del cuerpo vacío, ni ninguna otra.
+    expect(auth.verify({ ...forList, body: null }, "invites")).toEqual(rejected);
+    expect(auth.verify({ ...forIssue, body: null }, "invites")).toEqual(rejected);
 
     // Ninguna quemó su nonce: presentadas como se firmaron, valen.
     expect(auth.verify(forIssue, "invites")).toEqual({ ok: true, keyId: KEY_ID });
