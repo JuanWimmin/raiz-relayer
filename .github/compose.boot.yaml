@@ -1,0 +1,14 @@
+# Lo que el workflow `compose-boot` le añade a compose.yaml, y nada más: el
+# archivo de despliegue de CI, que pone como admin una cuenta de un solo uso
+# (scripts/deploy/boot.ts la crea y la fondea con friendbot en cada pasada).
+#
+#   COMPOSE_FILE=compose.yaml:.github/compose.boot.yaml docker compose up -d
+#
+# Todo lo demás —imagen, volumen, puerto, restricciones del contenedor— es el
+# compose.yaml del despliegue de referencia, sin tocar.
+services:
+  relayer:
+    environment:
+      DEPLOYMENTS_FILE: /app/config/deployments.ci.json
+    volumes:
+      - "${BOOT_DIR:?Falta BOOT_DIR}/deployments.ci.json:/app/config/deployments.ci.json:ro"

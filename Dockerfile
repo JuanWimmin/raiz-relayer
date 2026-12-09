@@ -1,11 +1,14 @@
 # syntax=docker/dockerfile:1
 # ──────────────────────────────────────────────────────────────────────────────
-# raiz-relayer — imagen de producción (Fly.io / cualquier runtime Docker).
+# raiz-relayer — imagen de producción (Docker Compose, Fly.io o cualquier runtime
+# de contenedores).
 #
-# Multi-stage: la etapa `build` compila TypeScript con las devDependencies; la
-# etapa `runtime` solo lleva dependencias de producción, dist/ y config/.
+# Dos etapas: `build` compila TypeScript con las devDependencies; `runtime` solo
+# lleva las dependencias de producción, dist/ y config/.
 # No hay secretos aquí ni en la imagen: RELAYER_ADMIN_SECRET llega SIEMPRE por
 # variable de entorno en tiempo de ejecución.
+# `npm ci` corre con --ignore-scripts en las dos etapas: ningún paquete ejecuta
+# código propio al instalarse. Ninguna dependencia de producción lo necesita.
 # ──────────────────────────────────────────────────────────────────────────────
 
 # La imagen base va fijada por digest (el índice multi-arquitectura de Docker Hub):
@@ -17,7 +20,7 @@ FROM node:24.23.0-alpine3.25@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6
 WORKDIR /app
 
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm ci --ignore-scripts
 
 COPY tsconfig.json ./
 COPY src ./src
@@ -33,16 +36,20 @@ ENV NODE_ENV=production \
 
 # Solo dependencias de producción (sin tsx, vitest, typescript…).
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 
 COPY --from=build /app/dist ./dist
 # deployments.testnet.json: IDs de contratos + G… pública del admin (no es secreto).
 COPY config ./config
+COPY LICENSE NOTICE ./
 
 # Nunca root. La imagen oficial trae el usuario `node` (uid 1000).
-# La base de datos (SQLite) vive en /data: ahí se monta un volumen, que hereda este
-# dueño. Tiene que ser un sistema de archivos local; el modo WAL no funciona sobre NFS.
-RUN mkdir -p /data && chown -R node:node /app /data
+# El código queda con dueño root y solo lectura para `node`: el proceso no puede
+# reescribirse a sí mismo, tampoco donde la raíz no se monte de solo lectura.
+# Lo único que escribe es la base de datos (SQLite), en /data: ahí se monta un
+# volumen, que hereda este dueño. Tiene que ser un sistema de archivos local; el
+# modo WAL no funciona sobre NFS.
+RUN mkdir -p /data && chown node:node /data
 USER node
 VOLUME ["/data"]
 
@@ -53,7 +60,23 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD wget -qO- http://127.0.0.1:8080/v1/live || exit 1
 
+# Etiquetas OCI. Van al final para que cambiar de commit no invalide las capas de
+# arriba. La revisión y la versión las pasa quien construye:
+#   docker build --build-arg REVISION="$(git rev-parse HEAD)" \
+#     --build-arg VERSION="$(node -p "require('./package.json').version")" .
+# Sin ellas la imagen dice que no lo sabe, en vez de afirmar algo que nadie comprobó.
+ARG SOURCE=https://github.com/JuanWimmin/raiz-relayer
+ARG REVISION=unknown
+ARG VERSION=0.0.0-unknown
+LABEL org.opencontainers.image.title="raiz-relayer" \
+      org.opencontainers.image.description="Relayer de RAÍZ para Stellar testnet. Solo testnet, sin auditoría de seguridad, no apto para dinero real." \
+      org.opencontainers.image.source="${SOURCE}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
 # El servidor no migra por su cuenta: antes de arrancarlo por primera vez (y en cada
 # actualización que traiga migraciones) se corre, con el mismo volumen:
 #   docker run --rm -v <volumen>:/data <imagen> node dist/cli.js migrate
+# compose.yaml lo hace solo, con el servicio `migrate`.
 CMD ["node", "dist/index.js"]

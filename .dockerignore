@@ -1,6 +1,7 @@
 node_modules
 dist
 coverage
+reports
 .git
 .github
 .env
@@ -8,3 +9,8 @@ coverage
 *.md
 test
 scripts
+# La base local de desarrollo no entra en el contexto de la construcción.
+data
+*.db
+*.db-wal
+*.db-shm
