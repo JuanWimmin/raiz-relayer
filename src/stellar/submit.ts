@@ -26,14 +26,17 @@
  * con un hash en vuelo, devolvemos TX_TIMEOUT con ese hash y NO reconstruimos.
  *
  * Lo que NO cuenta como rechazo, ni en el primer envío:
- *  - `txBadSeq`, `txTooLate` y `txInsufficientFee`. Es lo que contesta la red a
- *    una segunda entrega de un sobre que ya entró, y algo entre el relayer y el
- *    nodo (un balanceador que reintenta, un proveedor de RPC con failover) puede
- *    entregar dos veces el mismo POST sin que el relayer lo vea. stellar-core
- *    mira el límite de su cola (`TransactionQueue::canAdd`: txInsufficientFee)
- *    y el `maxTime` del sobre (`commonValidPreSeqNum`: txTooLate) ANTES que la
- *    secuencia (`commonValid`: txBadSeq), así que esa segunda entrega puede
- *    recibir cualquiera de los tres.
+ *  - `txBadSeq`, `txTooLate` y `txInsufficientFee`. Es lo que puede contestar la
+ *    red a una segunda entrega de un sobre que ya entró, si el nodo no lo tiene
+ *    baneado (stellar-core banea 10 ledgers el sobre que aplica y, en ese
+ *    tiempo, contesta TRY_AGAIN_LATER, que aquí ya se trata como reenviar). Algo
+ *    entre el relayer y el nodo (un balanceador que reintenta, un proveedor de
+ *    RPC con failover) puede entregar dos veces el mismo POST sin que el relayer
+ *    lo vea. stellar-core mira el límite de su cola (`TransactionQueue::canAdd`:
+ *    txInsufficientFee) y el `maxTime` del sobre (`commonValidPreSeqNum`:
+ *    txTooLate) ANTES que la secuencia (`commonValid`: txBadSeq), así que esa
+ *    segunda entrega puede recibir cualquiera de los tres. Un txInsufficientFee
+ *    llega sobre todo de otro nodo, tras un failover, con la cola llena.
  *  - Cualquier `status` que no sea ERROR (un RPC más nuevo que el SDK, o un
  *    intermediario fuera de la especificación: el SDK no valida ese campo).
  * En los dos casos se pregunta por el hash, como tras un reenvío, y decide la red.

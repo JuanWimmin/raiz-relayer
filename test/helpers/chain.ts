@@ -14,12 +14,17 @@
  *    fallo), la secuencia de la cuenta avanza;
  *  - un sobre en espera cuyo `maxTime` ya pasó se descarta: no se aplica nunca;
  *  - a un envío contesta en el orden de stellar-core (`TransactionQueue::canAdd`
- *    y `TransactionFrame::commonValid`): DUPLICATE si el sobre ya está en
- *    espera; txInsufficientFee si la cola está llena (`congested`), porque el
- *    límite de la cola se mira antes de validar el sobre; txTooLate si ya pasó
- *    su `maxTime`, porque se mira antes que la secuencia; y txBadSeq si su
- *    secuencia no es la siguiente, también porque ya se aplicó. Así, la segunda
- *    entrega de un sobre ya aplicado no siempre recibe txBadSeq.
+ *    y `TransactionFrame::commonValid`) para un sobre que el nodo no tiene
+ *    baneado: DUPLICATE si el sobre ya está en espera; txInsufficientFee si la
+ *    cola está llena (`congested`), porque el límite de la cola se mira antes de
+ *    validar el sobre; txTooLate si ya pasó su `maxTime`, porque se mira antes
+ *    que la secuencia; y txBadSeq si su secuencia no es la siguiente, también
+ *    porque ya se aplicó. Así, la segunda entrega de un sobre ya aplicado no
+ *    siempre recibe txBadSeq. El baneo no está modelado: un nodo real banea 10
+ *    ledgers el sobre que aplica (y el que su cola rechaza), y a otra entrega en
+ *    ese tiempo contesta TRY_AGAIN_LATER. Por eso, en la red de verdad, un
+ *    txInsufficientFee a un sobre que ya entró llega sobre todo de otro nodo, el
+ *    de un failover, que aún no lo tiene y tiene la cola llena.
  *
  * `behavior` decide qué hace la red con lo que le llega:
  *   ok      lo aplica con éxito en el siguiente ledger
@@ -138,7 +143,8 @@ export class FakeChain {
   /**
    * La cola del nodo está llena y la comisión del sobre no basta para entrar en
    * ella: un envío recibe txInsufficientFee antes de que se mire nada más del
-   * sobre (salvo que ya esté en espera), como en stellar-core.
+   * sobre (salvo que ya esté en espera), como en stellar-core cuando el nodo no
+   * lo tiene baneado (arriba).
    */
   congested = false;
   private readonly held: Array<() => void> = [];

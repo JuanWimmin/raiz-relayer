@@ -7,8 +7,12 @@
  * Todo corre con la app, el servicio y el diario REALES sobre una base en disco
  * y la red de mentira de test/helpers/chain.ts con sus reglas intactas: cada
  * sobre se aplica como mucho una vez, en su secuencia y antes de su `maxTime`, y
- * a cada envío contesta en el orden de stellar-core. Las dos subclases de aquí
- * no tocan esas reglas ni mienten: solo cambian cómo le llega al relayer la
+ * a cada envío contesta en el orden de stellar-core, salvo el baneo, que no
+ * modela: un nodo al día que ya aplicó el sobre lo tiene baneado 10 ledgers y
+ * contestaría TRY_AGAIN_LATER. Lo que reciben aquí las segundas entregas es lo
+ * que contesta un nodo que no lo tiene baneado (pasado ese tiempo, o uno que
+ * aún no ha visto el sobre, tras un failover). Las dos subclases de aquí no
+ * tocan esas reglas ni mienten: solo cambian cómo le llega al relayer la
  * respuesta de un envío.
  */
 import { join } from "node:path";

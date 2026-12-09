@@ -629,7 +629,9 @@ describe("submitTransaction", () => {
 
   it("(5) un ERROR del primer envío que la red da después de mirar la secuencia (txInsufficientBalance) sí es un rechazo: TX_FAILED en el acto, sin poll ni rebuild", async () => {
     // stellar-core mira el saldo para la comisión después de la secuencia: a una segunda
-    // entrega de un sobre ya aplicado le habría contestado txBadSeq. Esto prueba que no entró.
+    // entrega de un sobre ya aplicado le habría contestado TRY_AGAIN_LATER (si lo tiene
+    // baneado), txTooLate o txBadSeq, no esto. Con un nodo al día, esto prueba que no entró
+    // (un nodo rezagado es un límite declarado en docs/operations.md).
     const rpc = new FakeRpc();
     rpc.sendQueue = [sendError(txResult(xdr.TransactionResultResult.txInsufficientBalance()))];
 
@@ -945,9 +947,11 @@ describe("submitTransaction", () => {
 
 /**
  * Las tres respuestas de un envío que no prueban que la red no aceptara el sobre,
- * ni en el primer envío: son las que stellar-core da a una SEGUNDA entrega de un
- * sobre que ya entró. Mira el límite de la cola (txInsufficientFee) y el maxTime
- * (txTooLate) antes que la secuencia, y la secuencia gastada da txBadSeq.
+ * ni en el primer envío: son las que stellar-core puede dar a una SEGUNDA entrega
+ * de un sobre que ya entró, si no lo tiene baneado (al que aplica lo banea 10
+ * ledgers y contesta TRY_AGAIN_LATER). Mira el límite de la cola
+ * (txInsufficientFee: sobre todo otro nodo, tras un failover, con la cola llena) y
+ * el maxTime (txTooLate) antes que la secuencia, y la secuencia gastada da txBadSeq.
  */
 const NOT_PROOF = [
   { code: "txBadSeq", answer: () => sendError(txResult(xdr.TransactionResultResult.txBadSeq())) },
