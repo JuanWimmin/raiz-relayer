@@ -20,7 +20,7 @@
 # actualizaciones. Si cambia la versión de Node, cambiar también .nvmrc.
 
 # ── Etapa 1: build ────────────────────────────────────────────────────────────
-FROM node:24.23.0-alpine3.25@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 AS build
+FROM node:26.14.0-alpine3.25@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb AS build
 WORKDIR /app
 
 COPY package.json package-lock.json ./
@@ -31,7 +31,7 @@ COPY src ./src
 RUN npm run build
 
 # ── Etapa 2: runtime ──────────────────────────────────────────────────────────
-FROM node:24.23.0-alpine3.25@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 AS runtime
+FROM node:26.14.0-alpine3.25@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production \
