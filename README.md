@@ -45,10 +45,10 @@ firmante (`GB42NCO6…`): la maestra —la que viajó en el APK 0.1.0— tiene p
 3. Validación zod estricta de bodies (≤ 8 KB) → **preflights** (existencia de cuenta/contrato, trustline, `get_merchant`, balance del admin).
 4. **Cupos durables** (tabla `quota_windows` de SQLite): por IP y día en cada `POST`, por address (faucet 1/10 min) y diarios UTC globales por endpoint; sobreviven a un reinicio. El limitador por IP y minuto (60/min) sigue en memoria. La IP [no se guarda ni se escribe en un log](#la-ip-del-cliente): la clave es su seudónimo del día.
 5. **Cola serializada** (`SerialQueue`): una transacción a la vez porque hay **una** cuenta admin = **un** sequence number.
-6. Pipeline único `submit()`: simulate → assemble → sign → send → poll, con deadline de 70 s (y 15 s por request al RPC), reintentos ante propagación RPC y **política anti doble gasto** (máx. 1 rebuild, solo si la tx anterior es `NOT_FOUND` y su `maxTime` venció).
+6. Pipeline único `submit()`: simulate → assemble → sign → send → poll, con deadline de 70 s (y 15 s por request al RPC) y reintentos ante propagación RPC. **Política anti doble gasto:** cada sobre firmado se escribe en el [diario de tareas](#diario-de-tareas) antes de enviarse, y mientras no se sepa qué pasó con él no se firma ningún otro. Como mucho hay un segundo sobre por tarea, y solo si consta que el primero no se aplicó: la red lo rechazó al recibirlo o lo cerró en un ledger con fallo.
 7. **Allowlist de 6 contratos** (`pool, governance, treasury, rewards, yield_adapter, usdc_sac` de `config/deployments.testnet.json`); cualquier otro `contractId` se rechaza.
 8. Errores de contrato **atribuidos al contrato que falló** (eventos de diagnóstico), porque los códigos numéricos colisionan entre Pool, Governance, adapter y SAC.
-9. `idempotency-key` opcional → misma respuesta durante 10 min; peticiones concurrentes comparten la promesa. Un `TX_TIMEOUT` con `txHash` también se cachea (reintentar con la misma key devuelve el mismo hash y **no re-firma**).
+9. `idempotency-key` opcional y **durable**: cada operación aceptada es una tarea del [diario](#diario-de-tareas), en la base de datos. Reintentar con la misma key devuelve lo que pasó en la cadena —también después de un reinicio o de matar el proceso— durante 24 h desde que la tarea terminó; las peticiones concurrentes comparten la promesa. Con un sobre en vuelo la respuesta es `TX_TIMEOUT` con su `txHash` y **no se re-firma**.
 10. Logs pino [sin datos de quien llama](#qué-se-escribe-en-los-logs): de una petición, el método, la ruta registrada y el seudónimo de la IP; nunca la IP, la URL, las cabeceras ni el cuerpo. Con `redact` para cualquier campo que huela a secreto.
 
 ---
@@ -62,18 +62,36 @@ Todas las rutas —también `GET /v1/live`, `GET /v1/health` y las inexistentes:
 bajo el limitador por IP y minuto, y cada `POST` tiene además sus [cupos](#límites-y-cupos): por IP
 y día, por address (faucet) y globales por día.
 
-**Idempotencia (opcional):** header `idempotency-key` (≤ 64 chars) → la misma respuesta durante
-10 min; misma key con body distinto → `422 IDEMPOTENCY_MISMATCH`; peticiones concurrentes con la
-misma key esperan la misma promesa (no se firma dos veces).
+**Idempotencia (opcional, durable):** header `idempotency-key` (≤ 64 chars). Cada operación que
+pasa la validación y los preflights queda registrada como una tarea en la base de datos
+([diario de tareas](#diario-de-tareas)), y reintentar con la misma key devuelve **lo que pasó con
+esa tarea**, no una ejecución nueva:
 
-Los errores **no** se cachean (un `RPC_UNREACHABLE`, `RATE_LIMITED`, etc. se puede reintentar con
-la misma key y vuelve a ejecutarse), con **una excepción**: `503 TX_TIMEOUT` con `details.txHash`
-**sí se cachea 10 min por `idempotency-key`**. Ese error significa que el envelope ya salió firmado
-y puede aplicarse todavía; reintentar con la misma key devuelve el **mismo** `TX_TIMEOUT` con el
-**mismo** `txHash` y **NO re-firma** (si re-firmara con secuencia nueva habría doble gasto, p. ej.
-dos `deposit_idle_to_vault`). La app debe esperar ~1 min y consultar/refrescar ese hash (RPC
-`getTransaction`), no repetir la operación. Un `TX_TIMEOUT` con `txHash: null` (la cola venció
-antes de enviar nada) no se cachea y sí es seguro reintentar.
+| La tarea… | Reintento con la misma key |
+|---|---|
+| se aplicó | la misma respuesta `200`, durante 24 h (`IDEMPOTENCY_TTL_MS`) contadas desde que terminó |
+| está corriendo en este proceso | espera la misma promesa (no se firma dos veces) |
+| dejó un sobre firmado del que aún no se sabe el resultado | el relayer le pregunta a la red y responde lo que pasó: el `200` con ese hash si se aplicó, `502 TX_FAILED` si se aplicó con fallo, `503 TX_EXPIRED` si caducó sin aplicarse y, si sigue sin saberse, `503 TX_TIMEOUT` con el **mismo** `details.txHash`. Nunca re-firma |
+| falló de forma definitiva y no dejó nada en vuelo | la key queda libre: la operación se ejecuta de nuevo |
+| no se pudo determinar | `503 TX_OUTCOME_UNKNOWN`, no reintentable, hasta que quien opera la cierre ([runbook](#runbook-una-tarea-en-revisión)) |
+
+Misma key con body distinto → `422 IDEMPOTENCY_MISMATCH`. La key vale por endpoint. Todo esto sale
+de la base y no de la memoria: vale igual después de un reinicio, de un redeploy o de un `SIGKILL`.
+
+Un error deja la key libre (un `RPC_UNREACHABLE`, un `RATE_LIMITED`, un `TX_FAILED`… se pueden
+reintentar con la misma key y vuelven a ejecutarse), **salvo cuando hay un sobre firmado cuyo
+resultado no se conoce**. Ahí la respuesta es siempre `503 TX_TIMEOUT` con `details.txHash`, diga lo
+que diga el error que cortó la petición: el envelope puede aplicarse todavía, y re-firmar con una
+secuencia nueva sería doble gasto (p. ej. dos `deposit_idle_to_vault`). La app debe reintentar **con
+la misma key** al cabo de unos segundos —recibirá lo que pasó en la cadena— o consultar ese hash
+(RPC `getTransaction`); nunca repetir la operación con una key nueva. Un `TX_TIMEOUT` con
+`txHash: null` significa que no salió nada y sí es seguro reintentar: la cola venció antes de
+firmar, o (`details.stage: "pending"`) el relayer espera el resultado del sobre de otra operación y
+no firma ninguno más hasta tenerlo.
+
+Sin `idempotency-key` la tarea se registra igual —el diario es lo que impide el doble envío— pero
+el cliente no tiene con qué preguntar por ella: tras un `TX_TIMEOUT` con hash solo le queda consultar
+el hash.
 
 ### Envelope
 
@@ -107,10 +125,15 @@ antes de enviar nada) no se cachea y sí es seguro reintentar.
 | 503 | `RPC_UNREACHABLE` | RPC/Horizon caídos o sin responder a tiempo (`/v1/health` corta a los 8 s; cada request al RPC a los `RPC_REQUEST_TIMEOUT_MS`). En `/v1/health`, `details.reason` dice por qué ([tabla](#get-v1health-público-cache-10-s)) |
 | 503 | `QUEUE_FULL` | cola > `QUEUE_CAP` (20) |
 | 503 | `RESTORE_REQUIRED` | TTL vencido en entradas de Blend (vault) |
-| 503 | `TX_TIMEOUT` | deadline vencido con tx en vuelo; `details.txHash` — **puede aplicarse después**. Con `txHash` se cachea 10 min por `idempotency-key`: reintentar con la misma key devuelve el mismo hash y no re-firma |
+| 503 | `TX_TIMEOUT` | Hay un envelope firmado del que todavía no se sabe el resultado; `details.txHash` — **puede aplicarse después**. Reintentar con la misma `idempotency-key` devuelve lo que pasó en la cadena y nunca re-firma. Con `txHash: null` no salió nada: la cola venció antes de firmar, o (`details.stage: "pending"`) el relayer espera el resultado del sobre de otra operación |
+| 503 | `TX_EXPIRED` | El envelope caducó sin aplicarse (`details.txHash`): no pasó nada en la cadena. Reintentable, también con la misma key |
+| 503 | `TX_OUTCOME_UNKNOWN` | No se pudo determinar si el envelope se aplicó (`details.txHash`, `details.jobId`). **No reintentable**: la tarea queda en revisión hasta que quien opera la cierre ([runbook](#runbook-una-tarea-en-revisión)) |
+| 503 | `RELAYER_RESTARTED` | El relayer se reinició antes de firmar nada por esa operación. Es el código con el que la tarea queda anotada en el diario (`jobs list`); hoy ninguna respuesta HTTP lo lleva, porque su key queda libre y el reintento se ejecuta de nuevo |
 | 500 | `INTERNAL` | error no clasificado, o relayer mal desplegado: la cuenta admin no existe en la red, o `RPC_URL` es de otra red que `NETWORK` (`details.reason: "network_mismatch"`) |
 
-`retryable: true` solo en `RATE_LIMITED`, `RPC_UNREACHABLE`, `QUEUE_FULL`, `TX_TIMEOUT`, `RESTORE_REQUIRED`.
+`retryable: true` solo en `RATE_LIMITED`, `RPC_UNREACHABLE`, `QUEUE_FULL`, `TX_TIMEOUT`, `RESTORE_REQUIRED`,
+`TX_EXPIRED` y `RELAYER_RESTARTED`. `TX_OUTCOME_UNKNOWN` es un 503 **no** reintentable: no se sabe
+si se aplicó, y repetir la operación podría ejecutarla dos veces.
 
 ### `GET /v1/live` (público, sin red)
 
@@ -131,7 +154,8 @@ Es lo que sondean el `[[http_service.checks]]` de `fly.toml` y el `HEALTHCHECK` 
       "faucet": { "enabled": true, "amountStroops": "200000000", "adminUsdcStroops": "3412750000", "remainingToday": 50 },
       "limits": { "faucetPerAddressMinutes": 10, "faucetDaily": 50, "registerDaily": 20, "mintDaily": 20, "vaultDaily": 20,
                   "faucetPerIpDaily": 10, "registerPerIpDaily": 10, "mintPerIpDaily": 10, "vaultPerIpDaily": 20 },
-      "vaultEndpoints": true, "queue": { "pending": 0 }, "version": "0.3.1", "uptimeSeconds": 123 }
+      "vaultEndpoints": true, "queue": { "pending": 0 }, "jobs": { "inFlight": 0, "needsReview": 0 },
+      "version": "0.3.1", "uptimeSeconds": 123 }
 503 { "ok": false, "error": { "code": "RPC_UNREACHABLE", "message": "…", "retryable": true,
                               "details": { "stage": "networkInfo", "reason": "network" } } }
 ```
@@ -168,6 +192,12 @@ si falla, actualizar `@stellar/stellar-sdk`. La app no usa este campo.
 son los diarios por IP. Todos sus valores son **enteros**, y así deben seguir: la app los lee como
 `Map<String, Int>` (admite claves nuevas, no otros tipos). `faucet.remainingToday` es lo que queda
 hoy del cupo **global** del faucet.
+
+`jobs` cuenta las tareas abiertas del [diario](#diario-de-tareas) (para quien opera; la app no usa
+este campo): `inFlight`, las que tienen un sobre firmado del que aún no se sabe el resultado —lo
+normal es 0, o 1 durante unos segundos—, y `needsReview`, las que el relayer no pudo determinar.
+**`needsReview` distinto de cero pide una persona** ([runbook](#runbook-una-tarea-en-revisión)). Se
+leen de la base en cada llamada, sin caché y sin red.
 
 **Quién firma** (para quien opera; la app no usa estos campos): `admin` es la **cuenta** admin
 (`deployments.admin`: origen de las transacciones y dueña del USDC del faucet). `signer` es la
@@ -297,8 +327,8 @@ Opcionales (default entre paréntesis):
 | `JOB_TIMEOUT_MS` | `90000` | Timeout duro del job. Regla validada al arrancar: `JOB_TIMEOUT_MS >= JOB_DEADLINE_MS + RPC_REQUEST_TIMEOUT_MS + 5000` (el deadline puede vencer en mitad de una request al RPC que aún tarda hasta `RPC_REQUEST_TIMEOUT_MS`) |
 | `SUBMIT_ATTEMPTS` | `5` | Reintentos de `sendTransaction` ante `TRY_AGAIN_LATER` / red |
 | `SUBMIT_BACKOFF_MS` | `3000` | Espera entre reintentos |
-| `TX_TIMEOUT_SECONDS` | `30` | `maxTime` de la transacción |
-| `IDEMPOTENCY_TTL_MS` | `600000` | Vida de la caché de `idempotency-key` (10 min) |
+| `TX_TIMEOUT_SECONDS` | `30` | `maxTime` de la transacción. Es también lo máximo que un sobre puede quedar «en vuelo»: pasado ese tiempo la red ya no lo aplica |
+| `IDEMPOTENCY_TTL_MS` | `86400000` | Cuánto responde una tarea terminada por su `idempotency-key`, **contado desde que terminó** (24 h). Pasado ese plazo se borra del diario. Tiene que ser más largo que cualquier caída razonable del relayer: con 10 min, un reintento tras media hora sin servicio ejecutaría la operación dos veces |
 | `HEALTH_CACHE_MS` | `10000` | Caché de `/v1/health` (la ida a RPC/Horizon se corta a los 8 s, fijo) |
 | `DATABASE_PATH` | `./data/relayer.db` | Archivo de la [base de datos](#base-de-datos-sqlite). En la imagen de contenedor, `/data/relayer.db`. Debe estar en un sistema de archivos local |
 | `MIGRATE_ON_START` | `false` | `true` → si faltan migraciones, el servidor las aplica al arrancar en vez de negarse. Para plataformas donde no se puede correr un paso previo con el volumen montado |
@@ -335,9 +365,8 @@ reintentable.
 ## Base de datos (SQLite)
 
 > **Estado en `main`:** la base se crea, se migra, se respalda y se restaura, y el servidor la exige
-> al arrancar. Ya guarda los **cupos** (`quota_windows`) y las sales del seudónimo de IP
-> (`daily_salts`). La idempotencia y el diario de tareas siguen en memoria y pasan a ella en los
-> cambios siguientes de la 0.4.0.
+> al arrancar. Guarda los **cupos** (`quota_windows`), las sales del seudónimo de IP
+> (`daily_salts`) y el **diario de tareas**, con la idempotencia (`jobs` y `job_attempts`).
 
 El relayer guarda su estado en un archivo de SQLite, con el módulo `node:sqlite` que trae Node 24:
 no hay addon nativo ni binario que se descargue al instalar. Ese módulo está en "release
@@ -378,11 +407,13 @@ npm run cli -- migrate                 # en desarrollo (tsx)
 node dist/cli.js migrate               # compilado, y dentro de la imagen
 node dist/cli.js backup /ruta/relayer-2026-12-11.snapshot
 node dist/cli.js restore /ruta/relayer-2026-12-11.snapshot
+node dist/cli.js jobs list --state needs_review
+node dist/cli.js jobs settle 41 --applied --ledger 4365500
 ```
 
-Los tres leen `DATABASE_PATH` (o `--db <ruta>`) y nada más: no necesitan `RELAYER_ADMIN_SECRET`.
-Salen con 0 si todo fue bien, con 1 si el comando falló (una línea `Error [CÓDIGO]: …`) y con 2 si
-el uso es incorrecto.
+Todos leen `DATABASE_PATH` (o `--db <ruta>`) y nada más: no necesitan `RELAYER_ADMIN_SECRET` y
+ninguno toca la red. Salen con 0 si todo fue bien, con 1 si el comando falló (una línea
+`Error [CÓDIGO]: …`) y con 2 si el uso es incorrecto.
 
 - **`backup <archivo>`** escribe una instantánea consistente en un solo archivo y, al lado,
   `<archivo>.sha256` (formato de `sha256sum`, se comprueba con `sha256sum -c`). Se puede correr
@@ -393,11 +424,110 @@ el uso es incorrecto.
   abierta**: hay que detener el relayer antes. Si la base que había tenía datos, queda guardada en
   `<base>.pre-restore-<fecha>`. Si algo falla, la base queda como estaba.
 
+- **`jobs list`** muestra las tareas del [diario](#diario-de-tareas), las más recientes primero
+  (`--state <estado>`, `--limit <n>` —50 por defecto—, `--json`). De cada una, su estado, el código
+  de su error y sus sobres, con el hash y el número de secuencia. **No muestra** la entrada de la
+  operación, su `idempotency-key` ni el sobre firmado. Abre la base en solo lectura.
+- **`jobs settle <id>`** cierra a mano una tarea en revisión, después de comprobar su hash en un
+  explorador ([runbook](#runbook-una-tarea-en-revisión)): `--applied --ledger <n>` o
+  `--not-applied`. Solo actúa sobre tareas en `needs_review`. Se puede correr con el relayer
+  encendido.
+
+`jobs` nunca crea ni migra una base: con una ruta mal escrita o un esquema atrasado, falla y lo dice.
+
 El checksum importa: SQLite no guarda uno por página, así que un byte cambiado dentro de un dato
 pasa su comprobación de integridad. Solo el SHA-256 lo detecta, y hay un test que lo demuestra.
 
 Es una herramienta local, no un servicio de respaldo: dónde se guardan las instantáneas, cada
 cuánto y cuántas se conservan lo decide quien opera el relayer.
+
+---
+
+## Diario de tareas
+
+Cada operación que pasa la validación y los preflights se escribe en la base **antes** de firmar
+nada, y cada sobre firmado, **antes** de enviarse. Con eso el relayer puede contestar, también
+después de que lo maten, a la única pregunta que importa: ¿esta operación se aplicó en la cadena?
+
+- **`jobs`**: una fila por operación aceptada, creada en la misma transacción que consume sus
+  cupos. Guarda el tipo de operación, su `idempotency-key` (si vino), el hash del body, el resultado
+  o el error, y hasta cuándo responde por su key.
+- **`job_attempts`**: una fila por sobre firmado, con su hash, el sobre, su número de secuencia, su
+  `maxTime` y lo que pasó con él. **En toda la base solo puede haber un sobre sin resultado** (lo
+  impide un índice único): la cuenta admin tiene un solo número de secuencia, y firmar otro sobre
+  sin saber qué pasó con el anterior es justo el doble gasto que esto evita.
+
+| Estado de la tarea | Significa | Su `idempotency-key` |
+|---|---|---|
+| `accepted` | registrada y con sus cupos consumidos; todavía no se firmó nada | ocupada |
+| `in_flight` | se firmó un sobre y la tarea no ha terminado | ocupada |
+| `succeeded` | el sobre se aplicó; guarda su `txHash` y su `ledger` | responde lo mismo 24 h desde que terminó |
+| `failed` | terminó sin aplicarse, o se aplicó con fallo | libre |
+| `aborted` | el proceso murió antes de firmar nada (`RELAYER_RESTARTED`) | libre |
+| `needs_review` | no se pudo saber si se aplicó | ocupada hasta que una persona la cierre |
+
+Un sobre pasa de `pending` a `success`, `failed`, `expired`, `rejected` (la red no lo aceptó al
+recibirlo) o `unknown`. Las tareas terminadas se borran del diario cuando vence su plazo, con sus
+sobres; las abiertas y las que esperan revisión no se borran nunca.
+
+### Cómo se decide qué pasó con un sobre
+
+El relayer le pregunta a la red por el hash (`getTransaction`). «No se aplicó» solo se anota **con
+prueba**:
+
+1. La red dice que se aplicó, bien o con fallo: es definitivo.
+2. No lo conoce y el último ledger cerró **antes** del `maxTime` del sobre: todavía puede aplicarse.
+   Se reenvía **el mismo sobre** —la red lo aplica como mucho una vez— y se sigue preguntando.
+3. No lo conoce, el último ledger cerró **después** de `maxTime` y la historia que conserva ese RPC
+   cubre toda la vida del sobre, con una hora de margen: caducó sin aplicarse (`TX_EXPIRED`).
+4. No lo conoce pero su historia no llega tan atrás (el relayer estuvo caído más que la retención
+   del RPC —7 días en el RPC público de testnet, según [la sonda](#tests)—, o el RPC acaba de
+   arrancar): se lee la secuencia de la cuenta, en un ledger igual o posterior al que probó el
+   vencimiento. Si es menor que la del sobre, esa secuencia nunca se gastó: caducó. Si no, se le
+   pregunta a Horizon por el hash.
+5. Si Horizon tampoco lo conoce, no hay forma de saberlo: la tarea queda en `needs_review`
+   (`TX_OUTCOME_UNKNOWN`). No se reintenta sola; la cierra una persona
+   ([runbook](#runbook-una-tarea-en-revisión)).
+
+La hora del último ledger sale de la propia respuesta de `getTransaction` o, si falta, de
+`getHealth`. Nunca de `getLatestLedger`: ahí el SDK decodifica el ledger, y un protocolo nuevo lo
+rompe ([incidente](docs/evidencia/incidente_health_protocolo30.md)). El envío tampoco lo usa ya.
+
+Esto corre en cuatro momentos: **al arrancar**; **a la cabeza de cada operación**, antes de pedir
+la secuencia (una sola consulta: si el sobre anterior sigue sin resultado, esa operación responde
+`TX_TIMEOUT` con `txHash: null` y no firma nada); **cuando llega un reintento** con la key de la
+tarea; y **cada 15 s** mientras haya un sobre pendiente, aunque no llegue nadie.
+
+### Después de una caída
+
+Al arrancar, antes de atender a nadie, el relayer cierra lo que el proceso anterior dejó a medias:
+
+- Tareas que no llegaron a firmar nada → `aborted`, con la key libre. No pasó nada en la cadena.
+- La tarea con un sobre sin resultado → se queda como está, y se le pregunta a la red en el primer
+  turno de la cola: cualquier petición que llegue espera detrás y no firma nada hasta que se sepa.
+  Si el RPC no contesta, el relayer arranca igual y sigue preguntando.
+
+Si había algo abierto lo dice en **una** línea `warn` del log, `diario de tareas: el proceso
+anterior dejó tareas abiertas`, con cuántas abortó (`aborted`), el hash del sobre pendiente
+(`pendingTxHash`) y cuántas esperan revisión (`needsReview`). El sobre no va al log.
+
+### Lo que esto no hace
+
+- **No devuelve cupos.** Los de una tarea que terminó `failed` o `aborted` quedan consumidos:
+  una petición cortada por un reinicio gasta cupo otra vez al reintentarse.
+- **No sirve de historial.** Una tarea terminada se borra a las 24 h de terminar.
+- **No adivina.** Cuando ni el RPC ni Horizon pueden decir qué pasó, hace falta una persona.
+- **`jobs settle` confía en quien lo ejecuta** y todavía no deja registro de quién cerró qué.
+- **La regla 3 supone que el reloj de la máquina no va más de una hora por delante del de la red**
+  en el momento de firmar: compara la historia del RPC (reloj de la red) con el momento en que se
+  firmó el sobre (reloj de la máquina). Con un reloj más adelantado que eso **y** el relayer caído
+  casi tanto como la retención del RPC, podría dar por caducado un sobre que sí se aplicó. Mantén la
+  hora de la máquina sincronizada (NTP).
+- **La base no recuerda de qué red ni de qué cuenta es.** No reutilices un archivo de base en un
+  despliegue con otra cuenta admin u otra red.
+- **Protege de la muerte del proceso, no de perder el disco.** Lo confirmado sobrevive a un
+  `SIGKILL` (hay un test que mata el proceso de verdad); si se pierde el volumen, se pierde el
+  diario, y con él la memoria de qué se firmó.
 
 ---
 
@@ -434,8 +564,8 @@ global: 1 de mint, 1 de registro y 2 de vault (se rechazan al simular; ver
 
 ```bash
 npm run typecheck   # tsc sobre src/ y test/
-npm test            # vitest: cupos (memoria y SQLite), seudónimo y origen de la IP, logs, cola, idempotencia, encode ScVal, errores, firmante (Horizon falso), submit (RPC falso), rutas (fastify.inject), base de datos y CLI
-npm run test:ci     # lo mismo con cobertura (umbral del 90 % en src/db) y reporte JUnit en reports/junit.xml; es lo que corre CI
+npm test            # vitest: cupos (memoria y SQLite), seudónimo y origen de la IP, logs, cola, idempotencia, diario de tareas (matriz de caídas y SIGKILL real), encode ScVal, errores, firmante (Horizon falso), submit (RPC falso), rutas (fastify.inject), base de datos y CLI
+npm run test:ci     # lo mismo con cobertura (umbral del 90 % en src/db y src/journal) y reporte JUnit en reports/junit.xml; es lo que corre CI
 ```
 
 Los tests que respaldan una afirmación del modelo de amenazas llevan su identificador en el nombre,
@@ -443,6 +573,18 @@ por ejemplo `[TM-DUR-04]`. Los de la base de datos trabajan sobre archivos reale
 temporal, con los mismos ajustes que producción; algunos lanzan un segundo proceso de Node para
 comprobar el comportamiento entre procesos (base en uso, `SIGKILL`) y tres arrancan el servidor de
 verdad. Ninguno usa la red.
+
+Los del diario de tareas (`test/journal/`) usan una red de mentira que se comporta como la de
+verdad en lo que importa: aplica cada sobre como mucho una vez, exige la secuencia siguiente y
+respeta `maxTime`; y apunta lo que el relayer nunca debe hacer: mandar un sobre mientras otro
+todavía puede aplicarse. Sobre ella corre la **matriz de caídas**: el
+proceso muere en cinco puntos (después de aceptar la tarea, después de escribir el sobre, después
+de enviarlo, cuando la red ya cerró el ledger, y al anotar el resultado) con cuatro comportamientos
+de la red (aplica, falla, nunca responde, deja caducar el sobre). En las veinte combinaciones se
+comprueba que todo sobre que llegó a la red estaba antes en el diario, que no hay más de una
+aplicación por tarea y que lo que el relayer responde es lo que pasó. Tres tests más lanzan el
+relayer en **otro proceso** y lo matan con `SIGKILL` de verdad.
+
 
 El test de respaldo y restauración parte de una instantánea versionada,
 `test/fixtures/relayer-v1.snapshot.db`, con su `.sha256`. Su receta está en
@@ -472,7 +614,10 @@ Responde a lo que los tests unitarios no pueden ver —¿esta versión, con el S
 entiende la red de hoy?— ejecutando los caminos del servicio: `getHealth` y `getNetwork`,
 `networkInfo()`, `getLatestLedger()` decodificando el ledger (el canario del XDR), `GET /v1/health`
 con la app real en memoria y un firmante desechable (por eso ahí sale `signerAuthorized: false`),
-y `Pool.get_merchant` por simulación. Al final mide —no calcula— el TTL de la instancia y del
+`Pool.get_merchant` por simulación, y las lecturas con las que el [diario](#cómo-se-decide-qué-pasó-con-un-sobre)
+decide qué pasó con un sobre: `getTransaction` de un hash que la red no conoce (con la hora del
+último ledger y la del más antiguo que conserva el RPC), la secuencia de la cuenta admin y la
+búsqueda por hash en Horizon. Al final mide —no calcula— el TTL de la instancia y del
 código de cada contrato de `deployments`, con la cadencia real de la red. Sale con código 1 si
 alguna comprobación falla; con `SONDA_TTL_MIN_DIAS=7` también si a alguna entrada le quedan menos
 de 7 días.
@@ -608,6 +753,10 @@ Aclaraciones:
   solo aparece al simular la transacción —ya dentro del envío— **sí** lo consume: `ALREADY_RESIDENT`
   y `BARRIO_ADMIN_NOT_SET` (mint), `BARRIO_NOT_FOUND`, los `CONTRACT_ERROR` del vault; y también un
   `TX_TIMEOUT` (la tx puede aplicarse después y no debe poder repetirse gratis).
+- Los cupos **no se devuelven** cuando la tarea termina sin aplicarse (un `RPC_UNREACHABLE` a mitad
+  del envío, un `TX_EXPIRED`, un reinicio antes de firmar): reintentar consume otra vez. Reintentar
+  **con la misma `idempotency-key`** una operación que sí se aplicó, o que sigue en vuelo, no
+  consume nada: la respuesta sale del [diario](#diario-de-tareas).
 
 ---
 
@@ -751,6 +900,9 @@ datos basura on-chain, no dinero.
   `trustProxy`. IPv6 se agrupa por /64.
 - **Los cupos sobreviven a un reinicio.** Están en la base de datos y se consumen en una
   transacción: reiniciar el relayer —o tumbarlo— no devuelve cupo a nadie.
+- **Una operación no se aplica dos veces porque el relayer se caiga.** Cada sobre se escribe en el
+  [diario](#diario-de-tareas) antes de enviarse y no se firma otro mientras no se sepa qué pasó con
+  él; un reintento con la misma `idempotency-key` devuelve lo que pasó en la cadena.
 - **El faucet exige que el destino exista en la red.** Una `G…` tiene que estar creada (friendbot)
   y con trustline; una `C…` tiene que estar **desplegada** (`404 ACCOUNT_NOT_FOUND` si no). Derivar
   direcciones de contrato es gratis; desplegarlas cuesta XLM y una transacción por dirección, así
@@ -799,8 +951,13 @@ datos basura on-chain, no dinero.
   del día.
 - **Redes compartidas.** El cupo por IP es por red, no por persona: tras una NAT grande, un usuario
   honesto puede encontrarse el cupo gastado por sus vecinos (y los 60/min, compartidos).
-- **Lo que sigue en memoria.** El limitador de 60 por minuto y la caché de `idempotency-key` se
-  pierden con un reinicio (la idempotencia pasa a la base en el siguiente cambio de la 0.4.0).
+- **Lo que sigue en memoria.** El limitador de 60 por minuto se pierde con un reinicio: su ventana
+  dura menos que un arranque.
+- **Repetir una operación sin `idempotency-key`.** Sin key, el relayer no puede saber que dos
+  peticiones iguales son la misma: se ejecutan las dos (y las acotan los cupos).
+- **Un sobre del que nadie puede decir qué pasó.** Si el relayer está caído más tiempo del que el
+  RPC y Horizon conservan su historia, la operación queda [en revisión](#runbook-una-tarea-en-revisión)
+  hasta que la cierre una persona.
 - **Relacionar las peticiones de un mismo día.** El seudónimo de una IP es estable durante el día
   UTC: quien lea los logs sabe que dos peticiones vinieron de la misma red, aunque no de cuál. Y
   mientras la sal existe, quien tenga la base puede [deshacer el seudónimo](#lo-que-esto-no-es).
@@ -1013,6 +1170,44 @@ Si el admin también anda corto de XLM (fees), `curl -s "https://friendbot.stell
 
 ---
 
+## Runbook: una tarea en revisión
+
+**Síntoma.** `GET /v1/health` muestra `jobs.needsReview` mayor que cero. En el log hay una línea
+`error`, `recuperación: no se pudo determinar si la transacción se aplicó…`, con el `txHash` y el
+`jobId`. Quien reintenta con la key de esa operación recibe `503 TX_OUTCOME_UNKNOWN`.
+
+**Qué significa.** El relayer firmó y envió un sobre y dejó de poder preguntar por él (estuvo
+caído, o el RPC no respondía). Cuando volvió, ni el RPC ni Horizon conservaban ese hash, y la
+secuencia de la cuenta admin ya había avanzado. Pudo aplicarse o no. El relayer **no adivina**: esa
+operación no se repite sola y su key sigue ocupada. El resto del servicio funciona con normalidad.
+
+```bash
+# 1. Ver la tarea: su número, el hash del sobre y su número de secuencia.
+node dist/cli.js jobs list --state needs_review
+#   #41  needs_review  faucet  2026-12-09T15:04:05.000Z  TX_OUTCOME_UNKNOWN
+#       sobre 1: unknown  3f9c…e21a  secuencia 18749219012345
+
+# 2. Comprobar el hash en un explorador que conserve más historia que el RPC.
+#    · Aparece y fue exitosa        → se aplicó. Anota su ledger.
+#    · Aparece como fallida         → no tuvo efecto (solo pagó la comisión).
+#    · No aparece                   → mira el historial de la cuenta admin: si la transacción con
+#                                     ese número de secuencia es otra, o el historial se lo salta,
+#                                     el sobre no se aplicó y ya no puede hacerlo.
+
+# 3. Cerrar la tarea. Se puede hacer con el relayer encendido.
+node dist/cli.js jobs settle 41 --applied --ledger 4365500   # se aplicó
+node dist/cli.js jobs settle 41 --not-applied                # no se aplicó, o se aplicó con fallo
+```
+
+Con `--applied`, quien reintente con la key recibe el `200` con ese hash y ese ledger, durante 24 h.
+Con `--not-applied`, la key queda libre y la operación se puede pedir de nuevo.
+
+**Si no puedes comprobarlo, no la cierres.** Mientras siga en revisión la operación no se repite;
+cerrarla como «no aplicada» sin saberlo es lo único que puede acabar en una doble ejecución.
+
+---
+
+
 ## Verificación por un revisor
 
 Sin credenciales:
@@ -1069,6 +1264,17 @@ Y en este repo: `git grep -E "S[A-Z0-9]{55}"` → 0 resultados.
   `TRUSTED_PROXY_CIDRS`) y **por defecto es la conexión**: detrás de un proxy hay que declararlo.
   En los logs, `req` ya no trae `url`, `host`, `remoteAddress` ni `remotePort`: trae `method`,
   `route` y `client`. Ver [La IP del cliente](#la-ip-del-cliente).
+  **Diario de tareas e idempotencia durable:** cada operación aceptada y cada sobre firmado se
+  escriben en la base antes de salir; un reintento con la misma `idempotency-key` devuelve lo que
+  pasó en la cadena también después de un reinicio o de un `SIGKILL`, y nunca se firma un segundo
+  sobre mientras el primero pueda aplicarse. `IDEMPOTENCY_TTL_MS` pasa de 10 min a **24 h**,
+  contadas desde que la tarea termina. Códigos nuevos: `503 TX_EXPIRED` (reintentable),
+  `503 TX_OUTCOME_UNKNOWN` (no reintentable) y `RELAYER_RESTARTED`. `/v1/health` añade `jobs`. El
+  envío deja de usar `getLatestLedger`. Comandos `raiz-relayer jobs list` y `jobs settle`. Ver
+  [Diario de tareas](#diario-de-tareas). **Cambia para la app:** tras un `TX_TIMEOUT` con hash,
+  reintentar con la misma key ya no devuelve siempre el mismo error: devuelve el resultado en
+  cuanto la red lo tiene. Compatible con los APK publicados (un código que no conocen lo muestran
+  con el mensaje del servidor).
 - **0.3.1 — Protocolo 30: `/v1/health` vuelve a responder.** Desde que testnet pasó al Protocolo 30,
   `/v1/health` devolvía `503 RPC_UNREACHABLE` con el RPC sano: llamaba a `getLatestLedger`, y el SDK
   17.0.1 no sabe decodificar la cabecera de un ledger de Protocolo 30

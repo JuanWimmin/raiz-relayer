@@ -20,13 +20,16 @@ endpoints está en el [README](../README.md); aquí solo va lo que afecta al có
   "Firmando en la red… puede tardar hasta un minuto y medio".
 - **`idempotency-key`**: genera un `UUID.randomUUID()` **por intento de usuario** (no por request
   HTTP) y reutilízalo en los reintentos automáticos de ese intento. Así, si la app pierde la
-  respuesta por red, el reintento devuelve la misma respuesta (10 min de caché) en vez de
-  disparar una segunda transacción. Mismo key con body distinto → 422 `IDEMPOTENCY_MISMATCH`.
-  Los errores no se cachean (el reintento con la misma key vuelve a ejecutar), **salvo
-  `503 TX_TIMEOUT` con `details.txHash`**: ese se cachea 10 min por `idempotency-key`. Reintentar
-  con la misma key devuelve el **mismo** `TX_TIMEOUT` con el **mismo** hash y **NO re-firma** (la
-  tx ya salió y puede aplicarse; re-firmar sería doble gasto). Ante ese error la app debe esperar
-  ~1 min y refrescar/consultar el hash, no repetir la operación con una key nueva.
+  respuesta por red, el reintento devuelve **lo que pasó con esa operación** en vez de disparar una
+  segunda transacción. Desde la 0.4.0 esto se guarda en la base del relayer: vale también si el
+  relayer se reinició entre medias, y durante 24 h desde que la operación terminó. Misma key con
+  body distinto → 422 `IDEMPOTENCY_MISMATCH`.
+  Un error deja la key libre (el reintento con la misma key vuelve a ejecutar), **salvo
+  `503 TX_TIMEOUT` con `details.txHash`**: hay una transacción firmada que todavía puede aplicarse.
+  Ante ese error la app debe **reintentar con la misma key** pasados unos segundos —el relayer le
+  pregunta a la red y responde lo que pasó: el `200` con ese hash, `TX_FAILED`, `TX_EXPIRED` o, si
+  aún no se sabe, el mismo `TX_TIMEOUT` con el mismo hash— o consultar el hash. Nunca repetir la
+  operación con una key nueva: sería una segunda transacción.
 - El faucet (`method`), mint y register devuelven `txHash` + `ledger`: guárdalos para la evidencia
   del SOW (`docs/evidencia_sow/d1/`).
 
@@ -62,7 +65,9 @@ mensaje/UI con cuenta atrás).
 | 503 | `FAUCET_EMPTY` | Sin USDC en el admin → mensaje "faucet agotado, avisa al equipo". `INSUFFICIENT_BALANCE`. |
 | 503 | `RPC_UNREACHABLE`, `QUEUE_FULL` | `NETWORK_ERROR`, reintentable. |
 | 503 | `RESTORE_REQUIRED` | TTL vencido en Blend (solo vault). `NETWORK_ERROR`, reintentable tras reseed. |
-| 503 | `TX_TIMEOUT` | Trae `details.txHash`: la tx **puede aplicarse después**. Con `txHash` el relayer lo **cachea 10 min por `idempotency-key`**: reintentar con la MISMA key devuelve el mismo hash y NO re-firma. No repetir a ciegas ni con key nueva: esperar ~1 min y consultar el hash (RPC `getTransaction`) / refrescar balances. Si `txHash` es `null` no salió nada y sí es seguro reintentar. `NETWORK_ERROR`. |
+| 503 | `TX_TIMEOUT` | Trae `details.txHash`: hay una tx firmada que **puede aplicarse después**. Reintentar con la MISMA key devuelve lo que pasó en la cadena (el `200` con ese hash en cuanto se aplica) y NO re-firma. No repetir con key nueva. Si `txHash` es `null` no salió nada y sí es seguro reintentar. `NETWORK_ERROR`. |
+| 503 | `TX_EXPIRED` | (0.4.0) La tx caducó sin aplicarse: no pasó nada en la cadena. `NETWORK_ERROR`, reintentable, también con la misma key. |
+| 503 | `TX_OUTCOME_UNKNOWN` | (0.4.0) El relayer no pudo determinar si la tx se aplicó (`details.txHash`). **No reintentar**: la revisa quien opera el relayer. `UNKNOWN`, con un mensaje del tipo "no sabemos si se aplicó; revisa tu saldo y avisa al equipo". |
 | 500 | `INTERNAL` | `UNKNOWN`. |
 | — | fallo de red / timeout Ktor | `NETWORK_ERROR`. |
 

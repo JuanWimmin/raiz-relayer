@@ -2,9 +2,11 @@ import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { type CliIo, USAGE, runCli } from "../src/cli/run.js";
-import { type Migration, inspectSchema } from "../src/db/migrate.js";
+import { type Migration, inspectSchema, migrate } from "../src/db/migrate.js";
 import { MIGRATIONS } from "../src/db/migrations/index.js";
 import { openDatabase } from "../src/db/open.js";
+import { RelayerError } from "../src/errors.js";
+import { Journal, type StoredError, encodePayload } from "../src/journal/store.js";
 import { VERSION } from "../src/version.js";
 import { FIXTURE_ROWS, insertFixtureRows, readFixtureTables } from "./helpers/fixture.js";
 import { closing, tmpDir } from "./helpers/tmp.js";
@@ -190,5 +192,251 @@ describe("raiz-relayer (CLI)", () => {
       err: () => undefined,
     };
     expect(() => runCli(["migrate"], io)).toThrow(boom);
+  });
+});
+
+// ── jobs: el diario de tareas visto por quien opera ──────────────────────────
+
+const HASH_OK = "a1".repeat(32);
+const HASH_REVIEW = "c3".repeat(32);
+const RESIDENT = "GRESIDENTE-QUE-NO-DEBE-SALIR-EN-PANTALLA";
+const ISO_T0 = new Date(T0).toISOString();
+
+/**
+ * Una base al día con tres tareas, de la más antigua a la más nueva: #1
+ * aplicada, #2 fallida sin llegar a firmar, #3 en revisión (nadie pudo decir
+ * qué pasó con su sobre).
+ */
+function journalDb(): { file: string; env: NodeJS.ProcessEnv } {
+  const file = join(tmpDir(), "relayer.db");
+  const db = openDatabase(file);
+  try {
+    migrate(db);
+    const journal = new Journal(db, { now: () => T0 });
+    const task = (kind: string, key: string) =>
+      journal.accept({
+        kind,
+        scope: kind,
+        idempotencyKey: key,
+        requestHash: "h1",
+        payload: encodePayload({ address: RESIDENT }),
+        ttlMs: 86_400_000,
+      });
+    const envelope = (hash: string, sequence: string) => ({
+      hash,
+      envelopeXdr: `SOBRE-FIRMADO-${sequence}`,
+      sequence,
+      maxTime: T0 / 1000 + 30,
+    });
+
+    const ok = journal.forJob(task("faucet", "llave-uno"));
+    ok.signed(envelope(HASH_OK, "5001"));
+    ok.settled(HASH_OK, { state: "success", ledger: 77 });
+    journal.fail(task("faucet", "llave-dos"), new RelayerError("RPC_UNREACHABLE", "No se pudo contactar con el RPC."));
+    journal.forJob(task("mint", "llave-tres")).signed(envelope(HASH_REVIEW, "5002"));
+    journal.resolve(HASH_REVIEW, { state: "unknown" });
+  } finally {
+    db.close();
+  }
+  return { file, env: { DATABASE_PATH: file } };
+}
+
+/** Las tareas tal como quedaron en el archivo. */
+function jobsOnDisk(file: string) {
+  const db = closing(openDatabase(file, { readOnly: true }));
+  const journal = new Journal(db);
+  return journal
+    .list({ limit: 50 })
+    .reverse()
+    .map((job) => ({ job, attempts: journal.attempts(job.id) }));
+}
+
+describe("raiz-relayer jobs", () => {
+  it("la ayuda explica los dos comandos y sus opciones", () => {
+    expect(USAGE).toContain("raiz-relayer jobs list");
+    expect(USAGE).toContain("raiz-relayer jobs settle <id>");
+    for (const option of ["--state <estado>", "--limit <n>", "--json", "--applied --ledger <n>", "--not-applied"]) {
+      expect(USAGE).toContain(option);
+    }
+  });
+
+  it("jobs list: las más recientes primero, con su estado, el código de su error y sus sobres", () => {
+    const { env } = journalDb();
+    expect(cli(["jobs", "list"], env)).toEqual({
+      code: 0,
+      out: [
+        `#3  needs_review  mint  ${ISO_T0}  TX_OUTCOME_UNKNOWN`,
+        `    sobre 1: unknown  ${HASH_REVIEW}  secuencia 5002`,
+        `#2  failed  faucet  ${ISO_T0}  RPC_UNREACHABLE`,
+        `#1  succeeded  faucet  ${ISO_T0}`,
+        `    sobre 1: success  ${HASH_OK}  secuencia 5001  ledger 77`,
+      ],
+      err: [],
+    });
+  });
+
+  it("jobs list --state y --limit acotan la lista; si no hay nada que mostrar, lo dice", () => {
+    const { env } = journalDb();
+    expect(cli(["jobs", "list", "--state", "needs_review"], env).out).toEqual([
+      `#3  needs_review  mint  ${ISO_T0}  TX_OUTCOME_UNKNOWN`,
+      `    sobre 1: unknown  ${HASH_REVIEW}  secuencia 5002`,
+    ]);
+    expect(cli(["jobs", "list", "--limit", "1"], env).out).toHaveLength(2);
+    expect(cli(["jobs", "list", "--state", "failed", "--limit", "5"], env).out).toEqual([`#2  failed  faucet  ${ISO_T0}  RPC_UNREACHABLE`]);
+    expect(cli(["jobs", "list", "--state", "in_flight"], env)).toEqual({ code: 0, out: ["No hay tareas en estado in_flight."], err: [] });
+
+    const empty = join(tmpDir(), "vacia.db");
+    expect(cli(["migrate"], { DATABASE_PATH: empty }).code).toBe(0);
+    expect(cli(["jobs", "list"], { DATABASE_PATH: empty })).toEqual({ code: 0, out: ["El diario no tiene tareas."], err: [] });
+  });
+
+  it("jobs list --json: lo que hace falta para decidir, sin la entrada de la tarea, sin su llave y sin el sobre", () => {
+    const { env } = journalDb();
+    const r = cli(["jobs", "list", "--json"], env);
+    expect(r.code).toBe(0);
+    expect(r.out).toHaveLength(1);
+    const text = r.out[0] ?? "";
+    expect(JSON.parse(text)).toEqual([
+      {
+        id: 3,
+        kind: "mint",
+        state: "needs_review",
+        hasIdempotencyKey: true,
+        createdAt: ISO_T0,
+        updatedAt: ISO_T0,
+        expiresAt: new Date(T0 + 86_400_000).toISOString(),
+        error: "TX_OUTCOME_UNKNOWN",
+        attempts: [{ n: 1, txHash: HASH_REVIEW, sequence: "5002", state: "unknown", ledger: null, txResult: null, maxTime: T0 / 1000 + 30 }],
+      },
+      {
+        id: 2,
+        kind: "faucet",
+        state: "failed",
+        hasIdempotencyKey: false,
+        createdAt: ISO_T0,
+        updatedAt: ISO_T0,
+        expiresAt: new Date(T0 + 86_400_000).toISOString(),
+        error: "RPC_UNREACHABLE",
+        attempts: [],
+      },
+      {
+        id: 1,
+        kind: "faucet",
+        state: "succeeded",
+        hasIdempotencyKey: true,
+        createdAt: ISO_T0,
+        updatedAt: ISO_T0,
+        expiresAt: new Date(T0 + 86_400_000).toISOString(),
+        error: null,
+        attempts: [{ n: 1, txHash: HASH_OK, sequence: "5001", state: "success", ledger: 77, txResult: null, maxTime: T0 / 1000 + 30 }],
+      },
+    ]);
+    for (const secret of [RESIDENT, "llave-uno", "llave-tres", "SOBRE-FIRMADO"]) expect(text).not.toContain(secret);
+    // La lista en texto tampoco los lleva.
+    const plain = cli(["jobs", "list"], env).out.join("\n");
+    for (const secret of [RESIDENT, "llave-uno", "llave-tres", "SOBRE-FIRMADO"]) expect(plain).not.toContain(secret);
+  });
+
+  it("jobs settle --applied --ledger: la tarea en revisión queda aplicada, con su resultado, y sigue respondiendo por su llave", () => {
+    const { file, env } = journalDb();
+    expect(cli(["jobs", "settle", "3", "--applied", "--ledger", "4365500"], env)).toEqual({
+      code: 0,
+      out: ["Tarea #3 cerrada como aplicada en el ledger 4365500. Quien reintente con su llave recibirá ese resultado."],
+      err: [],
+    });
+
+    const [, , third] = jobsOnDisk(file);
+    expect(third?.job).toMatchObject({ state: "succeeded", idempotencyKey: "llave-tres", error: null });
+    expect(JSON.parse(third?.job.result ?? "null")).toEqual({ txHash: HASH_REVIEW, ledger: 4_365_500 });
+    expect(third?.attempts).toMatchObject([{ state: "success", ledger: 4_365_500 }]);
+  });
+
+  it("jobs settle --not-applied: la tarea queda fallida y su llave libre para pedir la operación de nuevo", () => {
+    const { file, env } = journalDb();
+    expect(cli(["jobs", "settle", "3", "--not-applied"], env)).toEqual({
+      code: 0,
+      out: ["Tarea #3 cerrada como no aplicada. Su llave queda libre: la operación se puede pedir de nuevo."],
+      err: [],
+    });
+
+    const [, , third] = jobsOnDisk(file);
+    expect(third?.job).toMatchObject({ state: "failed", idempotencyKey: null, result: null });
+    expect((JSON.parse(third?.job.error ?? "null") as StoredError).code).toBe("TX_EXPIRED");
+    expect(third?.attempts).toMatchObject([{ state: "expired", ledger: null }]);
+  });
+
+  it("jobs settle solo cierra tareas en revisión: con otra, o con una que no existe, sale con 1 y no cambia nada", () => {
+    const { file, env } = journalDb();
+    const before = jobsOnDisk(file);
+
+    expect(cli(["jobs", "settle", "1", "--not-applied"], env)).toEqual({
+      code: 1,
+      out: [],
+      err: ["Error: la tarea #1 está en estado succeeded. Solo se cierran a mano las que están en revisión (needs_review)."],
+    });
+    expect(cli(["jobs", "settle", "2", "--applied", "--ledger", "9"], env).err).toEqual([
+      "Error: la tarea #2 está en estado failed. Solo se cierran a mano las que están en revisión (needs_review).",
+    ]);
+    expect(cli(["jobs", "settle", "99", "--applied", "--ledger", "9"], env)).toEqual({
+      code: 1,
+      out: [],
+      err: ["Error: no existe la tarea #99."],
+    });
+    expect(jobsOnDisk(file)).toEqual(before);
+  });
+
+  it("jobs no crea una base que no existe ni migra una que está atrás: sale con 1 y dice por qué", () => {
+    const missing = join(tmpDir(), "no-existe.db");
+    for (const args of [["jobs", "list"], ["jobs", "settle", "1", "--not-applied"]]) {
+      const r = cli(args, { DATABASE_PATH: missing });
+      expect(r.code, args.join(" ")).toBe(1);
+      expect(r.out).toEqual([]);
+      expect(r.err[0]).toMatch(/^Error \[DB_OPEN_FAILED\]: /);
+    }
+    expect(existsSync(missing)).toBe(false);
+
+    // El código ya conoce una migración más que la base: hay que correr `migrate` antes.
+    const { file, env } = journalDb();
+    for (const args of [["jobs", "list"], ["jobs", "settle", "3", "--not-applied"]]) {
+      const r = cli(args, env, WITH_NEXT);
+      expect(r.code, args.join(" ")).toBe(1);
+      expect(r.out).toEqual([]);
+      expect(r.err[0]).toMatch(/^Error \[SCHEMA_NOT_READY\]: /);
+      expect(r.err[0]).toContain("raiz-relayer migrate");
+    }
+    const db = closing(openDatabase(file, { readOnly: true }));
+    expect(inspectSchema(db).current).toBe(MIGRATIONS.length);
+    expect(jobsOnDisk(file)[2]?.job.state).toBe("needs_review");
+  });
+
+  it("uso incorrecto de jobs: sale con 2, lo explica y no toca la base", () => {
+    const { file, env } = journalDb();
+    const before = jobsOnDisk(file);
+    const cases: [string[], string][] = [
+      [["jobs"], "jobs recibe una acción: list o settle"],
+      [["jobs", "volar"], "jobs recibe una acción: list o settle"],
+      [["jobs", "list", "sobra"], "jobs list no recibe argumentos"],
+      [["jobs", "list", "--state", "raro"], "--state debe ser uno de: accepted, in_flight, succeeded, failed, aborted, needs_review"],
+      [["jobs", "list", "--limit", "0"], "--limit debe ser un entero mayor que cero"],
+      [["jobs", "list", "--limit", "diez"], "--limit debe ser un entero mayor que cero"],
+      [["jobs", "list", "--limit=-3"], "--limit debe ser un entero mayor que cero"],
+      [["jobs", "settle"], "jobs settle recibe un argumento"],
+      [["jobs", "settle", "tres", "--not-applied"], "jobs settle recibe un argumento"],
+      [["jobs", "settle", "3", "4", "--not-applied"], "jobs settle recibe un argumento"],
+      [["jobs", "settle", "3"], "jobs settle necesita --applied o --not-applied"],
+      [["jobs", "settle", "3", "--applied", "--not-applied", "--ledger", "9"], "jobs settle necesita --applied o --not-applied"],
+      [["jobs", "settle", "3", "--not-applied", "--ledger", "9"], "--ledger solo va con --applied"],
+      [["jobs", "settle", "3", "--applied"], "--applied necesita --ledger <n>"],
+      [["jobs", "settle", "3", "--applied", "--ledger", "0"], "--applied necesita --ledger <n>"],
+      [["jobs", "settle", "3", "--applied", "--ledger", "1e3"], "--applied necesita --ledger <n>"],
+    ];
+    for (const [args, message] of cases) {
+      const r = cli(args, env);
+      expect(r.code, args.join(" ")).toBe(2);
+      expect(r.out).toEqual([]);
+      expect(r.err[0], args.join(" ")).toContain(message);
+      expect(r.err[1]).toBe(USAGE);
+    }
+    expect(jobsOnDisk(file)).toEqual(before);
   });
 });

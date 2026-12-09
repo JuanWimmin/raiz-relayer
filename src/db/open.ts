@@ -258,3 +258,20 @@ export function openDatabase(path: string, options: OpenOptions = {}): Db {
 
   return new SqliteDb(raw, file, readOnly);
 }
+
+/** Lo que `Db.path` dice de una base en memoria. */
+export const MEMORY_DATABASE = ":memory:";
+
+/**
+ * Una base vacía en memoria, con la marca del relayer. Es para tests y para el
+ * estado en memoria (src/state.ts): no hay archivo, ni WAL, ni nada que
+ * sobreviva al proceso. El servidor no la usa nunca: `openDatabase` siempre
+ * abre un archivo.
+ */
+export function openMemoryDatabase(): Db {
+  const raw = new DatabaseSync(MEMORY_DATABASE);
+  raw.exec(SET_APPLICATION_ID);
+  raw.exec("PRAGMA foreign_keys=ON");
+  raw.exec("PRAGMA trusted_schema=OFF");
+  return new SqliteDb(raw, MEMORY_DATABASE, false);
+}

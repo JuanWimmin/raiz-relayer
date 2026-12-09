@@ -9,6 +9,8 @@ import { createBackup } from "../src/db/backup.js";
 import { DbError, isBusyError } from "../src/db/errors.js";
 import { migrate } from "../src/db/migrate.js";
 import { openDatabase } from "../src/db/open.js";
+import { RelayerError } from "../src/errors.js";
+import { type NewJob, encodePayload } from "../src/journal/store.js";
 import { MAINTENANCE_INTERVAL_MS, runMaintenance, scheduleMaintenance } from "../src/maintenance.js";
 import { ClientPseudonyms, utcDay } from "../src/pseudonym.js";
 import { DAY_MS, RateLimiter } from "../src/rateLimit.js";
@@ -21,6 +23,18 @@ const TEN_MIN = 10 * 60_000;
 // Día D = 2026-12-01, a mediodía UTC.
 const D_NOON = Date.UTC(2026, 11, 1, 12, 0, 0);
 const D = utcDay(D_NOON);
+
+const HOUR = 3_600_000;
+/** Una tarea del diario que responde por su llave una hora después de terminar. */
+const task = (key: string): NewJob => ({
+  kind: "faucet",
+  scope: "faucet",
+  idempotencyKey: key,
+  requestHash: "h1",
+  payload: encodePayload({ address: "GABC" }),
+  ttlMs: HOUR,
+});
+const envelope = (hash: string, sequence: string) => ({ hash, envelopeXdr: `xdr-${sequence}`, sequence, maxTime: 1_900_000_000 });
 
 /** El archivo principal y el WAL, tal como están en disco en este momento. */
 function onDisk(file: string): Buffer {
@@ -84,19 +98,19 @@ describe("purga de lo vencido", () => {
     limiter.consume("faucet:addr", "GADDR", 1, TEN_MIN);
 
     // Nada ha vencido. Quedan creadas la sal de hoy y la de mañana.
-    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 0, saltsPurged: 0, walTruncated: true });
+    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 0, saltsPurged: 0, jobsPurged: 0, walTruncated: true });
     expect(state.salts.days()).toEqual([D, D + 1]);
     expect(state.quotas.size()).toBe(2);
 
     // Diez minutos después venció la ventana por dirección.
     clock.advance(TEN_MIN);
-    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 1, saltsPurged: 0, walTruncated: true });
+    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 1, saltsPurged: 0, jobsPurged: 0, walTruncated: true });
     expect(state.quotas.get("faucet:addr", "GADDR")).toBeUndefined();
     expect(state.quotas.get("faucet:ip-day", key)?.count).toBe(1);
 
     // Día D+1, 00:00:00.000: venció la ventana diaria. La sal de D sigue: es la de ayer.
     clock.set(Date.UTC(2026, 11, 2));
-    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 1, saltsPurged: 0, walTruncated: true });
+    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 1, saltsPurged: 0, jobsPurged: 0, walTruncated: true });
     expect(state.quotas.size()).toBe(0);
     expect(state.salts.days()).toEqual([D, D + 1, D + 2]);
 
@@ -107,10 +121,10 @@ describe("purga de lo vencido", () => {
 
     // Día D+2: la sal de D se borra. Desde aquí nadie puede ligar aquel seudónimo a una IP.
     clock.advance(1);
-    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 0, saltsPurged: 1, walTruncated: true });
+    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 0, saltsPurged: 1, jobsPurged: 0, walTruncated: true });
     expect(state.salts.days()).toEqual([D + 1, D + 2, D + 3]);
     // Repetirla no hace nada más.
-    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 0, saltsPurged: 0, walTruncated: true });
+    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 0, saltsPurged: 0, jobsPurged: 0, walTruncated: true });
   });
 
   it("[TM-DB-01] lo purgado tampoco queda en los bytes del archivo ni del WAL", () => {
@@ -131,7 +145,7 @@ describe("purga de lo vencido", () => {
     expect(onDisk(db.path).includes(Buffer.from(key))).toBe(true);
 
     clock.set(Date.UTC(2026, 11, 3));
-    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 1, saltsPurged: 1, walTruncated: true });
+    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 1, saltsPurged: 1, jobsPurged: 0, walTruncated: true });
     expect(statSync(`${db.path}-wal`).size).toBe(0);
     expect(onDisk(db.path).includes(salt)).toBe(false);
     expect(onDisk(db.path).includes(Buffer.from(key))).toBe(false);
@@ -153,18 +167,51 @@ describe("purga de lo vencido", () => {
     reader.exec("BEGIN");
     expect(reader.prepare("SELECT count(*) AS n FROM quota_windows").get()).toEqual({ n: 1 });
 
-    expect(runMaintenance(state, D_NOON)).toEqual({ windowsPurged: 1, saltsPurged: 0, walTruncated: false });
+    expect(runMaintenance(state, D_NOON)).toEqual({ windowsPurged: 1, saltsPurged: 0, jobsPurged: 0, walTruncated: false });
     expect(state.quotas.size()).toBe(0);
 
     reader.exec("COMMIT");
-    expect(runMaintenance(state, D_NOON)).toEqual({ windowsPurged: 0, saltsPurged: 0, walTruncated: true });
+    expect(runMaintenance(state, D_NOON)).toEqual({ windowsPurged: 0, saltsPurged: 0, jobsPurged: 0, walTruncated: true });
+  });
+
+  it("[TM-DUR-03] las tareas del diario que terminaron y vencieron se purgan, con sus sobres, en la misma pasada; las abiertas y las que esperan revisión, nunca", () => {
+    for (const state of [sqliteState(freshDatabase()), memoryState()]) {
+      const journal = state.journal;
+      // Dos terminadas (una aplicada, una fallida), una en revisión y una en vuelo.
+      const done = journal.accept(task("k1"));
+      journal.forJob(done).signed(envelope("a1".repeat(32), "5001"));
+      journal.forJob(done).settled("a1".repeat(32), { state: "success", ledger: 9 });
+      const failed = journal.accept(task("k2"));
+      journal.fail(failed, new RelayerError("RPC_UNREACHABLE", "x"));
+      const review = journal.accept(task("k3"));
+      journal.forJob(review).signed(envelope("b2".repeat(32), "5002"));
+      journal.resolve("b2".repeat(32), { state: "unknown" });
+      const flying = journal.accept(task("k4"));
+      journal.forJob(flying).signed(envelope("c3".repeat(32), "5003"));
+
+      const expiries = [journal.get(done)?.expiresAt ?? 0, journal.get(failed)?.expiresAt ?? 0];
+      // Mientras responden por su llave, se conservan.
+      expect(runMaintenance(state, Math.min(...expiries) - 1).jobsPurged).toBe(0);
+      expect(journal.findByKey("faucet", "k1")).toMatchObject({ id: done, state: "succeeded" });
+      // Vencido el plazo, se borran las dos, y con ellas el sobre de la primera.
+      expect(runMaintenance(state, Math.max(...expiries)).jobsPurged).toBe(2);
+      expect(journal.get(done)).toBeUndefined();
+      expect(journal.get(failed)).toBeUndefined();
+      expect(journal.attempts(done)).toEqual([]);
+      // Un año después, lo que nadie pudo cerrar sigue ahí.
+      expect(runMaintenance(state, Math.max(...expiries) + 365 * DAY_MS).jobsPurged).toBe(0);
+      expect(journal.get(review)).toMatchObject({ state: "needs_review", idempotencyKey: "k3" });
+      expect(journal.get(flying)).toMatchObject({ state: "in_flight", idempotencyKey: "k4" });
+      expect(journal.pendingAttempt()?.jobId).toBe(flying);
+      state.db?.close();
+    }
   });
 
   it("con el estado en memoria purga igual; no hay WAL que vaciar", () => {
     const state = memoryState();
     state.quotas.put("b", "vencida", { count: 1, windowStart: 0, windowEnd: 1 });
     state.salts.saltFor(D - 5);
-    expect(runMaintenance(state, D_NOON)).toEqual({ windowsPurged: 1, saltsPurged: 1, walTruncated: null });
+    expect(runMaintenance(state, D_NOON)).toEqual({ windowsPurged: 1, saltsPurged: 1, jobsPurged: 0, walTruncated: null });
     expect(state.salts.days()).toEqual([D, D + 1]);
   });
 
@@ -198,7 +245,7 @@ describe("pasada periódica", () => {
     expect(state.salts.days()).toEqual([D + 1, D + 2, D + 3]);
 
     // Solo se escribe en el log cuando se purgó algo.
-    const purges = logs.lines().filter((line) => line["msg"] === "mantenimiento: purga de cupos y sales vencidos");
+    const purges = logs.lines().filter((line) => line["msg"] === "mantenimiento: purga de cupos, sales y tareas vencidos");
     expect(purges.map((line) => [line["windowsPurged"], line["saltsPurged"]])).toEqual([
       [1, 0],
       [0, 1],
@@ -208,6 +255,26 @@ describe("pasada periódica", () => {
     state.quotas.put("b", "nadie-la-purga", { count: 1, windowStart: 0, windowEnd: 1 });
     vi.advanceTimersByTime(10 * MAINTENANCE_INTERVAL_MS);
     expect(state.quotas.size()).toBe(1);
+  });
+
+  it("la pasada periódica también purga el diario, y lo deja dicho en el log", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(D_NOON);
+    const logs = captureLogs();
+    const state = memoryState();
+    // Deja listas las sales de hoy y de mañana: así lo único que queda por purgar es la tarea.
+    runMaintenance(state, D_NOON);
+    const failed = state.journal.accept(task("k1"));
+    state.journal.fail(failed, new RelayerError("RPC_UNREACHABLE", "x"));
+
+    const loop = scheduleMaintenance(state, logs.logger);
+    // Venció a la hora de fallar: la pasada de la primera hora ya la borra.
+    vi.advanceTimersByTime(MAINTENANCE_INTERVAL_MS);
+    loop.stop();
+
+    expect(state.journal.get(failed)).toBeUndefined();
+    const purges = logs.lines().filter((line) => line["msg"] === "mantenimiento: purga de cupos, sales y tareas vencidos");
+    expect(purges).toMatchObject([{ windowsPurged: 0, saltsPurged: 0, jobsPurged: 1 }]);
   });
 
   it("si otra conexión tiene la base ocupada, la pasada se salta con un aviso y la siguiente lo vuelve a intentar", () => {
@@ -244,7 +311,7 @@ describe("pasada periódica", () => {
     other.exec("ROLLBACK");
     vi.advanceTimersByTime(MAINTENANCE_INTERVAL_MS);
     expect(state.quotas.size()).toBe(0);
-    expect(logs.lines().at(-1)).toMatchObject({ msg: "mantenimiento: purga de cupos y sales vencidos", windowsPurged: 1, walTruncated: true });
+    expect(logs.lines().at(-1)).toMatchObject({ msg: "mantenimiento: purga de cupos, sales y tareas vencidos", windowsPurged: 1, walTruncated: true });
     loop.stop();
   });
 

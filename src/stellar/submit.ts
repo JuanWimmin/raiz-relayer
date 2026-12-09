@@ -32,6 +32,17 @@
  * podía incluso ENVIAR un envelope nuevo en un rebuild. Un rebuild, además,
  * exige presupuesto para getAccount + simulate + send como mínimo.
  *
+ * Diario de intentos (`deps.journal`, opcional). Si se pasa, este módulo avisa
+ * de dos momentos y nada más: `signed`, después de firmar y ANTES del primer
+ * envío (escritura anticipada: si lanza, el sobre no sale), y `settled`, cuando
+ * cree saber qué pasó con ese sobre: la red lo aplicó (SUCCESS o FAILED), lo
+ * rechazó en el primer envío, o ya no puede aplicarse. De un sobre que sale de
+ * aquí sin `settled` (un TX_TIMEOUT con hash, un RPC caído a mitad de un
+ * reenvío) no se sabe nada: sigue pendiente, y lo resuelve
+ * src/journal/resolve.ts antes de que se firme ningún otro. Qué hace el diario
+ * con cada aviso es cosa suya: el de "ya no puede aplicarse" no lo da por
+ * probado (aquí no se mira la retención del RPC) y lo vuelve a comprobar.
+ *
  * Nunca se loguea XDR completo ni `sim.error` por encima de nivel debug: el
  * texto del host puede ser largo y no es para el cliente.
  */
@@ -50,7 +61,7 @@ import {
   type SimulationErrorLike,
 } from "../errors.js";
 import type { Logger } from "../logger.js";
-import type { SubmitResult } from "../types.js";
+import type { AttemptJournal, SubmitResult } from "../types.js";
 
 /** Subconjunto de rpc.Server que usamos; en tests se inyecta un falso. */
 export interface RpcLike {
@@ -58,7 +69,12 @@ export interface RpcLike {
   simulateTransaction(tx: Transaction): Promise<sdkRpc.Api.SimulateTransactionResponse>;
   sendTransaction(tx: Transaction): Promise<sdkRpc.Api.SendTransactionResponse>;
   getTransaction(hash: string): Promise<sdkRpc.Api.GetTransactionResponse>;
-  getLatestLedger(): Promise<sdkRpc.Api.GetLatestLedgerResponse>;
+  /**
+   * Respaldo para la hora del último ledger. Es JSON plano, sin XDR: el relayer
+   * no llama a `getLatestLedger`, que decodifica el ledger entero y deja de
+   * funcionar cuando la red estrena un protocolo que el SDK no conoce.
+   */
+  getHealth(): Promise<{ status: string; latestLedgerCloseTime?: string | number }>;
 }
 
 export interface SubmitDeps {
@@ -75,6 +91,8 @@ export interface SubmitDeps {
   now?: () => number;
   /** Sleep inyectable: en tests avanza el reloj falso sin dormir. */
   sleep?: (ms: number) => Promise<void>;
+  /** Diario de intentos de la tarea que se está enviando (ver la cabecera). */
+  journal?: AttemptJournal | undefined;
 }
 
 export type SubmitSpec =
@@ -307,6 +325,8 @@ async function buildAndSign(ctx: Ctx): Promise<Built> {
   const rawMax = Number(prepared.timeBounds?.maxTime);
   const maxTime = Number.isFinite(rawMax) && rawMax > 0 ? rawMax : Number.POSITIVE_INFINITY;
   logger.info({ label: ctx.label, txHash: hash, attempt, maxTime }, "submit: firmada");
+  // Escritura anticipada: el sobre queda en el diario antes de salir a la red.
+  ctx.deps.journal?.signed({ hash, envelopeXdr: prepared.toXDR(), sequence: prepared.sequence, maxTime });
   return { tx: prepared, hash, maxTime };
 }
 
@@ -352,6 +372,8 @@ async function sendAndPoll(ctx: Ctx, built: Built): Promise<Outcome> {
     // ERROR: la red rechazó el envelope.
     const name = sent.errorResult ? txResultCodeName(sent.errorResult) : "unknown";
     logger.warn({ label: ctx.label, txHash: built.hash, attempt, txResult: name }, "send: ERROR");
+    // Rechazado en el PRIMER envío: la red nunca aceptó este sobre. Es definitivo.
+    if (attempt === 1) ctx.deps.journal?.settled(built.hash, { state: "rejected", txResult: name });
     if (REBUILDABLE_TX_CODES.has(name)) {
       // Solo en el PRIMER intento sabemos que la red nunca aceptó el envelope.
       // Si ya hubo un envío anterior (fallo de red / TRY_AGAIN_LATER), un
@@ -406,11 +428,13 @@ async function sendAndPoll(ctx: Ctx, built: Built): Promise<Outcome> {
 
     switch (got.status) {
       case GetTxStatus.SUCCESS:
+        ctx.deps.journal?.settled(built.hash, { state: "success", ledger: got.ledger });
         return { kind: "done", result: { txHash: built.hash, ledger: got.ledger } };
 
       case GetTxStatus.FAILED: {
         const name = txResultCodeName(got.resultXdr);
         logger.warn({ label: ctx.label, txHash: built.hash, ledger: got.ledger, txResult: name }, "poll: FAILED");
+        ctx.deps.journal?.settled(built.hash, { state: "failed", ledger: got.ledger, txResult: name });
         // Aplicada con fallo: definitivo, así que reconstruir es seguro.
         if (REBUILDABLE_TX_CODES.has(name)) return { kind: "rebuild", txResult: name, accepted: true };
         const badAuth = signerRejected(ctx, got.resultXdr, { txHash: built.hash, ledger: got.ledger });
@@ -434,6 +458,7 @@ async function sendAndPoll(ctx: Ctx, built: Built): Promise<Outcome> {
             { label: ctx.label, txHash: built.hash, closeTime, maxTime: built.maxTime },
             "poll: la transacción expiró sin aplicarse",
           );
+          ctx.deps.journal?.settled(built.hash, { state: "expired", txResult: "txTooLate" });
           return { kind: "rebuild", txResult: "txTooLate", accepted: true };
         }
         continue;
@@ -490,7 +515,7 @@ async function backoffOrGiveUp(
 
 /**
  * Hora de cierre (unix s) del último ledger conocido: primero la que trae la
- * propia respuesta de getTransaction; si falta, getLatestLedger. `undefined`
+ * propia respuesta de getTransaction; si falta, la de getHealth. `undefined`
  * si no se puede saber (entonces no se declara expirada: solo manda el deadline).
  */
 async function latestCloseTime(
@@ -501,13 +526,13 @@ async function latestCloseTime(
   const fromTx = Number(got.latestLedgerCloseTime);
   if (Number.isFinite(fromTx) && fromTx > 0) return fromTx;
   // Fuera del try: sin presupuesto es TX_TIMEOUT (con el hash en vuelo), no "no se sabe".
-  ensureBudget(ctx, "getLatestLedger", txHash);
+  ensureBudget(ctx, "getHealth", txHash);
   try {
-    const latest = await ctx.deps.rpc.getLatestLedger();
-    const t = Number(latest.closeTime);
+    const health = await ctx.deps.rpc.getHealth();
+    const t = Number(health.latestLedgerCloseTime);
     return Number.isFinite(t) && t > 0 ? t : undefined;
   } catch (e) {
-    ctx.deps.logger.warn({ label: ctx.label, err: errorMessage(e) }, "poll: getLatestLedger falló");
+    ctx.deps.logger.warn({ label: ctx.label, err: errorMessage(e) }, "poll: getHealth falló");
     return undefined;
   }
 }

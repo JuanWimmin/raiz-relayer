@@ -4,10 +4,12 @@
  * Orden: config (falla rápido y sin stack si está mal) → logger → base de datos
  * (se abre y se comprueba el esquema; si no está al día el proceso sale con 1 y
  * dice qué comando correr, salvo con MIGRATE_ON_START=true; después se purga lo
- * vencido, y se repite cada hora) → verificación
+ * vencido, y se repite cada hora; y se cierran en el diario las tareas que el
+ * proceso anterior dejó abiertas sin ningún sobre en vuelo) → verificación
  * on-chain del firmante (¿la clave configurada puede firmar por la cuenta
  * admin?; si no, el proceso se niega a arrancar) → servicio Stellar → app HTTP
- * → listen. Apagado ordenado en SIGTERM/SIGINT: deja de
+ * (si quedó un sobre firmado sin resultado, se le pregunta a la red antes de
+ * firmar nada más) → listen. Apagado ordenado en SIGTERM/SIGINT: deja de
  * aceptar conexiones, drena la cola de transacciones y sale con 0. Las DOS
  * fases (cerrar el servidor HTTP + drenar la cola) comparten un único tope
  * de `DRAIN_MAX_MS` = 100 s, por debajo del `kill_timeout = 120` de Fly. Un
@@ -19,6 +21,8 @@ import { ConfigError, loadConfig, redactConfig } from "./config.js";
 import { isDbError } from "./db/errors.js";
 import { ensureSchemaReady } from "./db/migrate.js";
 import { type Db, openDatabase } from "./db/open.js";
+import { recoverAtStartup, watchPending } from "./journal/startup.js";
+import type { RecoveryReport } from "./journal/store.js";
 import { createLogger, type Logger } from "./logger.js";
 import { runMaintenance, scheduleMaintenance } from "./maintenance.js";
 import { type RelayerState, sqliteState } from "./state.js";
@@ -89,6 +93,7 @@ async function main(): Promise<void> {
    * (`raiz-relayer migrate`), salvo que MIGRATE_ON_START=true lo pida aquí. */
   let db: Db;
   let state: RelayerState;
+  let recovery: RecoveryReport;
   try {
     db = openDatabase(config.databasePath);
     try {
@@ -105,6 +110,12 @@ async function main(): Promise<void> {
       state = sqliteState(db);
       const purged = runMaintenance(state, Date.now());
       logger.info({ databasePath: db.path, schemaVersion: status.current, ...purged }, "base de datos lista");
+
+      /* Las tareas que el proceso anterior dejó abiertas ya no tienen quien las
+       * corra. Las que no llegaron a firmar nada se abortan aquí, antes de
+       * atender a nadie; la que tenga un sobre sin resultado se queda como
+       * está hasta que la red diga qué pasó (más abajo). */
+      recovery = recoverAtStartup(state.journal, logger);
     } catch (e) {
       db.close();
       throw e;
@@ -153,11 +164,19 @@ async function main(): Promise<void> {
     logger,
     clients,
     signerAuthorized: authority.status === "authorized" ? true : null,
+    journal: state.journal,
   });
   const app = await buildApp({ config, service, logger, state });
 
   /* Purga de lo vencido cada hora, haya tráfico o no (ver src/maintenance.ts). */
   const maintenance = scheduleMaintenance(state, logger);
+
+  /* Si quedó un sobre sin resultado, se le pregunta ya a la red. Ocupa el
+   * primer turno de la cola, así que cualquier petición que llegue espera
+   * detrás y no firma nada hasta que se sepa. No se espera aquí: si el RPC no
+   * contesta, el relayer arranca igual y se vuelve a preguntar cada pocos
+   * segundos y a la cabeza de cada tarea. */
+  const pendingWatch = watchPending(service, logger, { settleNow: recovery.pending !== undefined });
 
   await app.listen({ port: config.port, host: config.host });
   logger.info({ config: redactConfig(config) }, `raiz-relayer ${config.version} escuchando en ${config.host}:${config.port}`);
@@ -168,6 +187,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     logger.info({ signal }, "apagado ordenado: dejando de aceptar conexiones");
     maintenance.stop();
+    pendingWatch.stop();
 
     /* El deadline se fija ANTES de app.close(): Fastify 5 espera a que
      * terminen las respuestas en vuelo, y esas respuestas esperan a la cola

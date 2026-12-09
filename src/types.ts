@@ -74,16 +74,49 @@ export interface HealthSnapshot {
 }
 
 /**
+ * Diario de los intentos de UNA tarea (lo implementa src/journal/store.ts).
+ *
+ * Un intento es un sobre firmado. `submit.ts` avisa de dos momentos y no sabe
+ * qué hay detrás:
+ *  - `signed`: escritura anticipada. Se llama después de firmar y ANTES del
+ *    primer envío. Si lanza, el sobre no sale a la red.
+ *  - `settled`: resultado DEFINITIVO de ese intento. Solo se llama con prueba:
+ *    la red lo aplicó (`success`, `failed`), lo rechazó en el primer envío
+ *    (`rejected`) o ya no puede aplicarse (`expired`).
+ * Un intento del que no se avisa `settled` sigue pendiente: puede aplicarse
+ * todavía, y mientras tanto no se firma ningún otro sobre.
+ */
+export interface AttemptJournal {
+  signed(a: { hash: string; envelopeXdr: string; sequence: string; maxTime: number }): void;
+  settled(
+    hash: string,
+    o: { state: "success" | "failed" | "expired" | "rejected"; ledger?: number; txResult?: string },
+  ): void;
+}
+
+/** Lo que el servicio ya sabe de la tarea cuando llama a `afterPreflight`. */
+export interface TaskDetails {
+  /**
+   * Campos que la respuesta añade a `txHash` y `ledger` (en el faucet: monto,
+   * activo y método). Se conocen antes de firmar y se guardan con la tarea: si
+   * el relayer cae y es la recuperación la que confirma la transacción, la
+   * respuesta sale igual de completa.
+   */
+  resultExtras?: Record<string, string>;
+}
+
+/**
  * Hooks que la capa HTTP pasa al servicio.
  *
  * `afterPreflight` se invoca cuando las validaciones y lecturas previas han
- * pasado y JUSTO ANTES de encolar el submit. Ahí es donde la ruta consume los
- * cupos de rate-limit: un 400/404/422 de preflight no quema cupo, pero un
- * TX_TIMEOUT que luego se aplica sí lo consumió. Si el hook lanza
- * (p. ej. RATE_LIMITED), el servicio aborta sin enviar nada.
+ * pasado y JUSTO ANTES de encolar el submit. Ahí la ruta, en una sola unidad,
+ * consume los cupos y registra la tarea en el diario: un 400/404/422 de
+ * preflight no quema cupo ni deja tarea, pero un TX_TIMEOUT que luego se aplica
+ * sí consumió. Si el hook lanza (p. ej. RATE_LIMITED), el servicio aborta sin
+ * enviar nada. Lo que devuelve es el diario de intentos de esa tarea.
  */
 export interface ServiceHooks {
-  afterPreflight?: () => void;
+  afterPreflight?: (task?: TaskDetails) => AttemptJournal | void;
 }
 
 export interface StellarService {
@@ -96,4 +129,11 @@ export interface StellarService {
   health(): Promise<HealthSnapshot>;
   /** Jobs esperando o en curso en la cola serializada. */
   queuePending(): number;
+  /**
+   * Si quedó un sobre firmado sin resultado (el relayer cayó, o se agotó el
+   * tiempo con la transacción en vuelo), le pregunta a la red qué pasó y lo
+   * asienta en el diario. `pending: true` si todavía no se puede saber.
+   * Opcional: un servicio sin diario no tiene nada que resolver.
+   */
+  settlePending?(): Promise<{ pending: boolean }>;
 }

@@ -21,12 +21,15 @@ import {
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { APP_KEY_UNUSED_WARNING, loadConfig, redactConfig, type Config } from "../src/config.js";
 import { RelayerError } from "../src/errors.js";
+import { Journal, encodePayload } from "../src/journal/store.js";
 import { createLogger } from "../src/logger.js";
 import { SerialQueue } from "../src/queue.js";
 import { VERIFIED_PROTOCOL, type ContractRpcLike, type HorizonLike, type NetworkRpcLike } from "../src/stellar/reads.js";
 import { createStellarService } from "../src/stellar/service.js";
 import type { SignerAccountLike } from "../src/stellar/signer.js";
 import { submitTransaction, type RpcLike, type SubmitDeps, type SubmitSpec } from "../src/stellar/submit.js";
+import type { AttemptJournal } from "../src/types.js";
+import { freshDatabase } from "./helpers/db.js";
 
 const logger = createLogger("silent");
 const GetTxStatus = sdkRpc.Api.GetTransactionStatus;
@@ -141,6 +144,11 @@ class FakeRpc implements RpcLike, ContractRpcLike, NetworkRpcLike {
   latestLedgerError: Error | undefined;
   /** Protocolo que anuncia la red en getNetwork. */
   protocolVersion = "28";
+  healthCalls = 0;
+  /** Hora de cierre del último ledger que da getHealth (el RPC la manda como texto). Sin definir, no la da. */
+  healthCloseTime: string | number | undefined;
+  /** Si se define, getHealth lanza esto. */
+  healthError: Error | undefined;
   simulated: Transaction[] = [];
   sentXdrs: string[] = [];
   getCalls = 0;
@@ -190,8 +198,15 @@ class FakeRpc implements RpcLike, ContractRpcLike, NetworkRpcLike {
   async getNetwork(): Promise<{ passphrase: string; protocolVersion: string }> {
     return { passphrase: Networks.TESTNET, protocolVersion: this.protocolVersion };
   }
-  async getHealth(): Promise<{ status: string; latestLedger: number }> {
-    return { status: "healthy", latestLedger: 100 };
+  async getHealth(): Promise<{ status: string; latestLedger: number; latestLedgerCloseTime?: string | number }> {
+    this.tick(this.latencyMs);
+    this.healthCalls += 1;
+    if (this.healthError) throw this.healthError;
+    return {
+      status: "healthy",
+      latestLedger: 100,
+      ...(this.healthCloseTime === undefined ? {} : { latestLedgerCloseTime: this.healthCloseTime }),
+    };
   }
   async getContractInstance(contractId: string): Promise<unknown> {
     this.tick(this.latencyMs);
@@ -896,6 +911,273 @@ describe("submitTransaction — txBadSeq tras un reenvío no reconstruye", () =>
     expect(result.ledger).toBe(4_365_441);
     expect(rpc.getAccountCalls).toBe(2); // exactamente un rebuild
     expect(rpc.sentXdrs[0]).not.toBe(rpc.sentXdrs[1]);
+  });
+});
+
+// ── Diario de intentos: lo que submit.ts avisa, y cuándo ─────────────────────
+
+type JournalEvent =
+  | { type: "signed"; hash: string; envelopeXdr: string; sequence: string; maxTime: number; sentBefore: number }
+  | { type: "settled"; hash: string; state: string; ledger?: number | undefined; txResult?: string | undefined };
+
+/** Un diario que solo apunta lo que le avisan, con cuántos envíos había salido ya en ese momento. */
+function recordingJournal(rpc: FakeRpc): { journal: AttemptJournal; events: JournalEvent[] } {
+  const events: JournalEvent[] = [];
+  return {
+    events,
+    journal: {
+      signed: (a) => {
+        events.push({ type: "signed", ...a, sentBefore: rpc.sentXdrs.length });
+      },
+      settled: (hash, o) => {
+        events.push({ type: "settled", hash, ...o });
+      },
+    },
+  };
+}
+
+const journaled = (rpc: FakeRpc, journal: AttemptJournal, clock = fakeClock()): SubmitDeps => ({ ...deps(rpc, clock), journal });
+const kinds = (events: JournalEvent[]): string[] => events.map((e) => (e.type === "signed" ? "signed" : `settled:${e.state}`));
+
+describe("submitTransaction — diario de intentos", () => {
+  it("[TM-DUR-05] `signed` llega con el sobre ya firmado y ANTES del primer envío: hash, XDR, secuencia y maxTime son los del sobre que sale", async () => {
+    const rpc = new FakeRpc();
+    rpc.sendQueue = [sendPending()];
+    rpc.getQueue = [getSuccess(4_365_434)];
+    const { journal, events } = recordingJournal(rpc);
+
+    const result = await submitTransaction(journaled(rpc, journal), sorobanSpec(config.contracts.governance));
+
+    const [signed, settled] = events;
+    if (signed?.type !== "signed") throw new Error("el primer aviso debía ser `signed`");
+    expect(signed.sentBefore).toBe(0);
+    expect(signed.envelopeXdr).toBe(rpc.sentXdrs[0]);
+    const tx = new Transaction(signed.envelopeXdr, Networks.TESTNET);
+    expect(tx.signatures).toHaveLength(1);
+    expect(signed.hash).toBe(Buffer.from(tx.hash()).toString("hex"));
+    expect(signed.hash).toBe(result.txHash);
+    expect(signed.sequence).toBe(tx.sequence);
+    expect(signed.sequence).toBe("1002");
+    expect(signed.maxTime).toBe(Number(tx.timeBounds?.maxTime));
+    expect(signed.maxTime).toBeGreaterThan(Math.floor(Date.now() / 1000));
+    // Y el resultado, una sola vez, con su ledger.
+    expect(settled).toEqual({ type: "settled", hash: result.txHash, state: "success", ledger: 4_365_434 });
+    expect(events).toHaveLength(2);
+  });
+
+  it("[TM-DUR-05] si `signed` lanza, el sobre no sale: ni un envío, ni una consulta", async () => {
+    const rpc = new FakeRpc();
+    rpc.sendQueue = [sendPending()];
+    const refused = new RelayerError("INTERNAL", "el diario no lo admite");
+    const journal: AttemptJournal = {
+      signed: () => {
+        throw refused;
+      },
+      settled: () => {
+        throw new Error("no hay nada que asentar");
+      },
+    };
+
+    await expect(submitTransaction(journaled(rpc, journal), sorobanSpec(config.contracts.governance))).rejects.toBe(refused);
+    expect(rpc.sentXdrs).toEqual([]);
+    expect(rpc.getCalls).toBe(0);
+  });
+
+  it("aplicado con fallo: `failed` con su ledger y el nombre del resultado, antes de devolver el error", async () => {
+    const rpc = new FakeRpc();
+    rpc.sendQueue = [sendPending()];
+    rpc.getQueue = [getFailed(txResult(xdr.TransactionResultResult.txFailed([])), 4_365_435)];
+    const { journal, events } = recordingJournal(rpc);
+
+    const e = await relayerError(submitTransaction(journaled(rpc, journal), sorobanSpec(config.contracts.governance)));
+    expect(e.code).toBe("TX_FAILED");
+    expect(kinds(events)).toEqual(["signed", "settled:failed"]);
+    expect(events[1]).toMatchObject({ hash: e.details?.txHash, ledger: 4_365_435, txResult: "txFailed" });
+  });
+
+  it("[TM-DUR-05] `rejected` solo si el PRIMER envío devuelve ERROR; el sobre reconstruido se avisa antes de salir, como el primero", async () => {
+    const rpc = new FakeRpc();
+    rpc.sendQueue = [sendError(txResult(xdr.TransactionResultResult.txBadSeq())), sendPending()];
+    rpc.getQueue = [getSuccess(4_365_441)];
+    const { journal, events } = recordingJournal(rpc);
+
+    const result = await submitTransaction(journaled(rpc, journal), sorobanSpec(config.contracts.governance));
+
+    expect(kinds(events)).toEqual(["signed", "settled:rejected", "signed", "settled:success"]);
+    const [first, rejected, second, done] = events;
+    if (first?.type !== "signed" || second?.type !== "signed") throw new Error("se esperaban dos sobres");
+    expect(rejected).toEqual({ type: "settled", hash: first.hash, state: "rejected", txResult: "txBadSeq" });
+    // El segundo sobre es otro, y también se anotó antes de enviarse.
+    expect(second.hash).not.toBe(first.hash);
+    expect(second.sentBefore).toBe(1);
+    expect(second.envelopeXdr).toBe(rpc.sentXdrs[1]);
+    expect(done).toMatchObject({ hash: second.hash, state: "success" });
+    expect(result.txHash).toBe(second.hash);
+  });
+
+  it("[TM-DUR-05] un ERROR después de un reenvío no asienta nada: aquel primer envío pudo llegar", async () => {
+    // txBadSeq tras un corte de red: se pasa a preguntar por el hash, y lo que se asienta es lo que diga la red.
+    const rpc = new FakeRpc();
+    rpc.sendQueue = [new Error("socket hang up"), sendError(txResult(xdr.TransactionResultResult.txBadSeq()))];
+    rpc.getQueue = [getSuccess(4_365_440)];
+    const recovered = recordingJournal(rpc);
+    await submitTransaction(journaled(rpc, recovered.journal), sorobanSpec(config.contracts.governance));
+    expect(kinds(recovered.events)).toEqual(["signed", "settled:success"]);
+
+    // Un ERROR que no admite reconstrucción, tras un TRY_AGAIN_LATER: sale el error y el sobre queda sin resultado.
+    const rpc2 = new FakeRpc();
+    rpc2.sendQueue = [sendTryAgain(), sendError(txResult(xdr.TransactionResultResult.txInternalError()))];
+    const unknown = recordingJournal(rpc2);
+    const e = await relayerError(submitTransaction(journaled(rpc2, unknown.journal), sorobanSpec(config.contracts.governance)));
+    expect(e).toMatchObject({ code: "TX_FAILED", details: { stage: "send", txResult: "txInternalError" } });
+    expect(kinds(unknown.events)).toEqual(["signed"]);
+  });
+
+  it("[TM-DUR-05] si se acaba el tiempo con el sobre en vuelo, o el RPC no deja enviarlo, no se asienta nada: sigue pendiente", async () => {
+    const rpc = new FakeRpc();
+    rpc.sendQueue = [sendPending()];
+    rpc.getDefault = getNotFound(1);
+    const flying = recordingJournal(rpc);
+    const timeout = await relayerError(submitTransaction(journaled(rpc, flying.journal), sorobanSpec(config.contracts.governance)));
+    expect(timeout.code).toBe("TX_TIMEOUT");
+    expect(kinds(flying.events)).toEqual(["signed"]);
+    expect(timeout.details?.txHash).toBe(flying.events[0]?.hash);
+
+    const rpc2 = new FakeRpc();
+    rpc2.sendQueue = Array.from({ length: 5 }, () => new Error("ECONNRESET"));
+    const unsent = recordingJournal(rpc2);
+    const unreachable = await relayerError(submitTransaction(journaled(rpc2, unsent.journal), sorobanSpec(config.contracts.governance)));
+    expect(unreachable.code).toBe("RPC_UNREACHABLE");
+    expect(rpc2.sentXdrs).toHaveLength(5);
+    expect(kinds(unsent.events)).toEqual(["signed"]);
+    expect(unreachable.details?.txHash).toBe(unsent.events[0]?.hash);
+  });
+
+  it("\"caducó\" (NOT_FOUND con un ledger posterior a maxTime) se avisa como `expired`; qué hacer con ello lo decide el diario", async () => {
+    const rpc = new FakeRpc();
+    rpc.sendQueue = [sendPending(), sendPending()];
+    const farFuture = Math.floor(Date.now() / 1000) + 3_600;
+    rpc.getQueue = [getNotFound(farFuture), getSuccess(4_365_450)];
+    const { journal, events } = recordingJournal(rpc);
+
+    await submitTransaction(journaled(rpc, journal), sorobanSpec(config.contracts.governance));
+    expect(kinds(events)).toEqual(["signed", "settled:expired", "signed", "settled:success"]);
+    expect(events[1]).toMatchObject({ hash: events[0]?.hash, txResult: "txTooLate" });
+  });
+
+  it("[TM-DUR-05] con el diario real ese \"caducó\" no basta: el segundo sobre no llega a firmarse y el primero sigue pendiente", async () => {
+    // El mismo guion que el test anterior. submit.ts no mira si la historia del
+    // RPC cubre la vida del sobre, así que su NOT_FOUND no prueba que no se aplicara.
+    const rpc = new FakeRpc();
+    rpc.sendQueue = [sendPending(), sendPending()];
+    const farFuture = Math.floor(Date.now() / 1000) + 3_600;
+    rpc.getQueue = [getNotFound(farFuture), getSuccess(4_365_450)];
+    const store = new Journal(freshDatabase());
+    const jobId = store.accept({
+      kind: "mint",
+      scope: "mint",
+      requestHash: "h1",
+      payload: encodePayload({ address: "GABC" }),
+      ttlMs: 86_400_000,
+    });
+
+    const e = await relayerError(submitTransaction(journaled(rpc, store.forJob(jobId)), sorobanSpec(config.contracts.governance)));
+
+    expect(e).toMatchObject({ code: "TX_TIMEOUT", retryable: true, details: { txHash: null, stage: "pending" } });
+    // Se llegó a pedir la secuencia y a simular, pero no salió un segundo sobre.
+    expect(rpc.getAccountCalls).toBe(2);
+    expect(rpc.sentXdrs).toHaveLength(1);
+    expect(store.attempts(jobId)).toMatchObject([{ state: "pending", txHash: hashOfXdr(rpc.sentXdrs[0] ?? "") }]);
+    expect(store.get(jobId)?.state).toBe("in_flight");
+    expect(store.fail(jobId, e)).toBe(false);
+  });
+});
+
+// ── La hora de la red sin getLatestLedger (D-18) ─────────────────────────────
+
+describe("submitTransaction — la hora del último ledger (D-18)", () => {
+  /** NOT_FOUND como lo manda un RPC que no incluye la hora del último ledger en la respuesta. */
+  const notFoundWithoutTime = (): GetRes => ({ ...getNotFound(), latestLedgerCloseTime: undefined }) as unknown as GetRes;
+
+  it("[D-18] el envío no usa `getLatestLedger`: aunque el SDK no sepa decodificar la cabecera del ledger, la transacción sale y se confirma", async () => {
+    // Regresión del Protocolo 30 llevada al envío: con el SDK 17.0.1, getLatestLedger lanzaba este error en cada ledger.
+    const rpc = new FakeRpc();
+    rpc.latestLedgerError = new Error("StellarValue.ext.v: unknown enum value 3");
+    rpc.sendQueue = [sendPending()];
+    rpc.getQueue = [notFoundWithoutTime(), getNotFound(), getSuccess(4_365_434)];
+
+    const result = await submitTransaction(deps(rpc), sorobanSpec(config.contracts.governance));
+
+    expect(result.ledger).toBe(4_365_434);
+    expect(rpc.latestLedgerCalls).toBe(0);
+    // La hora que faltaba en la primera respuesta se pidió a getHealth (JSON plano, sin XDR).
+    expect(rpc.healthCalls).toBe(1);
+  });
+
+  it("[D-18] `RpcLike` ya no tiene `getLatestLedger`: no se puede volver a llamar por descuido", () => {
+    // @ts-expect-error — el método se retiró de la interfaz que usa submit.ts.
+    type Removed = RpcLike["getLatestLedger"];
+    const names: Array<keyof RpcLike> = ["getAccount", "simulateTransaction", "sendTransaction", "getTransaction", "getHealth"];
+    expect(names).toHaveLength(5);
+    const removed: Removed | undefined = undefined;
+    expect(removed).toBeUndefined();
+  });
+
+  it("[D-18] si la respuesta no trae la hora, vale la de `getHealth`, que llega como texto: un sobre vencido se detecta igual", async () => {
+    const rpc = new FakeRpc();
+    rpc.sendQueue = [sendPending(), sendPending()];
+    rpc.getQueue = [notFoundWithoutTime(), getSuccess(4_365_450)];
+    rpc.healthCloseTime = String(Math.floor(Date.now() / 1000) + 3_600);
+    const { journal, events } = recordingJournal(rpc);
+
+    const result = await submitTransaction(journaled(rpc, journal), sorobanSpec(config.contracts.governance));
+
+    expect(result.ledger).toBe(4_365_450);
+    expect(rpc.healthCalls).toBe(1);
+    expect(rpc.latestLedgerCalls).toBe(0);
+    expect(kinds(events)).toEqual(["signed", "settled:expired", "signed", "settled:success"]);
+  });
+
+  it("[TM-DUR-05] sin la hora de la red (ni en la respuesta ni en `getHealth`, o con `getHealth` caído) no se declara vencido: manda el deadline", async () => {
+    for (const prepare of [
+      (_rpc: FakeRpc) => undefined,
+      (rpc: FakeRpc) => {
+        rpc.healthError = new Error("getHealth caído");
+      },
+      (rpc: FakeRpc) => {
+        rpc.healthCloseTime = "no es una hora";
+      },
+    ]) {
+      const rpc = new FakeRpc();
+      prepare(rpc);
+      rpc.sendQueue = [sendPending()];
+      rpc.getDefault = notFoundWithoutTime();
+      const { journal, events } = recordingJournal(rpc);
+
+      const e = await relayerError(submitTransaction(journaled(rpc, journal), sorobanSpec(config.contracts.governance)));
+
+      expect(e.code).toBe("TX_TIMEOUT");
+      expect(e.details?.txHash).toBe(hashOfXdr(rpc.sentXdrs[0] ?? ""));
+      expect(rpc.getAccountCalls).toBe(1);
+      expect(rpc.sentXdrs).toHaveLength(1);
+      expect(rpc.healthCalls).toBeGreaterThan(0);
+      expect(kinds(events)).toEqual(["signed"]);
+    }
+  });
+
+  it("sin presupuesto para preguntar a `getHealth` → TX_TIMEOUT con el hash en vuelo, antes de hacer la llamada", async () => {
+    const rpc = new FakeRpc();
+    rpc.sendQueue = [sendPending()];
+    rpc.getDefault = notFoundWithoutTime();
+    const clock = fakeClock();
+    // Cada llamada tarda 13 s: tras la cuarta consulta quedan 2 s, menos que el timeout HTTP de otra llamada.
+    rpc.latencyMs = 13_000;
+    rpc.tick = clock.advance;
+
+    const e = await relayerError(submitTransaction(deps(rpc, clock), sorobanSpec(config.contracts.governance)));
+
+    expect(e.code).toBe("TX_TIMEOUT");
+    expect(e.details).toMatchObject({ txHash: hashOfXdr(rpc.sentXdrs[0] ?? ""), stage: "getHealth" });
   });
 });
 

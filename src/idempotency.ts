@@ -1,126 +1,81 @@
 /**
- * Cache de idempotencia en memoria.
+ * Idempotencia de los POST: lo que solo tiene sentido dentro de un proceso.
  *
  * La app manda `idempotency-key` para poder reintentar un POST sin miedo a
- * duplicar una transacción (un faucet que hizo timeout HTTP pero sí se
- * aplicó on-chain, por ejemplo). Semántica:
- *  - misma (scope, key) con el mismo hash de body → se devuelve LA MISMA
- *    promesa. También mientras está en vuelo: dos requests concurrentes
- *    esperan el mismo resultado y el servicio se invoca una sola vez.
- *  - misma key con body distinto → IDEMPOTENCY_MISMATCH (422). El cliente
- *    está reutilizando una key para otra cosa; nunca se responde con el
- *    resultado de otra request.
- *  - si `fn` rechaza, la entrada se borra: un error no se cachea, el cliente
- *    puede reintentar con la misma key. EXCEPCIÓN: un `TX_TIMEOUT` con
- *    `details.txHash` (ver `isCacheableFailure`) SÍ se cachea con la misma
- *    TTL. Ese error significa que el envelope ya salió firmado y puede
- *    aplicarse después; si el reintento con la misma key volviera a ejecutar
- *    `fn`, el relayer firmaría OTRA tx con secuencia nueva → doble gasto
- *    (p. ej. dos `deposit_idle_to_vault`). El reintento recibe el MISMO error
- *    (mismo hash) para que el cliente consulte ese hash en vez de re-firmar.
- *  - LRU por inserción (máx. `max` entradas) + expiración por TTL desde la
- *    inserción. Limpieza perezosa al insertar (sin timers).
+ * duplicar una transacción (un faucet que hizo timeout HTTP pero sí se aplicó
+ * on-chain, por ejemplo). Desde la 0.4.0 la llave, el cuerpo y el resultado se
+ * guardan en el diario de tareas (tabla `jobs`, src/journal/store.ts): un
+ * reintento encuentra la misma tarea aunque el relayer se haya reiniciado en
+ * medio. Las reglas completas están en `relay` (src/app.ts).
+ *
+ * Aquí queda:
+ *  - `InFlightRequests`: dos peticiones simultáneas con la misma llave y el
+ *    mismo cuerpo comparten LA MISMA promesa, así que el servicio se invoca una
+ *    sola vez. La entrada vive mientras la petición está en curso; cuando
+ *    termina, quien responde por esa llave es el diario.
+ *  - `hashBody` y `canonicalJson`: la forma canónica con la que se compara un
+ *    cuerpo y se guarda una tarea.
  */
 import { createHash } from "node:crypto";
-import { RelayerError, isRelayerError } from "./errors.js";
+import { RelayerError } from "./errors.js";
 
-/**
- * ¿Este rechazo debe quedarse en la caché de idempotencia?
- *
- * Solo `TX_TIMEOUT` con `details.txHash` string no vacío: hay una tx firmada
- * en vuelo y reintentar el job re-firmaría. Un `TX_TIMEOUT` con `txHash: null`
- * (la cola venció antes de que saliera nada) y cualquier otro error siguen sin
- * cachearse: ahí reintentar es seguro y deseable.
- */
-export function isCacheableFailure(err: unknown): boolean {
-  if (!isRelayerError(err) || err.code !== "TX_TIMEOUT") return false;
-  const txHash = err.details?.txHash;
-  return typeof txHash === "string" && txHash.length > 0;
+/** Misma llave con otro cuerpo: nunca se responde con el resultado de otra petición. */
+export function idempotencyMismatch(key: string): RelayerError {
+  return new RelayerError(
+    "IDEMPOTENCY_MISMATCH",
+    "La cabecera idempotency-key ya se usó con un body distinto. Usa una key nueva para una request nueva.",
+    { idempotencyKey: key },
+  );
 }
 
 interface Entry {
   bodyHash: string;
   promise: Promise<unknown>;
-  expiresAt: number;
 }
 
-export class IdempotencyCache {
+export class InFlightRequests {
   private readonly entries = new Map<string, Entry>();
-  private readonly ttlMs: number;
-  private readonly max: number;
-  private readonly now: () => number;
 
-  constructor(opts: { ttlMs: number; max?: number; now?: () => number }) {
-    this.ttlMs = opts.ttlMs;
-    this.max = opts.max ?? 1000;
-    this.now = opts.now ?? Date.now;
-  }
-
-  async run<T>(scope: string, key: string, bodyHash: string, fn: () => Promise<T>): Promise<T> {
+  /**
+   * Corre `fn` salvo que ya haya una petición en curso con esa (scope, key):
+   * con el mismo cuerpo devuelve su promesa; con otro, IDEMPOTENCY_MISMATCH.
+   *
+   * `fn` se invoca de forma SÍNCRONA: entre mirar si hay una petición en curso
+   * y registrar la nueva no corre nada más, así que dos llamadas en el mismo
+   * tick no pueden ejecutar las dos. Un throw síncrono cuenta como rechazo.
+   */
+  run<T>(scope: string, key: string, bodyHash: string, fn: () => Promise<T>): Promise<T> {
     const id = `${scope}\0${key}`;
-    const now = this.now();
     const existing = this.entries.get(id);
-    if (existing && existing.expiresAt > now) {
-      if (existing.bodyHash !== bodyHash) {
-        throw new RelayerError(
-          "IDEMPOTENCY_MISMATCH",
-          "La cabecera idempotency-key ya se usó con un body distinto. Usa una key nueva para una request nueva.",
-          { idempotencyKey: key },
-        );
-      }
+    if (existing !== undefined) {
+      if (existing.bodyHash !== bodyHash) return Promise.reject(idempotencyMismatch(key));
       return existing.promise as Promise<T>;
     }
-    if (existing) this.entries.delete(id);
-    this.purgeExpired(now);
 
-    /* `fn` se invoca de forma SÍNCRONA (así dos llamadas concurrentes en el
-     * mismo tick comparten la promesa); un throw síncrono se convierte en
-     * rechazo para que también limpie la entrada. */
     let promise: Promise<T>;
     try {
       promise = fn();
     } catch (e) {
       promise = Promise.reject(e);
     }
-    const entry: Entry = { bodyHash, promise, expiresAt: now + this.ttlMs };
+    const entry: Entry = { bodyHash, promise };
     this.entries.set(id, entry);
-    this.evictOverflow();
-
-    /* Un error no se cachea, salvo el TX_TIMEOUT con hash en vuelo (ver
-     * `isCacheableFailure`): esa entrada se conserva y el siguiente run() con
-     * la misma key recibe la misma promesa rechazada. Se compara por
-     * identidad: si la entrada ya fue reemplazada (expiró y se reinsertó) no
-     * se borra la nueva. */
-    promise.catch((e: unknown) => {
-      if (isCacheableFailure(e)) return;
+    const forget = (): void => {
       if (this.entries.get(id) === entry) this.entries.delete(id);
-    });
+    };
+    promise.then(forget, forget);
     return promise;
   }
 
-  /** Entradas vivas (para tests). */
+  /** Peticiones en curso (para tests). */
   size(): number {
     return this.entries.size;
   }
-
-  private purgeExpired(now: number): void {
-    for (const [id, entry] of this.entries) {
-      if (entry.expiresAt <= now) this.entries.delete(id);
-    }
-  }
-
-  /* Map conserva el orden de inserción: la primera clave es la más antigua. */
-  private evictOverflow(): void {
-    while (this.entries.size > this.max) {
-      const oldest = this.entries.keys().next();
-      if (oldest.done) break;
-      this.entries.delete(oldest.value);
-    }
-  }
 }
 
-/** JSON canónico: claves ordenadas recursivamente, para que `{a,b}` y `{b,a}` hasheen igual. */
+/** Claves ordenadas recursivamente, para que `{a,b}` y `{b,a}` den lo mismo. Un bigint va como texto decimal. */
 function canonical(value: unknown): unknown {
+  if (typeof value === "bigint") return value.toString();
   if (Array.isArray(value)) return value.map(canonical);
   if (value !== null && typeof value === "object") {
     const src = value as Record<string, unknown>;
@@ -129,6 +84,12 @@ function canonical(value: unknown): unknown {
     return out;
   }
   return value;
+}
+
+/** JSON canónico de `value` (claves ordenadas). Lo que no tiene forma en JSON sale como `null`. */
+export function canonicalJson(value: unknown): string {
+  const json: string | undefined = JSON.stringify(canonical(value));
+  return json ?? "null";
 }
 
 /** sha256 hex del body en JSON canónico (claves ordenadas). */

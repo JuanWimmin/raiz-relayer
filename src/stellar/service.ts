@@ -8,6 +8,14 @@
  *                   (si lanza RATE_LIMITED, no se envía nada).
  *   3. enqueue(submitTransaction) — la cola serializa los envíos del admin.
  *
+ * Con diario de tareas (`deps.journal`, siempre en el servidor) hay dos reglas
+ * más. Nada se firma sin dejar constancia: `afterPreflight` devuelve el diario
+ * de intentos de la tarea y `submitTransaction` escribe en él cada sobre antes
+ * de enviarlo. Y a la cabeza de cada tarea, antes de pedir la secuencia, se
+ * resuelve el sobre que haya quedado sin resultado (src/journal/resolve.ts): si
+ * todavía puede aplicarse, la tarea no firma nada y responde un error
+ * reintentable.
+ *
  * Los ScVal se construyen en el preflight (pueden lanzar VALIDATION_ERROR);
  * el `build` que recibe la cola solo arma la TransactionBuilder con la cuenta
  * fresca. Fees como en la app: 500_000 stroops para Soroban, 1_000 clásico.
@@ -25,6 +33,8 @@ import {
 } from "@stellar/stellar-sdk";
 import type { Config } from "../config.js";
 import { RelayerError } from "../errors.js";
+import { createResolver } from "../journal/resolve.js";
+import type { Journal } from "../journal/store.js";
 import type { Logger } from "../logger.js";
 import { SerialQueue } from "../queue.js";
 import type {
@@ -51,6 +61,7 @@ import {
 import {
   VERIFIED_PROTOCOL,
   adminUsdcBalanceStroops,
+  chainHistory,
   contractExists,
   loadHorizonAccount,
   merchantExists,
@@ -72,6 +83,12 @@ export interface StellarServiceDeps {
    * llega a crear el servicio. Por defecto `null`.
    */
   signerAuthorized?: boolean | null;
+  /**
+   * Diario de tareas. Con él, el servicio no firma nada que no quede registrado
+   * y resuelve el sobre pendiente antes de firmar otro. Sin él (tests de la
+   * capa Stellar) se comporta como la 0.3.1.
+   */
+  journal?: Journal | undefined;
 }
 
 const SOROBAN_FEE = "500000";
@@ -87,6 +104,32 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
   const usdcAsset = new Asset("USDC", config.usdcIssuer);
 
   const submitDeps: SubmitDeps = { rpc: clients.rpc, keypair: signerKeypair, config, logger };
+
+  const journal = deps.journal;
+  const resolver =
+    journal === undefined
+      ? undefined
+      : createResolver({ journal, rpc: clients.rpc, history: chainHistory(clients.rpc, clients.horizon), config, logger });
+
+  /* Resolver el sobre pendiente ocupa un turno de la cola, como cualquier
+   * tarea: así nunca corre a la vez que un envío. Las llamadas que coinciden
+   * comparten el mismo turno. */
+  let settling: Promise<{ pending: boolean }> | undefined;
+  const settlePending = (): Promise<{ pending: boolean }> => {
+    if (resolver === undefined || journal?.pendingAttempt() === undefined) return Promise.resolve({ pending: false });
+    settling ??= queue
+      .enqueue(() => resolver.settle(), "settle_pending")
+      .finally(() => {
+        settling = undefined;
+      });
+    return settling;
+  };
+  /** Lo mismo sin esperar el resultado: para cuando al cliente ya se le respondió. */
+  const settleInBackground = (): void => {
+    settlePending().catch((e: unknown) => {
+      logger.warn({ err: e }, "no se pudo resolver ahora el sobre pendiente; se reintenta más tarde");
+    });
+  };
 
   // ¿El firmante puede firmar por la cuenta admin? Último resultado
   // VERIFICADO: parte del que deja el arranque y lo refresca cada lectura de
@@ -110,15 +153,40 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
     build: sorobanBuild(contractId, method, args),
   });
 
-  const run = (spec: SubmitSpec, hooks: ServiceHooks | undefined): Promise<SubmitResult> => {
+  const run = (
+    spec: SubmitSpec,
+    hooks: ServiceHooks | undefined,
+    resultExtras?: Record<string, string>,
+  ): Promise<SubmitResult> => {
     const label = spec.label ?? spec.kind;
     // Capacidad ANTES del hook: afterPreflight consume el cupo de rate-limit,
     // y un QUEUE_FULL (503) no debe quemar el turno de 10 min del cliente.
     // assertCapacity y enqueue van en el mismo tick síncrono, así que si el
     // primero pasa, el segundo no puede rechazar por cupo.
     queue.assertCapacity(label);
-    hooks?.afterPreflight?.();
-    return queue.enqueue(() => submitTransaction(submitDeps, spec), label);
+    const returned = hooks?.afterPreflight?.(resultExtras === undefined ? undefined : { resultExtras });
+    const attempts = typeof returned === "object" ? returned : undefined;
+    if (resolver !== undefined && attempts === undefined) {
+      throw new RelayerError("INTERNAL", "La operación no quedó registrada en el diario de tareas: no se firma.");
+    }
+    return queue.enqueue(async () => {
+      if (resolver !== undefined) {
+        try {
+          await resolver.clearBeforeSigning();
+        } catch (e) {
+          settleInBackground();
+          throw e;
+        }
+      }
+      try {
+        return await submitTransaction(attempts === undefined ? submitDeps : { ...submitDeps, journal: attempts }, spec);
+      } catch (e) {
+        // Si el sobre quedó sin resultado, se sigue preguntando por él sin
+        // esperar a que llegue otra petición.
+        if (journal?.pendingAttempt() !== undefined) settleInBackground();
+        throw e;
+      }
+    }, label);
   };
 
   const assertAddress = (address: string): { isContract: boolean } => {
@@ -218,8 +286,10 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
         };
       }
 
-      const result = await run(spec, hooks);
-      return { ...result, amountStroops: amount.toString(), asset: `USDC:${config.usdcIssuer}`, method };
+      // Lo que la respuesta añade al hash y al ledger se sabe ya: va con la tarea.
+      const extras = { amountStroops: amount.toString(), asset: `USDC:${config.usdcIssuer}`, method };
+      const result = await run(spec, hooks, extras);
+      return { ...result, ...extras };
     },
 
     async vaultDeposit(input: VaultDepositInput, hooks?: ServiceHooks): Promise<SubmitResult> {
@@ -279,5 +349,7 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
     queuePending(): number {
       return queue.pending();
     },
+
+    settlePending,
   };
 }

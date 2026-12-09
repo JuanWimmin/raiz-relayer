@@ -9,11 +9,18 @@
  * (CAP-88). Estos tests fijan las tres defensas: el health ya no decodifica
  * XDR, el fallo se clasifica, y el SDK instalado entiende el Protocolo 30.
  */
-import { Networks, xdr } from "@stellar/stellar-sdk";
+import { Keypair, Networks, NotFoundError, xdr } from "@stellar/stellar-sdk";
 import { describe, expect, it, vi } from "vitest";
 import { RelayerError } from "../src/errors.js";
 import type { Logger } from "../src/logger.js";
-import { VERIFIED_PROTOCOL, networkInfo, type NetworkRpcLike } from "../src/stellar/reads.js";
+import {
+  VERIFIED_PROTOCOL,
+  chainHistory,
+  networkInfo,
+  type AccountEntriesRpcLike,
+  type HorizonHistoryLike,
+  type NetworkRpcLike,
+} from "../src/stellar/reads.js";
 
 const TESTNET = Networks.TESTNET;
 
@@ -164,5 +171,141 @@ describe("guarda de XDR: el SDK instalado entiende el protocolo verificado", () 
     expect(xdr.StellarValueType.fromValue(3).name).toBe("stellarValueSignedMs");
     expect(xdr.StellarValueType.fromValue(4).name).toBe("stellarValueEmptyTxSetMs");
     expect(VERIFIED_PROTOCOL).toBe(30);
+  });
+});
+
+/**
+ * Las dos lecturas de respaldo de la recuperación (src/journal/resolve.ts,
+ * reglas 4 y 5). De ellas depende que un sobre se dé por "no aplicado": lo que
+ * importa aquí es que "no existe" y "no pude preguntar" no se confundan nunca.
+ */
+describe("chainHistory — secuencia de la cuenta (RPC) y transacción por hash (Horizon)", () => {
+  const account = Keypair.random().publicKey();
+  const accountId = Keypair.fromPublicKey(account).xdrPublicKey();
+
+  const accountEntry = (seqNum: bigint): xdr.LedgerEntryData =>
+    xdr.LedgerEntryData.account(
+      new xdr.AccountEntry({
+        accountId,
+        balance: 1_000_000_000n,
+        seqNum,
+        numSubEntries: 0,
+        inflationDest: null,
+        flags: 0,
+        homeDomain: "",
+        thresholds: new Uint8Array([1, 0, 0, 0]),
+        signers: [],
+        ext: xdr.AccountEntryExt.v0(),
+      }),
+    );
+
+  function entriesRpc(entries: xdr.LedgerEntryData[], latestLedger = 6_200_000) {
+    const getLedgerEntries = vi.fn<AccountEntriesRpcLike["getLedgerEntries"]>(async () => ({
+      entries: entries.map((val) => ({ val })),
+      latestLedger,
+    }));
+    return { getLedgerEntries };
+  }
+
+  const noHorizon: HorizonHistoryLike = {
+    transactions: () => {
+      throw new Error("nadie debería llamar a Horizon en este test");
+    },
+  };
+  const noRpc: AccountEntriesRpcLike = {
+    getLedgerEntries: async () => {
+      throw new Error("nadie debería llamar al RPC en este test");
+    },
+  };
+  const horizonWith = (call: () => Promise<{ successful: boolean; ledger_attr: number }>) => {
+    const transaction = vi.fn((_hash: string) => ({ call }));
+    return { horizon: { transactions: () => ({ transaction }) } satisfies HorizonHistoryLike, transaction };
+  };
+
+  it("[TM-DUR-05] la secuencia sale de la entrada de ESA cuenta, con el ledger de la misma respuesta", async () => {
+    const rpc = entriesRpc([accountEntry(5_001n)], 6_200_123);
+    expect(await chainHistory(rpc, noHorizon).accountSequence(account)).toEqual({ sequence: "5001", ledger: 6_200_123 });
+
+    expect(rpc.getLedgerEntries).toHaveBeenCalledTimes(1);
+    const [key, ...rest] = rpc.getLedgerEntries.mock.calls[0] ?? [];
+    expect(rest).toEqual([]);
+    expect(key?.type).toBe("account");
+    expect(key?.toXDR("base64")).toBe(xdr.LedgerKey.account(new xdr.LedgerKeyAccount({ accountId })).toXDR("base64"));
+  });
+
+  it("una secuencia de 64 bits llega entera: no pasa por un número de JavaScript", async () => {
+    const rpc = entriesRpc([accountEntry(9_007_199_254_740_993n)]);
+    expect((await chainHistory(rpc, noHorizon).accountSequence(account)).sequence).toBe("9007199254740993");
+  });
+
+  it("si la cuenta no existe (o la entrada no es una cuenta) no hay secuencia, pero sí el ledger de la lectura", async () => {
+    expect(await chainHistory(entriesRpc([], 77), noHorizon).accountSequence(account)).toEqual({ sequence: undefined, ledger: 77 });
+
+    const other = xdr.LedgerEntryData.data(
+      new xdr.DataEntry({ accountId, dataName: "x", dataValue: new Uint8Array([1]), ext: xdr.DataEntryExt.v0() }),
+    );
+    expect(await chainHistory(entriesRpc([other], 78), noHorizon).accountSequence(account)).toEqual({ sequence: undefined, ledger: 78 });
+  });
+
+  it("[TM-DUR-05] si el RPC no contesta, el fallo sube tal cual: no se convierte en \"la cuenta no existe\"", async () => {
+    const boom = new Error("fetch failed");
+    const rpc: AccountEntriesRpcLike = {
+      getLedgerEntries: async () => {
+        throw boom;
+      },
+    };
+    await expect(chainHistory(rpc, noHorizon).accountSequence(account)).rejects.toBe(boom);
+  });
+
+  it("la transacción que Horizon conoce vuelve con su ledger, se aplicara con éxito o con fallo", async () => {
+    const ok = horizonWith(async () => ({ successful: true, ledger_attr: 6_150_001 }));
+    expect(await chainHistory(noRpc, ok.horizon).transaction("ab".repeat(32))).toEqual({ successful: true, ledger: 6_150_001 });
+    expect(ok.transaction).toHaveBeenCalledWith("ab".repeat(32));
+
+    const failed = horizonWith(async () => ({ successful: false, ledger_attr: 6_150_002 }));
+    expect(await chainHistory(noRpc, failed.horizon).transaction("cd".repeat(32))).toEqual({ successful: false, ledger: 6_150_002 });
+  });
+
+  it("[TM-DUR-05] una respuesta de Horizon sin número de ledger, o sin decir si tuvo éxito, no prueba nada: cuenta como una lectura fallida", async () => {
+    const answers: unknown[] = [
+      { successful: true },
+      { successful: true, ledger_attr: 0 },
+      { successful: true, ledger_attr: "no es un número" },
+      { successful: "true", ledger_attr: 6_150_001 },
+      { ledger_attr: 6_150_001 },
+    ];
+    for (const answer of answers) {
+      const odd = horizonWith(async () => answer as { successful: boolean; ledger_attr: number });
+      await expect(chainHistory(noRpc, odd.horizon).transaction("ab".repeat(32))).rejects.toThrow(/sin `successful` o sin número de ledger/);
+    }
+    // El ledger puede llegar como texto: se acepta si es un entero.
+    const text = horizonWith(async () => ({ successful: false, ledger_attr: "6150003" }) as unknown as { successful: boolean; ledger_attr: number });
+    expect(await chainHistory(noRpc, text.horizon).transaction("ab".repeat(32))).toEqual({ successful: false, ledger: 6_150_003 });
+  });
+
+  it("un 404 de Horizon es \"no la conozco\": undefined", async () => {
+    const sdk404 = horizonWith(async () => {
+      throw new NotFoundError("Not Found", { status: 404 });
+    });
+    expect(await chainHistory(noRpc, sdk404.horizon).transaction("ab".repeat(32))).toBeUndefined();
+
+    const plain404 = horizonWith(async () => {
+      throw Object.assign(new Error("Request failed with status code 404"), { response: { status: 404 } });
+    });
+    expect(await chainHistory(noRpc, plain404.horizon).transaction("ab".repeat(32))).toBeUndefined();
+  });
+
+  it("[TM-DUR-05] cualquier otro fallo de Horizon sube tal cual: de un servicio que no contesta no se concluye nada", async () => {
+    const down = new Error("connect ECONNREFUSED");
+    const unreachable = horizonWith(async () => {
+      throw down;
+    });
+    await expect(chainHistory(noRpc, unreachable.horizon).transaction("ab".repeat(32))).rejects.toBe(down);
+
+    const busy = Object.assign(new Error("Request failed with status code 503"), { response: { status: 503 } });
+    const overloaded = horizonWith(async () => {
+      throw busy;
+    });
+    await expect(chainHistory(noRpc, overloaded.horizon).transaction("ab".repeat(32))).rejects.toBe(busy);
   });
 });

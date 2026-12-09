@@ -92,7 +92,10 @@ const envSchema = z.object({
   SUBMIT_ATTEMPTS: intFromEnv(5, 1),
   SUBMIT_BACKOFF_MS: intFromEnv(3_000, 0),
   TX_TIMEOUT_SECONDS: intFromEnv(30, 10),
-  IDEMPOTENCY_TTL_MS: intFromEnv(600_000, 1_000),
+  // 24 horas. Con la llave en disco, el plazo tiene que ser más largo que
+  // cualquier caída razonable: si no, un reintento tras media hora sin servicio
+  // ejecutaría la operación dos veces.
+  IDEMPOTENCY_TTL_MS: intFromEnv(86_400_000, 1_000),
   HEALTH_CACHE_MS: intFromEnv(10_000, 0),
   // Sin valor, o vacío, vale ./data/relayer.db (ver src/db/path.ts).
   DATABASE_PATH: z.string().optional().transform(resolveDatabasePath),
@@ -171,6 +174,7 @@ export interface Config {
   submitAttempts: number;
   submitBackoffMs: number;
   txTimeoutSeconds: number;
+  /** Cuánto tiempo responde una tarea terminada por su `idempotency-key`. */
   idempotencyTtlMs: number;
   healthCacheMs: number;
   /** Archivo de la base de datos (SQLite). Debe estar en un sistema de archivos local. */

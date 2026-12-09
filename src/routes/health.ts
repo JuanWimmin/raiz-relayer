@@ -12,7 +12,9 @@
  * relayer y si esa clave puede firmar por la cuenta; `protocolVerified` = si
  * esta versión está verificada contra el protocolo de la red). La parte cara
  * (`service.health()`: RPC + Horizon) se cachea `healthCacheMs`; los campos
- * baratos (cupo restante, cola, uptime) se calculan en cada llamada. Un fallo
+ * baratos (cupo restante, cola, diario de tareas, uptime) se calculan en cada
+ * llamada. `jobs.needsReview` distinto de cero pide una persona: hay una tarea
+ * de la que no se pudo saber si se aplicó (`raiz-relayer jobs list`). Un fallo
  * del servicio NO se cachea: el siguiente GET vuelve a probar. La ida al
  * upstream tiene un tope de `HEALTH_UPSTREAM_TIMEOUT_MS` para que el 503 con
  * envelope salga aunque RPC/Horizon se cuelguen sin cerrar el socket.
@@ -43,7 +45,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => Error)
 }
 
 export function registerHealthRoute(app: FastifyInstance, ctx: RouteContext): void {
-  const { config, service, limits } = ctx;
+  const { config, service, limits, state } = ctx;
   let cached: { snapshot: HealthSnapshot; expiresAt: number } | undefined;
   let inflight: Promise<HealthSnapshot> | undefined;
 
@@ -91,6 +93,7 @@ export function registerHealthRoute(app: FastifyInstance, ctx: RouteContext): vo
   app.get("/v1/health", async () => {
     const snap = await snapshot();
     const adminUsdc = BigInt(snap.adminUsdcStroops);
+    const jobCounts = state.journal.counts();
     return {
       ok: true,
       network: config.network,
@@ -128,6 +131,10 @@ export function registerHealthRoute(app: FastifyInstance, ctx: RouteContext): vo
       },
       vaultEndpoints: config.vaultEndpointsEnabled,
       queue: { pending: service.queuePending() },
+      /* Tareas abiertas del diario. `inFlight`: con un sobre firmado del que
+       * todavía no se sabe el resultado. `needsReview`: no se pudo determinar;
+       * no se reintentan solas y las cierra quien opera. */
+      jobs: { inFlight: jobCounts.inFlight, needsReview: jobCounts.needsReview },
       version: config.version,
       uptimeSeconds: Math.floor(process.uptime()),
     };

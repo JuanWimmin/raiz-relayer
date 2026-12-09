@@ -196,7 +196,7 @@ describe("GET /v1/health", () => {
     }
   });
 
-  it("conserva TODOS los campos que parsea la app (RelayerHealth); `signer`, `signerAuthorized` y `protocolVerified` solo se añaden", async () => {
+  it("conserva TODOS los campos que parsea la app (RelayerHealth); `signer`, `signerAuthorized`, `protocolVerified` y `jobs` solo se añaden", async () => {
     const { app } = await makeApp();
     const body = (await app.inject({ method: "GET", url: "/v1/health" })).json();
     expect(Object.keys(body).sort()).toEqual(
@@ -218,6 +218,7 @@ describe("GET /v1/health", () => {
         "signer",
         "signerAuthorized",
         "protocolVerified",
+        "jobs",
       ].sort(),
     );
     // `version` sale del package.json (no hay otra fuente que se pueda desfasar).
@@ -1052,16 +1053,23 @@ describe("idempotencia", () => {
     expect(mintResident).toHaveBeenCalledTimes(2);
   });
 
-  it("TX_TIMEOUT con txHash SÍ se cachea: 2 POST /v1/faucet con la misma key → servicio 1 vez, ambos 503 con el mismo hash", async () => {
+  it("TX_TIMEOUT con el sobre en vuelo: 2 POST /v1/faucet con la misma key → servicio 1 vez, ambos 503 con el mismo hash", async () => {
     const IN_FLIGHT_HASH = "ef".repeat(32);
-    /* Como el servicio real: el submit ya salió (afterPreflight consumido) y
-     * el deadline venció con la tx en vuelo → TX_TIMEOUT con el hash. */
+    /* Como el servicio real: deja el sobre firmado en el diario de la tarea
+     * (escritura anticipada) y el deadline vence con la tx en vuelo →
+     * TX_TIMEOUT con el hash. Lo que mantiene la llave ocupada es ese sobre
+     * sin resultado, no la forma del error. */
     const faucet = vi.fn<StellarService["faucet"]>().mockImplementation(async (_input, hooks) => {
-      hooks?.afterPreflight?.();
+      const attempts = hooks?.afterPreflight?.();
+      if (typeof attempts === "object") {
+        attempts.signed({ hash: IN_FLIGHT_HASH, envelopeXdr: "AAAA", sequence: "1001", maxTime: 1_900_000_000 });
+      }
       throw new RelayerError("TX_TIMEOUT", "deadline vencido con tx en vuelo", { txHash: IN_FLIGHT_HASH });
     });
     const { app } = await makeApp(fakeService({ faucet }));
     const headers = { "idempotency-key": "k-faucet-timeout" };
+    const jobsInHealth = async (): Promise<unknown> => (await app.inject({ method: "GET", url: "/v1/health" })).json().jobs;
+    expect(await jobsInHealth()).toEqual({ inFlight: 0, needsReview: 0 });
 
     const r1 = await post(app, "/v1/faucet", { address: G_ADDR }, headers);
     const r2 = await post(app, "/v1/faucet", { address: G_ADDR }, headers);
@@ -1075,6 +1083,61 @@ describe("idempotencia", () => {
     expect(r2.json()).toEqual(r1.json());
     /* No se re-firma: el reintento devuelve el hash en vuelo sin tocar el servicio. */
     expect(faucet).toHaveBeenCalledTimes(1);
+    /* Y el health lo cuenta mientras no se sepa qué pasó. */
+    expect(await jobsInHealth()).toEqual({ inFlight: 1, needsReview: 0 });
+  });
+
+  it("[TM-DUR-05] reintento con el sobre en vuelo: se le pregunta a la red; si no se puede preguntar, o sigue sin saberse, la respuesta es el mismo hash y no se ejecuta nada", async () => {
+    const IN_FLIGHT_HASH = "ab".repeat(32);
+    const faucet = vi.fn<StellarService["faucet"]>().mockImplementation(async (_input, hooks) => {
+      const attempts = hooks?.afterPreflight?.();
+      if (typeof attempts === "object") {
+        attempts.signed({ hash: IN_FLIGHT_HASH, envelopeXdr: "AAAA", sequence: "1001", maxTime: 1_900_000_000 });
+      }
+      throw new RelayerError("RPC_UNREACHABLE", "No se pudo enviar la transacción al RPC de Stellar.", { txHash: IN_FLIGHT_HASH });
+    });
+    const settlePending = vi
+      .fn<NonNullable<StellarService["settlePending"]>>()
+      .mockRejectedValueOnce(new RelayerError("QUEUE_FULL", "El relayer está saturado en este momento; reintenta en unos segundos."))
+      .mockResolvedValue({ pending: true });
+    const { app } = await makeApp(fakeService({ faucet, settlePending }));
+    const headers = { "idempotency-key": "k-faucet-en-vuelo" };
+
+    /* Diga lo que diga el error original, lo que se responde es que el sobre sigue en vuelo. */
+    const first = await post(app, "/v1/faucet", { address: G_ADDR }, headers);
+    expect(first.statusCode).toBe(503);
+    expect(first.json().error).toMatchObject({ code: "TX_TIMEOUT", retryable: true, details: { txHash: IN_FLIGHT_HASH } });
+    expect(settlePending).not.toHaveBeenCalled();
+
+    const whileQueueFull = await post(app, "/v1/faucet", { address: G_ADDR }, headers);
+    const stillUnknown = await post(app, "/v1/faucet", { address: G_ADDR }, headers);
+    expect(whileQueueFull.json()).toEqual(first.json());
+    expect(stillUnknown.json()).toEqual(first.json());
+    expect(settlePending).toHaveBeenCalledTimes(2);
+    expect(faucet).toHaveBeenCalledTimes(1);
+
+    /* Otra operación con esa llave no pasa mientras tanto. */
+    const other = await post(app, "/v1/faucet", { address: G_ADDR_2 }, headers);
+    expect(other.statusCode).toBe(422);
+    expect(other.json().error.code).toBe("IDEMPOTENCY_MISMATCH");
+    expect(faucet).toHaveBeenCalledTimes(1);
+  });
+
+  it("[TM-DUR-05] si el servicio revienta con un error inesperado después de firmar, tampoco se responde 500: el sobre puede aplicarse y se dice su hash", async () => {
+    const IN_FLIGHT_HASH = "cd".repeat(32);
+    const mintResident = vi.fn<StellarService["mintResident"]>().mockImplementation(async (_input, hooks) => {
+      const attempts = hooks?.afterPreflight?.();
+      if (typeof attempts === "object") {
+        attempts.signed({ hash: IN_FLIGHT_HASH, envelopeXdr: "AAAA", sequence: "1001", maxTime: 1_900_000_000 });
+      }
+      throw new TypeError("Cannot read properties of undefined");
+    });
+    const { app } = await makeApp(fakeService({ mintResident }));
+
+    const res = await post(app, "/v1/mint-resident", { address: G_ADDR, barrioId: BARRIO });
+    expect(res.statusCode).toBe(503);
+    expect(res.json().error).toMatchObject({ code: "TX_TIMEOUT", retryable: true, details: { txHash: IN_FLIGHT_HASH } });
+    expect(res.body).not.toContain("Cannot read properties");
   });
 
   it("TX_TIMEOUT con txHash null (nada salió) NO se cachea: el reintento vuelve al servicio", async () => {
