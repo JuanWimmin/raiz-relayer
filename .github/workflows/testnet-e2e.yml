@@ -1,0 +1,179 @@
+# Canje real contra testnet con el despliegue de referencia: evidencia
+# complementaria del entregable. Levanta compose.yaml con el firmante REAL de la
+# cuenta admin de la demo, emite un código de invitación con una llave de
+# operador creada en el job, lo canjea para una cuenta nueva y comprueba la
+# transacción leyéndola de la red. Un segundo canje del mismo código, para otra
+# dirección, tiene que dar 409. Deja `e1-redeem.json` con el hash, el ledger, el
+# enlace a Stellar Expert, el contrato, el territorio, la versión y el digest de
+# la imagen. El detalle está en scripts/deploy/redeem.ts.
+#
+# Cuándo corre:
+#  - A mano (Actions → testnet-e2e → Run workflow). Con una imagen publicada
+#    (`ghcr.io/…@sha256:…`) prueba esa; sin ella, construye la de la rama.
+#  - Al etiquetar: lo llama `release` con la imagen recién publicada.
+#
+# Necesita el entorno `testnet` de este repositorio, con el secreto
+# RELAYER_ADMIN_SECRET (la clave del firmante de la cuenta admin). Con revisores
+# obligatorios en ese entorno, cada pasada espera a que una persona la apruebe.
+#
+# Cada pasada EMITE UNA CREDENCIAL DE VERDAD en el territorio de la demo: queda
+# en la red, a nombre de una cuenta nueva que nadie usa, y su comisión la paga
+# la cuenta de la demo. No gasta los cupos de la demo: los de esta pasada se
+# cuentan en su propia base, que se borra al terminar. Mientras corre hay dos
+# procesos firmando por la misma cuenta, este y la demo: si los dos envían en el
+# mismo ledger, uno recibe txBadSeq y reintenta con la secuencia nueva.
+name: testnet-e2e
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "Imagen publicada, con su digest (ghcr.io/…@sha256:…). Vacío: se construye la de esta rama."
+        required: false
+        default: ""
+        type: string
+  workflow_call:
+    inputs:
+      image:
+        description: "Imagen publicada, con su digest (ghcr.io/…@sha256:…)."
+        required: true
+        type: string
+    secrets:
+      RELAYER_ADMIN_SECRET:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  redeem:
+    name: canje real en testnet
+    runs-on: ubuntu-latest
+    environment: testnet
+    # De una en una, venga de donde venga (a mano o desde `release`): todas las
+    # pasadas firman con la misma cuenta. Va en el job, no en el workflow, para
+    # que valga igual cuando lo llama otro workflow.
+    concurrency:
+      group: testnet-e2e
+      cancel-in-progress: false
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - run: npm ci
+
+      # Fuera del repositorio: lo que se crea ahí no entra en ninguna imagen ni en ningún artefacto por descuido.
+      - name: Carpeta de trabajo
+        run: echo "E2E_DIR=$RUNNER_TEMP/testnet-e2e" >> "$GITHUB_ENV"
+
+      # ── Con una imagen publicada: se trae por su digest ──
+      - name: Entrar en GHCR
+        if: inputs.image != ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Traer la imagen por su digest
+        if: inputs.image != ''
+        env:
+          IMAGE: ${{ inputs.image }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$IMAGE" | grep -Eq '^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'; then
+            echo "::error::La imagen tiene que venir con su digest: ghcr.io/<dueño>/<nombre>@sha256:<64 hex>"
+            exit 1
+          fi
+          docker pull "$IMAGE"
+          echo "RELAYER_IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      # ── Sin imagen: se construye la de esta rama ──
+      - name: Preparar buildx
+        if: inputs.image == ''
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Versión de package.json
+        if: inputs.image == ''
+        id: version
+        run: echo "version=$(jq -r .version package.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Construir la imagen
+        if: inputs.image == ''
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          load: true
+          tags: raiz-relayer:e2e
+          build-args: |
+            SOURCE=${{ github.server_url }}/${{ github.repository }}
+            REVISION=${{ github.sha }}
+            VERSION=${{ steps.version.outputs.version }}
+
+      - name: Usar la imagen construida
+        if: inputs.image == ''
+        run: echo "RELAYER_IMAGE=raiz-relayer:e2e" >> "$GITHUB_ENV"
+
+      # El secreto va del entorno al .env que lee Compose. No se imprime.
+      - name: Llave de operador y .env con el firmante real
+        env:
+          RELAYER_ADMIN_SECRET: ${{ secrets.RELAYER_ADMIN_SECRET }}
+        run: npm run e2e -- prepare
+
+      - name: docker compose up
+        run: |
+          docker compose version
+          docker compose config --quiet
+          docker compose up -d
+
+      - name: Emitir un código, canjearlo y comprobar la transacción
+        run: npm run e2e -- run
+
+      - name: Resumen
+        if: always()
+        run: |
+          {
+            echo "### testnet-e2e"
+            echo
+            if [ -f "$E2E_DIR/e1-redeem.json" ]; then
+              echo '```json'
+              cat "$E2E_DIR/e1-redeem.json"
+              echo '```'
+            else
+              echo "No hay evidencia: la pasada falló antes del canje."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Logs de los contenedores
+        if: always()
+        run: |
+          docker compose ps -a || true
+          docker compose logs --no-color migrate || true
+          docker compose logs --no-color --tail 200 relayer || true
+
+      - name: Guardar la evidencia
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e1-redeem
+          path: ${{ env.E2E_DIR }}/e1-redeem.json
+          if-no-files-found: warn
+          retention-days: 90
+
+      # El .env lleva la clave del firmante: se borra pase lo que pase.
+      - name: Apagar y borrar
+        if: always()
+        run: |
+          docker compose down --volumes || true
+          rm -f .env "$E2E_DIR/operator.key"

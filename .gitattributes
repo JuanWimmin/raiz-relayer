@@ -3,6 +3,7 @@
 Dockerfile text eol=lf
 *.toml text eol=lf
 *.yml text eol=lf
+*.yaml text eol=lf
 # Sin esto, la normalización de fin de línea podría tocar una base de SQLite versionada.
 *.db binary
 *.sha256 text eol=lf

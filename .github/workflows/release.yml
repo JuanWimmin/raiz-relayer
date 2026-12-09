@@ -1,0 +1,131 @@
+# Publicación de una versión: al empujar un tag `v*`.
+#
+#  1. `image`: construye la imagen del commit etiquetado y la publica en GHCR
+#     (ghcr.io/<dueño>/raiz-relayer:<versión>) con procedencia y SBOM de
+#     BuildKit, y genera la atestación de procedencia firmada (Sigstore), que
+#     queda en el registro junto a la imagen. Lo que identifica a la imagen es
+#     su digest, no el tag: el digest sale en el resumen del run.
+#        gh attestation verify oci://ghcr.io/<dueño>/raiz-relayer@sha256:… --repo <dueño>/raiz-relayer
+#  2. `e2e`: el canje real contra testnet (`testnet-e2e`) con ESA imagen, traída
+#     por su digest.
+#
+# El tag tiene que ser el de la versión de package.json: `v0.4.0`, o un ensayo
+# `v0.4.0-rc.1`. No hay tag `latest`: una imagen se pide por su versión o, mejor,
+# por su digest.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    name: imagen en GHCR, con procedencia y SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write # publicar la imagen
+      id-token: write # el certificado de firma de la atestación (Sigstore)
+      attestations: write # guardar la atestación
+    outputs:
+      image: ${{ steps.published.outputs.image }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: El tag es el de la versión de package.json
+        id: version
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'; then
+            echo "::error::El tag $GITHUB_REF_NAME no tiene la forma vX.Y.Z ni vX.Y.Z-rc.N"
+            exit 1
+          fi
+          tag="${GITHUB_REF_NAME#v}"
+          version="$(jq -r .version package.json)"
+          if [ "${tag%%-rc.*}" != "$version" ]; then
+            echo "::error::El tag $GITHUB_REF_NAME no corresponde a la versión $version de package.json"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # GHCR solo admite minúsculas en el nombre.
+          echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Entrar en GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Construir y publicar
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.version.outputs.name }}:${{ steps.version.outputs.tag }}
+          build-args: |
+            SOURCE=${{ github.server_url }}/${{ github.repository }}
+            REVISION=${{ github.sha }}
+            VERSION=${{ steps.version.outputs.tag }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Atestación de procedencia
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.version.outputs.name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          # Los registros de almacenamiento son solo para repositorios de una organización.
+          create-storage-record: false
+
+      - name: Imagen publicada
+        id: published
+        env:
+          NAME: ${{ steps.version.outputs.name }}
+          TAG: ${{ steps.version.outputs.tag }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "::error::La construcción no devolvió el digest de la imagen"
+            exit 1
+          fi
+          echo "image=$NAME@$DIGEST" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Imagen publicada"
+            echo
+            echo "\`$NAME:$TAG\`"
+            echo
+            echo "Digest: \`$NAME@$DIGEST\`"
+            echo
+            echo "Para comprobar su procedencia:"
+            echo
+            echo "\`gh attestation verify oci://$NAME@$DIGEST --repo $GITHUB_REPOSITORY\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  e2e:
+    name: canje real con la imagen publicada
+    needs: image
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/testnet-e2e.yml
+    with:
+      image: ${{ needs.image.outputs.image }}
+    secrets:
+      RELAYER_ADMIN_SECRET: ${{ secrets.RELAYER_ADMIN_SECRET }}

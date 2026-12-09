@@ -19,6 +19,8 @@
     "test:it": "cross-env RELAYER_IT=1 vitest run test/integration",
     "sonda": "tsx scripts/sonda.ts",
     "ttl:demo": "tsx scripts/ttl-demo.ts",
+    "boot": "tsx scripts/compose-boot.ts",
+    "e2e": "tsx scripts/e2e-redeem.ts",
     "fixture": "tsx scripts/make-db-fixture.ts",
     "cli": "tsx src/cli.ts",
     "test:ci": "vitest run --coverage --reporter=default --reporter=junit --outputFile.junit=reports/junit.xml"

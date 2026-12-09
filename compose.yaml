@@ -1,0 +1,81 @@
+# Despliegue de referencia de raiz-relayer con Docker Compose.
+#
+# Solo testnet, sin auditoría de seguridad, no apto para dinero real.
+#
+#   cp .env.example .env        # y dentro: RELAYER_ADMIN_SECRET, OPERATOR_KEYS y RELAYER_IMAGE
+#   docker compose up -d
+#   curl http://127.0.0.1:8080/v1/health
+#
+# Qué hace:
+#  - `migrate` corre una vez, aplica las migraciones pendientes de la base y
+#    termina. `relayer` solo arranca si `migrate` terminó bien. Al actualizar la
+#    imagen pasa lo mismo: primero se migra (con una instantánea previa en el
+#    volumen), después arranca la versión nueva.
+#  - La base (SQLite) vive en un volumen con nombre. No lo cambies por una
+#    carpeta compartida de red: el modo WAL no funciona sobre NFS.
+#  - El puerto se publica solo en 127.0.0.1. Para abrirlo a otras máquinas pon
+#    delante un proxy con TLS y dile al relayer de dónde sale la IP del cliente
+#    (CLIENT_IP_SOURCE=header, CLIENT_IP_HEADER y TRUSTED_PROXY_CIDRS).
+#  - Una sola instancia por cuenta firmante: no subas réplicas de `relayer`. Dos
+#    procesos con la misma cuenta se pisan el número de secuencia.
+#
+# El contenedor corre sin privilegios: usuario `node`, raíz de solo lectura,
+# /tmp en memoria, sin capacidades de Linux y sin poder ganar privilegios nuevos.
+# Lo único que escribe es /data.
+
+name: raiz-relayer
+
+x-relayer: &relayer
+  # La imagen se dice siempre, y mejor por digest (el del Release):
+  #   RELAYER_IMAGE=ghcr.io/juanwimmin/raiz-relayer@sha256:…
+  # Para probar una construida aquí: docker build -t raiz-relayer:local . y
+  # RELAYER_IMAGE=raiz-relayer:local
+  image: "${RELAYER_IMAGE:?Falta RELAYER_IMAGE: ponla en .env, con la imagen y su digest}"
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  volumes:
+    - relayer-data:/data
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "5"
+
+services:
+  migrate:
+    <<: *relayer
+    command: ["node", "dist/cli.js", "migrate"]
+    restart: "no"
+    # No recibe .env: para migrar no hace falta ninguna clave.
+    environment:
+      DATABASE_PATH: /data/relayer.db
+    healthcheck:
+      disable: true
+
+  relayer:
+    <<: *relayer
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    env_file:
+      - .env
+    # Lo que sigue manda sobre .env: son los valores de los que dependen el
+    # volumen, el puerto publicado y el HEALTHCHECK de la imagen.
+    environment:
+      DATABASE_PATH: /data/relayer.db
+      HOST: 0.0.0.0
+      PORT: "8080"
+    ports:
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
+    # Al parar, el relayer termina lo que tiene en la cola (hasta 100 s) antes de salir.
+    stop_grace_period: 120s
+
+volumes:
+  relayer-data:
+    name: raiz-relayer-data

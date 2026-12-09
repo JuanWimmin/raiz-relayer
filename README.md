@@ -1203,9 +1203,96 @@ En CI es el workflow [`sonda`](.github/workflows/sonda.yml): corre en cada PR, e
 que rompa la decodificación pone ese job en rojo el mismo día. Tras un upgrade de protocolo: si la
 sonda pasa, sube `VERIFIED_PROTOCOL`; si falla, actualiza `@stellar/stellar-sdk` y vuelve a correrla.
 
+### Tests del despliegue
+
+Tres workflows prueban la imagen y `compose.yaml`, que `npm test` no puede levantar:
+
+- [`compose-boot`](.github/workflows/compose-boot.yml), **en cada push y sin secretos**: construye
+  la imagen del commit, crea una cuenta de un solo uso, la fondea con friendbot, la pone como admin
+  en un archivo de despliegue de CI y levanta `compose.yaml` tal cual. Comprueba `/v1/live`;
+  `/v1/health` con `ok: true`, `protocolVerified: true` y firmante autorizado; que `migrate` dejó la
+  base en la versión de esquema de ese commit; que el cursor del índice de eventos avanza; que el
+  operador emite un código por su API firmada; y, sobre el contenedor que corre, sus restricciones
+  (usuario, raíz de solo lectura, capacidades, puerto en `127.0.0.1`, volumen) y las etiquetas de la
+  imagen. Después reinicia el contenedor y comprueba que el estado sigue ahí: la invitación, el
+  punto de control de la auditoría (con `audit verify --checkpoint`, desde dentro del contenedor),
+  las fuentes del índice y el esquema. Como no usa secretos, corre también en forks.
+- [`testnet-e2e`](.github/workflows/testnet-e2e.yml), **a mano y al etiquetar**, en el entorno
+  protegido `testnet` (secreto `RELAYER_ADMIN_SECRET`): levanta `compose.yaml` con el firmante real,
+  emite un código con una llave de operador creada en el job, lo canjea para una cuenta nueva y lee
+  la transacción de la red, sin pasar por el relayer, para comprobar que es
+  `Governance.mint_resident` para esa cuenta y ese territorio. Un segundo canje del mismo código,
+  para otra dirección, tiene que dar `409`. Deja `e1-redeem.json` con el hash, el ledger, el enlace
+  a Stellar Expert, el contrato, el territorio, la versión y el digest de la imagen. **Cada pasada
+  emite una credencial de verdad** en el territorio de la demo, a nombre de una cuenta nueva que
+  nadie usa; la comisión la paga la cuenta de la demo. Los cupos de la demo no se tocan: esta
+  pasada cuenta los suyos en su propia base, que se borra al terminar.
+- [`release`](.github/workflows/release.yml), **al empujar un tag `v*`**: publica la imagen en GHCR
+  con procedencia y SBOM, genera su atestación y llama a `testnet-e2e` con esa imagen, traída por su
+  digest. El tag tiene que ser el de la versión de `package.json` (`v0.4.0`, o un ensayo
+  `v0.4.0-rc.1`). No se publica ningún tag `latest`.
+
+Lo que hacen los dos primeros está en `scripts/deploy/` y se puede correr fuera de GitHub
+(`npm run boot`, `npm run e2e`; cada script dice cómo en su cabecera). `test/deploy/` prueba esos
+scripts sin Docker —el canje completo, contra la red de mentira del diario— y fija lo que prometen
+`Dockerfile`, `compose.yaml` y los workflows: imagen base por digest, `npm ci --ignore-scripts`,
+acciones fijadas por SHA, permisos mínimos y qué workflow ve qué secreto.
+
 ---
 
 ## Docker y Fly.io
+
+### Docker Compose: el despliegue de referencia
+
+[`compose.yaml`](compose.yaml) levanta el relayer en una sola máquina, con la base en un volumen:
+
+```bash
+cp .env.example .env    # y dentro: RELAYER_ADMIN_SECRET, OPERATOR_KEYS y RELAYER_IMAGE
+docker compose up -d
+curl -s http://127.0.0.1:8080/v1/health | jq .
+```
+
+`RELAYER_IMAGE` es la imagen que se va a correr. No hay una por defecto: se dice siempre, y mejor
+por su digest (`ghcr.io/juanwimmin/raiz-relayer@sha256:…`, el que publica cada versión). Para
+probar una construida aquí: `docker build -t raiz-relayer:local .` y `RELAYER_IMAGE=raiz-relayer:local`.
+
+Qué hace:
+
+- **`migrate` y `relayer`.** `migrate` corre una vez, aplica las migraciones pendientes y termina;
+  `relayer` solo arranca si `migrate` terminó bien. Al cambiar de imagen pasa lo mismo: primero se
+  migra (con una instantánea previa en el volumen) y después arranca la versión nueva. `migrate` no
+  recibe el `.env`: para migrar no hace falta ninguna clave.
+- **La base** vive en el volumen con nombre `raiz-relayer-data`, montado en `/data`. No lo cambies
+  por una carpeta compartida de red ([Base de datos](#base-de-datos-sqlite)). `docker compose down`
+  lo conserva; `docker compose down --volumes` lo borra, con todo el estado.
+- **El puerto** se publica solo en `127.0.0.1:8080`. Para abrirlo a otras máquinas pon delante un
+  proxy con TLS y dile al relayer de dónde sale la IP del cliente
+  ([La IP del cliente](#la-ip-del-cliente)): sin eso, todos los clientes comparten cupo.
+- **El contenedor** corre como el usuario `node`, con la raíz de solo lectura, `/tmp` en memoria,
+  sin capacidades de Linux y sin poder ganar privilegios nuevos. Lo único que escribe es `/data`.
+- **Una sola instancia** por cuenta firmante: no subas réplicas de `relayer`. Dos procesos con la
+  misma cuenta se pisan el número de secuencia (más abajo, [por qué](#flyio)).
+- **Al parar** (`docker compose stop`), el relayer termina lo que tiene en la cola antes de salir;
+  Compose le da 120 s.
+
+Los valores de `.env` van **sin comillas** (`OPERATOR_KEYS=[{"id":…}]`, tal cual): así los leen
+igual Compose y `docker run --env-file`. `DATABASE_PATH`, `HOST` y `PORT` los fija `compose.yaml` y
+no se toman de `.env`: de ellos dependen el volumen, el puerto publicado y el `HEALTHCHECK` de la
+imagen.
+
+Los comandos de operación corren dentro del contenedor. La raíz es de solo lectura, así que lo que
+escriban va a `/data`:
+
+```bash
+docker compose logs -f relayer
+docker compose exec relayer node dist/cli.js audit verify
+docker compose exec relayer node dist/cli.js backup /data/respaldo.db
+docker compose cp relayer:/data/respaldo.db . && docker compose cp relayer:/data/respaldo.db.sha256 .
+```
+
+Este despliegue se prueba en cada push: ver [Tests del despliegue](#tests-del-despliegue).
+
+### Sin Compose
 
 ```bash
 docker build -t raiz-relayer .
@@ -1224,6 +1311,8 @@ el log.
 Para que alguien pueda obtener la credencial de residente hace falta además `OPERATOR_KEYS`, con
 la clave pública del operador ([Invitaciones](#invitaciones)). Sin ella el relayer arranca y todo
 lo demás funciona, pero no se emiten códigos y nadie puede canjear.
+
+### Fly.io
 
 > **Fly.io y `main`:** lo que sigue describe la app `raiz-relayer`, que corre la **0.3.1** contra los
 > contratos v1 y no usa base de datos. No despliegues `main` en ella: desde que el estado va a
@@ -1922,6 +2011,15 @@ Y en este repo: `git grep -E "S[A-Z0-9]{55}"` → 0 resultados.
   `EVENT_INDEX_START_LEDGER`. `/v1/health` añade `events`. Con una base nueva el índice empieza una
   semana atrás, que es lo que conserva el RPC: lo anterior no entra. Ver
   [Índice de eventos](#índice-de-eventos). **No cambia nada para la app.**
+  **Despliegue de referencia:** `compose.yaml` (servicio `migrate` de una pasada y servicio
+  `relayer`, volumen con nombre, puerto solo en `127.0.0.1`, raíz de solo lectura, sin capacidades),
+  y tres workflows: `compose-boot` lo levanta contra testnet en cada push, sin secretos;
+  `testnet-e2e` hace un canje real con el firmante de la demo, en un entorno protegido; `release`
+  publica la imagen en GHCR al etiquetar, con procedencia, SBOM y atestación. En la imagen: `npm ci
+  --ignore-scripts`, etiquetas OCI (fuente, revisión, versión y licencia), la licencia dentro, y el
+  código con dueño root (el usuario `node` solo puede escribir en `/data`). Ver
+  [Docker Compose](#docker-compose-el-despliegue-de-referencia) y
+  [Tests del despliegue](#tests-del-despliegue). **No cambia nada para la app.**
 - **0.3.1 — Protocolo 30: `/v1/health` vuelve a responder.** Desde que testnet pasó al Protocolo 30,
   `/v1/health` devolvía `503 RPC_UNREACHABLE` con el RPC sano: llamaba a `getLatestLedger`, y el SDK
   17.0.1 no sabe decodificar la cabecera de un ledger de Protocolo 30
