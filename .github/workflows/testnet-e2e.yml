@@ -21,7 +21,9 @@
 # la cuenta de la demo. No gasta los cupos de la demo: los de esta pasada se
 # cuentan en su propia base, que se borra al terminar. Mientras corre hay dos
 # procesos firmando por la misma cuenta, este y la demo: si los dos envían en el
-# mismo ledger, uno recibe txBadSeq y reintenta con la secuencia nueva.
+# mismo ledger, uno recibe txBadSeq. Ese relayer no firma otro sobre hasta saber
+# qué pasó con el suyo (como mucho, hasta que caduca: TX_TIMEOUT_SECONDS), y el
+# script repite el canje con la misma llave mientras reciba un 5xx.
 name: testnet-e2e
 
 on:

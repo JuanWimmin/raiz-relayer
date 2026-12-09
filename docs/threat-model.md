@@ -109,7 +109,7 @@ falla.
 | TM-DUR-02 | Cupos, idempotencia, diario, invitaciones y cursor sobreviven a un reinicio, incluido un `SIGKILL` real del proceso | `test/durability.test.ts`, `test/events/durability.test.ts`, `test/events/indexer.test.ts`, `test/events/store.test.ts`, `test/invites/redeem.test.ts`, `test/journal/requests.test.ts`, `test/journal/sigkill.test.ts`, `test/journal/store.test.ts` |
 | TM-DUR-03 | Matriz de puntos de caída: como mucho una aplicación en cadena por tarea, y el reintento con la misma llave devuelve lo que pasó en la cadena | `test/journal/crashMatrix.test.ts`, `test/journal/requests.test.ts`, `test/journal/sigkill.test.ts`, `test/journal/startup.test.ts`, `test/journal/store.test.ts`, `test/maintenance.test.ts` |
 | TM-DUR-04 | Respaldo y restauración: la instantánea conocida verifica su checksum y deja las filas exactas esperadas | `test/db/backup.test.ts` |
-| TM-DUR-05 | Nunca se construye un segundo envelope mientras el primero pueda aplicarse; "no aplicado" solo se declara con prueba | `test/db/migrate.test.ts`, `test/journal/requests.test.ts`, `test/journal/resolve.test.ts`, `test/journal/startup.test.ts`, `test/journal/store.test.ts`, `test/reads.test.ts`, `test/routes.test.ts`, `test/submit.test.ts` |
+| TM-DUR-05 | Nunca se construye un segundo envelope mientras el primero pueda aplicarse; "no aplicado" solo se declara con prueba | `test/adversarial/envio.test.ts`, `test/db/migrate.test.ts`, `test/journal/requests.test.ts`, `test/journal/resolve.test.ts`, `test/journal/startup.test.ts`, `test/journal/store.test.ts`, `test/reads.test.ts`, `test/routes.test.ts`, `test/submit.test.ts` |
 
 ### Cupos
 
@@ -210,7 +210,10 @@ dinero.
   hacer ese preflight. Una web de terceros no puede usar los navegadores de sus visitantes para
   repartir peticiones entre muchas IP. La app nativa no necesita CORS.
 - **Anti doble gasto** en el pipeline: reenviar el mismo envelope siempre es seguro; solo se
-  reconstruye con secuencia nueva si la tx anterior es `NOT_FOUND` y su `maxTime` venció.
+  reconstruye con secuencia nueva si la tx anterior es `NOT_FOUND` y su `maxTime` venció, si se
+  aplicó con fallo o si la red la rechazó en el primer envío. Un `txBadSeq` no cuenta como rechazo
+  (es lo que recibe una segunda entrega de un sobre que ya entró), ni un estado de envío que el SDK
+  no conozca: en los dos casos se pregunta por el hash.
 - **La clave que firma solo está en env** (`RELAYER_ADMIN_SECRET`); al arrancar el proceso
   verifica on-chain que esa clave puede firmar por la cuenta admin (`deployments.admin`) y se niega
   a arrancar si no; los logs no llevan secretos, cabeceras ni cuerpos
@@ -292,6 +295,10 @@ dinero.
 - **Un sobre del que nadie puede decir qué pasó.** Si el relayer está caído más tiempo del que el
   RPC y Horizon conservan su historia, la operación queda [en revisión](operations.md#runbook-una-tarea-en-revisión)
   hasta que la cierre una persona.
+- **Un envío repetido por el camino que llega tarde o con la red congestionada.** Si algo entre
+  el relayer y el nodo entrega dos veces el mismo envío, y la segunda entrega de un sobre que ya
+  entró recibe `txTooLate` o `txInsufficientFee` en vez de `txBadSeq`, el relayer lo toma por un
+  rechazo y firma otro sobre ([detalle](operations.md#lo-que-esto-no-hace)).
 - **Relacionar las peticiones de un mismo día.** El seudónimo de una IP es estable durante el día
   UTC: quien lea los logs sabe que dos peticiones vinieron de la misma red, aunque no de cuál. Y
   mientras la sal existe, quien tenga la base puede [deshacer el seudónimo](data-inventory.md#lo-que-esto-no-es).
