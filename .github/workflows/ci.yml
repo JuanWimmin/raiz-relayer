@@ -1,4 +1,4 @@
-# CI de raiz-relayer: typecheck + tests unitarios + build de la imagen Docker.
+# CI de raiz-relayer: typecheck + tests (con cobertura y reporte JUnit) + build de la imagen Docker.
 # No usa secretos: los tests unitarios corren con RPC falso y la integración
 # contra testnet (RELAYER_IT=1) queda fuera de CI a propósito.
 name: ci
@@ -29,7 +29,19 @@ jobs:
       # Puerta: ninguna vulnerabilidad alta o crítica en las dependencias de producción.
       - run: npm audit --omit=dev --audit-level=high
       - run: npm run typecheck
-      - run: npm test
+      # Tests con cobertura (umbral del 90 % en src/db, ver vitest.config.ts) y reporte JUnit.
+      - run: npm run test:ci
+
+      - name: Guardar el reporte de tests y la cobertura
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reportes-de-tests
+          path: |
+            reports/junit.xml
+            coverage/coverage-summary.json
+          if-no-files-found: warn
+          retention-days: 30
 
   docker:
     name: docker build
@@ -42,11 +54,24 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # Solo comprobamos que la imagen compila; no se publica en ningún registry.
+      # La imagen no se publica en ningún registry: se carga en el Docker del runner para probarla.
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: false
+          load: true
           tags: raiz-relayer:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # El CLI compilado, dentro de la imagen y con el usuario sin privilegios: migra una
+      # base nueva en un volumen, y un segundo contenedor la encuentra ya migrada.
+      - name: La imagen migra y el volumen conserva la base
+        run: |
+          set -euo pipefail
+          docker volume create raiz-relayer-ci
+          docker run --rm -v raiz-relayer-ci:/data raiz-relayer:ci node dist/cli.js migrate
+          docker run --rm -v raiz-relayer-ci:/data raiz-relayer:ci node dist/cli.js migrate | tee segunda.txt
+          grep -q "ya está al día" segunda.txt
+          docker run --rm -v raiz-relayer-ci:/data raiz-relayer:ci node dist/cli.js backup /data/ci.snapshot
+          docker run --rm -v raiz-relayer-ci:/data raiz-relayer:ci sh -c 'cd /data && sha256sum -c ci.snapshot.sha256'

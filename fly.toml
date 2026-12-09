@@ -1,5 +1,12 @@
 # fly.toml — raiz-relayer (Stellar testnet)
 #
+# ⚠️  NO DESPLEGAR `main` EN ESTA APP. La app `raiz-relayer` de Fly sirve a los
+# contratos v1 con la versión 0.3.1 (commit e18b9ec) y así se queda. Desde que el
+# relayer guarda su estado en SQLite (hacia la 0.4.0), `main` necesita un volumen y
+# una base migrada; este archivo todavía no declara ninguno, así que un `fly deploy`
+# desde `main` dejaría la máquina sin arrancar. El despliegue con volumen llega con
+# la imagen de referencia de la 0.4.0 y va a otra app.
+#
 # ⚠️  DESPLEGAR SIEMPRE CON:   fly deploy --ha=false
 #
 # Este servicio debe correr en UNA ÚNICA MÁQUINA. El relayer serializa todas las

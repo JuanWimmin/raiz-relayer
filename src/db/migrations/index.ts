@@ -1,0 +1,10 @@
+/**
+ * Lista ordenada de migraciones. Solo hacia adelante: no hay "down".
+ *
+ * Para añadir una: crear `NNNN_nombre.ts` con la versión siguiente y sumarla al
+ * final de esta lista. Nunca se edita ni se reordena una que ya salió en un tag.
+ */
+import type { Migration } from "../migrate.js";
+import { migration0001 } from "./0001_core.js";
+
+export const MIGRATIONS: readonly Migration[] = [migration0001];

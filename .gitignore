@@ -7,3 +7,11 @@ coverage/
 *.log
 .DS_Store
 .fly/
+
+# Bases de datos locales. La instantánea de los tests sí se versiona.
+data/
+*.db
+*.db-wal
+*.db-shm
+!test/fixtures/*.db
+reports/
