@@ -216,10 +216,13 @@ dinero.
   hacer ese preflight. Una web de terceros no puede usar los navegadores de sus visitantes para
   repartir peticiones entre muchas IP. La app nativa no necesita CORS.
 - **Anti doble gasto** en el pipeline: reenviar el mismo envelope siempre es seguro; solo se
-  reconstruye con secuencia nueva si la tx anterior es `NOT_FOUND` y su `maxTime` venció, si se
-  aplicó con fallo o si la red la rechazó en el primer envío. Un `txBadSeq` no cuenta como rechazo
-  (es lo que recibe una segunda entrega de un sobre que ya entró), ni un estado de envío que el SDK
-  no conozca: en los dos casos se pregunta por el hash.
+  reconstruye con secuencia nueva si la tx anterior es `NOT_FOUND` y su `maxTime` venció, o si se
+  aplicó con fallo. Tras un `maxTime` vencido, el sobre nuevo no sale en la misma petición: el
+  [diario](operations.md#diario-de-tareas) no admite otro mientras no pruebe él la caducidad, y lo
+  firma el reintento del cliente. Un `ERROR` en el envío no reconstruye nunca. `txBadSeq`,
+  `txTooLate` y `txInsufficientFee` no cuentan como rechazo (es lo que puede recibir una segunda
+  entrega de un sobre que ya entró: stellar-core mira el límite de su cola y el `maxTime` antes que
+  la secuencia), ni un estado de envío que el SDK no conozca: en esos casos se pregunta por el hash.
 - **La clave que firma solo está en env** (`RELAYER_ADMIN_SECRET`); al arrancar el proceso
   verifica on-chain que esa clave puede firmar por la cuenta admin (`deployments.admin`) y se niega
   a arrancar si no; los logs no llevan secretos, cabeceras ni cuerpos
@@ -301,10 +304,16 @@ dinero.
 - **Un sobre del que nadie puede decir qué pasó.** Si el relayer está caído más tiempo del que el
   RPC y Horizon conservan su historia, la operación queda [en revisión](operations.md#runbook-una-tarea-en-revisión)
   hasta que la cierre una persona.
-- **Un envío repetido por el camino que llega tarde o con la red congestionada.** Si algo entre
-  el relayer y el nodo entrega dos veces el mismo envío, y la segunda entrega de un sobre que ya
-  entró recibe `txTooLate` o `txInsufficientFee` en vez de `txBadSeq`, el relayer lo toma por un
-  rechazo y firma otro sobre ([detalle](operations.md#lo-que-esto-no-hace)).
+- **Un envío repetido por el camino mientras cambia la configuración de la red.** Si algo entre el
+  relayer y el nodo entrega dos veces el mismo envío, y entre las dos entregas una actualización de
+  la red cambia los límites o los precios de los recursos de Soroban (con un `resourceFee` que se
+  queda corto la red contesta `txSorobanInvalid`) o las claves congeladas, la respuesta a la
+  segunda puede ser un rechazo que el relayer se cree ([detalle](operations.md#lo-que-esto-no-hace)).
+- **Un envío repetido que llega a un nodo rezagado.** Si la segunda entrega va a un nodo que aún no
+  ha aplicado los últimos ledgers, y en ellos cambió el saldo o los firmantes de la cuenta admin,
+  ese nodo puede contestar `txInsufficientBalance` o `txBadAuth` a un sobre que otro nodo ya
+  aceptó: el relayer se lo cree, y un reintento con la misma llave firmaría otro sobre
+  ([detalle](operations.md#lo-que-esto-no-hace)).
 - **Relacionar las peticiones de un mismo día.** El seudónimo de una IP es estable durante el día
   UTC: quien lea los logs sabe que dos peticiones vinieron de la misma red, aunque no de cuál. Y
   mientras la sal existe, quien tenga la base puede [deshacer el seudónimo](data-inventory.md#lo-que-esto-no-es).
