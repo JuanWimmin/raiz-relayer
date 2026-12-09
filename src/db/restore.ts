@@ -21,9 +21,18 @@
  * detenido mientras dura la restauración.
  */
 import { randomBytes } from "node:crypto";
-import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { type BackupInfo, createBackup, fileStamp, fsyncPath, readChecksumFile, sha256File } from "./backup.js";
+import {
+  type BackupInfo,
+  createBackup,
+  fileStamp,
+  fsyncDir,
+  fsyncPath,
+  readChecksumFile,
+  removeQuietly,
+  sha256File,
+} from "./backup.js";
 import { DbError, isDbError } from "./errors.js";
 import { type Migration, assertSchemaUsable, inspectSchema, migrate } from "./migrate.js";
 import { MIGRATIONS } from "./migrations/index.js";
@@ -48,8 +57,16 @@ export interface RestoreResult {
   replaced: BackupInfo | null;
 }
 
+/** Limpieza de la copia temporal tras un fallo. Nunca lanza: no debe tapar el error que la provocó. */
 function removeWithSideFiles(file: string): void {
-  for (const suffix of ["", "-wal", "-shm"]) rmSync(`${file}${suffix}`, { force: true });
+  for (const suffix of ["", "-wal", "-shm"]) removeQuietly(`${file}${suffix}`);
+}
+
+/** ¿Las dos rutas son el mismo archivo? Cuenta también enlaces y diferencias de mayúsculas. */
+function sameFile(a: string, b: string): boolean {
+  const one = statSync(a, { bigint: true });
+  const other = statSync(b, { bigint: true });
+  return one.dev === other.dev && one.ino === other.ino;
 }
 
 /** Comprobaciones de solo lectura. Devuelve la versión del esquema de la instantánea. */
@@ -120,11 +137,23 @@ export function restoreBackup(snapshot: string, dest: string, options: RestoreOp
     throw new DbError("SNAPSHOT_UNREADABLE", `No existe la instantánea ${source}.`);
   }
   const expected = readChecksumFile(source);
+  if (existsSync(target) && sameFile(source, target)) {
+    throw new DbError(
+      "RESTORE_FAILED",
+      `La instantánea y el destino son el mismo archivo (${target}). Indica con --db o DATABASE_PATH la base que quieres restaurar.`,
+    );
+  }
 
   const tmp = `${target}.restore-${process.pid}-${randomBytes(4).toString("hex")}.tmp`;
   try {
     try {
       mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+    } catch (e) {
+      throw new DbError("RESTORE_FAILED", `No se pudo preparar la carpeta de ${target}: ${(e as Error).message}`, {
+        cause: e,
+      });
+    }
+    try {
       copyFileSync(source, tmp, constants.COPYFILE_EXCL);
       chmodSync(tmp, 0o600);
     } catch (e) {
@@ -158,9 +187,16 @@ export function restoreBackup(snapshot: string, dest: string, options: RestoreOp
 
     const replaced = retireDestination(target, now);
     renameSync(tmp, target);
+    fsyncDir(dirname(target));
     return { path: target, sha256, fromVersion, toVersion, replaced };
   } catch (e) {
     removeWithSideFiles(tmp);
-    throw e;
+    if (isDbError(e)) throw e;
+    // Todo lo que puede lanzar aquí ocurre antes del renombrado o es el propio renombrado.
+    throw new DbError(
+      "RESTORE_FAILED",
+      `No se pudo completar la restauración en ${target}: ${(e as Error).message}. La base que había en el destino no se sustituyó.`,
+      { cause: e },
+    );
   }
 }

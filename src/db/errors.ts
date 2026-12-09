@@ -44,7 +44,8 @@ export type DbErrorCode =
   /** La instantánea no pasa las comprobaciones de integridad de SQLite. */
   | "SNAPSHOT_CORRUPT"
   /** No se pudo leer la instantánea. */
-  | "SNAPSHOT_UNREADABLE";
+  | "SNAPSHOT_UNREADABLE"
+  | "RESTORE_FAILED";
 
 export class DbError extends Error {
   readonly code: DbErrorCode;

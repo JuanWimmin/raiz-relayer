@@ -14,9 +14,7 @@
  */
 import { createHash } from "node:crypto";
 import {
-  chmodSync,
   closeSync,
-  existsSync,
   fsyncSync,
   mkdirSync,
   openSync,
@@ -27,7 +25,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
-import { DbError } from "./errors.js";
+import { DbError, isDbError } from "./errors.js";
 import type { Db } from "./open.js";
 
 const READ_CHUNK_BYTES = 64 * 1024;
@@ -80,6 +78,57 @@ export function fsyncPath(path: string): void {
 }
 
 /**
+ * Fuerza a disco la entrada de directorio de un archivo recién creado o
+ * renombrado: sin esto, tras un corte de luz el archivo puede no estar. Es de
+ * mejor esfuerzo y nunca lanza; en Windows un directorio no se puede abrir así.
+ */
+export function fsyncDir(dir: string): void {
+  if (process.platform === "win32") return;
+  try {
+    const fd = openSync(dir, "r");
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    // Mejor esfuerzo.
+  }
+}
+
+/**
+ * Borra un archivo que quedó a medias. Nunca lanza: quien la llama ya tiene un
+ * error que contar, y el de la limpieza no debe taparlo.
+ */
+export function removeQuietly(path: string): void {
+  try {
+    rmSync(path, { force: true });
+  } catch {
+    // Mejor esfuerzo.
+  }
+}
+
+/**
+ * Crea `path` vacío y solo para el usuario del relayer (0600). Falla si ya
+ * existe: "comprobar que no existe" y "quedarse con el nombre" son un solo paso,
+ * sin ventana entre los dos.
+ */
+function reserveFile(path: string): void {
+  let fd: number;
+  try {
+    fd = openSync(path, "wx", 0o600);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new DbError("BACKUP_EXISTS", `Ya existe ${path}. Un respaldo nunca sobrescribe: elige otro nombre.`, {
+        cause: e,
+      });
+    }
+    throw e;
+  }
+  closeSync(fd);
+}
+
+/**
  * Lee el SHA-256 de `<file>.sha256`. Acepta el formato de `sha256sum`
  * (`<hex>  <nombre>`) o el hexadecimal solo.
  */
@@ -108,30 +157,35 @@ export function readChecksumFile(file: string): string {
 /**
  * Escribe en `dest` una instantánea de la base y, al lado, su `.sha256`.
  * Nunca sobrescribe: si `dest` o su checksum ya existen, falla sin tocar nada.
+ * Los dos archivos quedan solo para el usuario del relayer (0600).
  */
 export function createBackup(db: Db, dest: string): BackupInfo {
   const file = resolve(dest);
   const checksumPath = checksumPathOf(file);
-  if (existsSync(file) || existsSync(checksumPath)) {
-    throw new DbError("BACKUP_EXISTS", `Ya existe ${file} (o su .sha256). Un respaldo nunca sobrescribe: elige otro nombre.`);
-  }
   if (db.inTransaction) {
     throw new DbError("TX_MISUSE", "No se puede sacar una instantánea dentro de una transacción.");
   }
+  // Si algo falla solo se borra lo que esta llamada llegó a crear.
+  const created: string[] = [];
   try {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    for (const path of [file, checksumPath]) {
+      reserveFile(path);
+      created.push(path);
+    }
+    // VACUUM INTO acepta un destino que ya existe si está vacío. Así la
+    // instantánea nace con los permisos de la base (lleva los mismos datos) y
+    // no pasa ni un instante con los permisos por defecto.
     db.prepare("VACUUM INTO ?").run([file]);
-    // La instantánea lleva los mismos datos que la base: mismos permisos.
-    chmodSync(file, 0o600);
     fsyncPath(file);
     const sha256 = sha256File(file);
-    writeFileSync(checksumPath, `${sha256}  ${basename(file)}\n`, { flag: "wx", mode: 0o600 });
+    writeFileSync(checksumPath, `${sha256}  ${basename(file)}\n`);
     fsyncPath(checksumPath);
+    fsyncDir(dirname(file));
     return { path: file, checksumPath, sha256, bytes: statSync(file).size };
   } catch (e) {
-    // Lo que haya quedado a medias es de esta llamada: arriba se comprobó que no existía.
-    rmSync(file, { force: true });
-    rmSync(checksumPath, { force: true });
+    for (const path of created) removeQuietly(path);
+    if (isDbError(e)) throw e;
     throw new DbError("BACKUP_FAILED", `No se pudo escribir el respaldo en ${file}: ${(e as Error).message}`, {
       cause: e,
     });

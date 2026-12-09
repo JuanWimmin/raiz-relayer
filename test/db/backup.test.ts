@@ -1,8 +1,16 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { checksumPathOf, createBackup, fileStamp, readChecksumFile, sha256File } from "../../src/db/backup.js";
+import {
+  checksumPathOf,
+  createBackup,
+  fileStamp,
+  fsyncDir,
+  readChecksumFile,
+  removeQuietly,
+  sha256File,
+} from "../../src/db/backup.js";
 import { type Migration, inspectSchema, migrate } from "../../src/db/migrate.js";
 import { MIGRATIONS } from "../../src/db/migrations/index.js";
 import { type Db, openDatabase } from "../../src/db/open.js";
@@ -106,6 +114,8 @@ describe("respaldo", () => {
     writeFileSync(dest, "algo que ya estaba");
     expect(expectDbError(() => createBackup(db, dest), "BACKUP_EXISTS").message).toContain("nunca sobrescribe");
     expect(readFileSync(dest, "utf8")).toBe("algo que ya estaba");
+    // Tampoco deja un checksum suelto para un archivo que no es suyo.
+    expect(existsSync(checksumPathOf(dest))).toBe(false);
 
     const other = join(dir, "otro.snapshot");
     writeFileSync(checksumPathOf(other), "un checksum huérfano");
@@ -130,6 +140,18 @@ describe("respaldo", () => {
     const e = expectDbError(() => createBackup(db, dest), "BACKUP_FAILED");
     expect(e.message).toContain("respaldo.snapshot");
     expect(listing(dir)).toEqual(["estorbo", "fixture-source.db"]);
+    expect(readFileSync(join(dir, "estorbo"), "utf8")).toBe("no soy una carpeta");
+  });
+
+  it("la limpieza tras un fallo nunca lanza: no puede tapar el error que la provocó", () => {
+    const dir = tmpDir();
+    writeFileSync(join(dir, "estorbo"), "no soy una carpeta");
+    // En Linux borrar algo que cuelga de un archivo da ENOTDIR, que `force` no perdona.
+    expect(() => removeQuietly(join(dir, "estorbo", "a-medias.snapshot"))).not.toThrow();
+    expect(() => removeQuietly(join(dir, "no-existe"))).not.toThrow();
+    expect(() => fsyncDir(join(dir, "no-existe"))).not.toThrow();
+    expect(() => fsyncDir(dir)).not.toThrow();
+    expect(listing(dir)).toEqual(["estorbo"]);
   });
 
   it.skipIf(process.platform === "win32")("la instantánea y su checksum quedan solo para el usuario del relayer (0600)", () => {
@@ -429,6 +451,45 @@ describe("restauración — lo que se rechaza, sin tocar el destino", () => {
     const altered = join(dir, "alterada.snapshot");
     createBackup(tampered, altered);
     expectDbError(() => restoreBackup(altered, dest), "SCHEMA_MISMATCH");
+    assertUntouched();
+  });
+
+  it("el destino cuelga de algo que no es una carpeta", () => {
+    const dir = tmpDir();
+    const { snapshot } = sourceWithBackup(dir);
+    writeFileSync(join(dir, "estorbo"), "no soy una carpeta");
+    const e = expectDbError(() => restoreBackup(snapshot, join(dir, "estorbo", "relayer.db")), "RESTORE_FAILED");
+    expect(e.message).toContain("No se pudo preparar la carpeta");
+    expect(readFileSync(join(dir, "estorbo"), "utf8")).toBe("no soy una carpeta");
+    expect(listing(dir).filter((f) => f.includes(".restore-"))).toEqual([]);
+  });
+
+  it("la instantánea y el destino son el mismo archivo, también a través de un enlace", () => {
+    const dir = tmpDir();
+    const snapshot = fixtureCopy(dir);
+    const link = join(dir, "enlace.db");
+    linkSync(snapshot, link);
+    for (const dest of [snapshot, link]) {
+      const e = expectDbError(() => restoreBackup(snapshot, dest), "RESTORE_FAILED");
+      expect(e.message).toContain("son el mismo archivo");
+    }
+    // La instantánea sigue siendo la que era: su checksum todavía coincide.
+    expect(sha256File(snapshot)).toBe(FIXTURE_SHA256);
+    expect(listing(dir)).toEqual(["enlace.db", basename(snapshot), basename(checksumPathOf(snapshot))].sort());
+  });
+
+  it("si algo falla después de verificar la instantánea, el destino no se sustituye y no quedan temporales", () => {
+    const dir = tmpDir();
+    const { dest, assertUntouched } = existingDestination(dir);
+    const snapshot = fixtureCopy(dir);
+    // El reloj nombra la instantánea de lo que había en el destino: es el último
+    // paso antes del renombrado. Un fallo ahí no es de la base de datos.
+    const brokenClock = (): number => {
+      throw new Error("reloj roto");
+    };
+    const e = expectDbError(() => restoreBackup(snapshot, dest, { now: brokenClock }), "RESTORE_FAILED");
+    expect(e.message).toContain("reloj roto");
+    expect(e.message).toContain("no se sustituyó");
     assertUntouched();
   });
 
