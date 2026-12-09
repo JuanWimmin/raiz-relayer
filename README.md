@@ -40,7 +40,7 @@ firmante (`GB42NCO6…`): la maestra —la que viajó en el APK 0.1.0— tiene p
 
 ## Arquitectura en 10 líneas
 
-1. **Node 22 + TypeScript ESM**, **Fastify 5**, **`@stellar/stellar-sdk` 17** (≥ 17.3 para el Protocolo 30; RPC + Horizon), zod, pino.
+1. **Node 24 + TypeScript ESM**, **Fastify 5**, **`@stellar/stellar-sdk` 17** (≥ 17.3 para el Protocolo 30; RPC + Horizon), zod, pino.
 2. **Sin autenticación**: `GET /v1/live`, `GET /v1/health` y los `POST` son públicos (desde la 0.3.0 no hay API key). El abuso se acota con los cupos del punto 4, no con credenciales.
 3. Validación zod estricta de bodies (≤ 8 KB) → **preflights** (existencia de cuenta/contrato, trustline, `get_merchant`, balance del admin).
 4. **Rate-limits en memoria**: por IP y minuto (60/min, clave `Fly-Client-IP`), por IP y día en cada `POST`, por address (faucet 1/10 min) y cupos diarios UTC globales por endpoint.
@@ -329,7 +329,7 @@ reintentable.
 
 ## Setup local
 
-Requisitos: Node **22** (`.nvmrc`), npm, [Stellar CLI](https://developers.stellar.org/docs/tools/cli)
+Requisitos: Node **24** (la versión exacta está en `.nvmrc`), npm, [Stellar CLI](https://developers.stellar.org/docs/tools/cli)
 con la identidad `raiz-admin-signer`: la clave del firmante vigente de la cuenta admin. La cuenta
 sigue siendo la de `deployments.admin` (`GBLS7PL5…`); la identidad `raiz-admin` del monorepo es su
 clave **maestra**, que desde la rotación tiene peso 0 y ya no sirve para firmar.
@@ -887,4 +887,6 @@ Y en este repo: `git grep -E "S[A-Z0-9]{55}"` → 0 resultados.
 
 ## Licencia
 
-MIT — ver [`LICENSE`](LICENSE).
+Apache 2.0 — ver [`LICENSE`](LICENSE) y [`NOTICE`](NOTICE). Las versiones 0.3.1 y anteriores se publicaron bajo MIT.
+
+Cómo contribuir: [`CONTRIBUTING.md`](CONTRIBUTING.md). Cómo reportar una vulnerabilidad: [`SECURITY.md`](SECURITY.md).

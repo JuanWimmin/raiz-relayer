@@ -8,8 +8,12 @@
 # variable de entorno en tiempo de ejecución.
 # ──────────────────────────────────────────────────────────────────────────────
 
+# La imagen base va fijada por digest (el índice multi-arquitectura de Docker Hub):
+# el tag es solo para leerla; lo que manda es el sha256. Dependabot propone las
+# actualizaciones. Si cambia la versión de Node, cambiar también .nvmrc.
+
 # ── Etapa 1: build ────────────────────────────────────────────────────────────
-FROM node:22-alpine AS build
+FROM node:24.23.0-alpine3.25@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 AS build
 WORKDIR /app
 
 COPY package.json package-lock.json ./
@@ -20,7 +24,7 @@ COPY src ./src
 RUN npm run build
 
 # ── Etapa 2: runtime ──────────────────────────────────────────────────────────
-FROM node:22-alpine AS runtime
+FROM node:24.23.0-alpine3.25@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production \
