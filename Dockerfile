@@ -28,7 +28,8 @@ FROM node:24.23.0-alpine3.25@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6
 WORKDIR /app
 
 ENV NODE_ENV=production \
-    PORT=8080
+    PORT=8080 \
+    DATABASE_PATH=/data/relayer.db
 
 # Solo dependencias de producción (sin tsx, vitest, typescript…).
 COPY package.json package-lock.json ./
@@ -39,8 +40,11 @@ COPY --from=build /app/dist ./dist
 COPY config ./config
 
 # Nunca root. La imagen oficial trae el usuario `node` (uid 1000).
-RUN chown -R node:node /app
+# La base de datos (SQLite) vive en /data: ahí se monta un volumen, que hereda este
+# dueño. Tiene que ser un sistema de archivos local; el modo WAL no funciona sobre NFS.
+RUN mkdir -p /data && chown -R node:node /app /data
 USER node
+VOLUME ["/data"]
 
 EXPOSE 8080
 
@@ -49,4 +53,7 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD wget -qO- http://127.0.0.1:8080/v1/live || exit 1
 
+# El servidor no migra por su cuenta: antes de arrancarlo por primera vez (y en cada
+# actualización que traiga migraciones) se corre, con el mismo volumen:
+#   docker run --rm -v <volumen>:/data <imagen> node dist/cli.js migrate
 CMD ["node", "dist/index.js"]

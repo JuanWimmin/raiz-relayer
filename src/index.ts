@@ -1,7 +1,9 @@
 /**
  * Bootstrap del relayer.
  *
- * Orden: config (falla rápido y sin stack si está mal) → logger → verificación
+ * Orden: config (falla rápido y sin stack si está mal) → logger → base de datos
+ * (se abre y se comprueba el esquema; si no está al día el proceso sale con 1 y
+ * dice qué comando correr, salvo con MIGRATE_ON_START=true) → verificación
  * on-chain del firmante (¿la clave configurada puede firmar por la cuenta
  * admin?; si no, el proceso se niega a arrancar) → servicio Stellar → app HTTP
  * → listen. Apagado ordenado en SIGTERM/SIGINT: deja de
@@ -13,6 +15,9 @@
  */
 import { buildApp } from "./app.js";
 import { ConfigError, loadConfig, redactConfig } from "./config.js";
+import { isDbError } from "./db/errors.js";
+import { ensureSchemaReady } from "./db/migrate.js";
+import { type Db, openDatabase } from "./db/open.js";
 import { createLogger, type Logger } from "./logger.js";
 import { createClients } from "./stellar/client.js";
 import { createStellarService } from "./stellar/service.js";
@@ -74,6 +79,35 @@ async function main(): Promise<void> {
     logger.fatal({ err }, "uncaughtException: el proceso se reinicia");
     exitAfterFlush(logger, 1);
   });
+
+  /* La base se abre y se comprueba ANTES de tocar la red: es local, rápido y,
+   * si el esquema no está al día, no tiene sentido seguir. El servidor no migra
+   * por su cuenta: un cambio de esquema es un paso deliberado de quien opera
+   * (`raiz-relayer migrate`), salvo que MIGRATE_ON_START=true lo pida aquí. */
+  let db: Db;
+  try {
+    db = openDatabase(config.databasePath);
+    try {
+      const { status, migrated } = ensureSchemaReady(db, { migrateOnStart: config.migrateOnStart });
+      if (migrated !== null) {
+        logger.warn(
+          { from: migrated.from, to: migrated.to, snapshot: migrated.snapshot?.path ?? null },
+          "MIGRATE_ON_START: esquema de la base migrado al arrancar",
+        );
+      }
+      logger.info({ databasePath: db.path, schemaVersion: status.current }, "base de datos lista");
+    } catch (e) {
+      db.close();
+      throw e;
+    }
+  } catch (e) {
+    if (isDbError(e)) {
+      logger.fatal({ code: e.code, databasePath: config.databasePath }, e.message);
+      exitAfterFlush(logger, 1);
+      return;
+    }
+    throw e;
+  }
 
   const clients = createClients(config);
 
@@ -155,6 +189,7 @@ async function main(): Promise<void> {
       logger.warn("el servidor HTTP no cerró a tiempo; cortando las conexiones abiertas");
       app.server.closeAllConnections();
     }
+    db.close();
     logger.info("apagado completo");
     exitAfterFlush(logger, 0);
   };

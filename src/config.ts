@@ -25,13 +25,11 @@
  * Keypair aparte del objeto `Config` (que sí puede loguearse).
  */
 import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { Keypair, Networks, StrKey } from "@stellar/stellar-sdk";
 import { z } from "zod";
+import { resolveDatabasePath } from "./db/path.js";
 import type { ContractRole } from "./errors.js";
-
-const require = createRequire(import.meta.url);
-const pkg = require("../package.json") as { version: string };
+import { VERSION } from "./version.js";
 
 const NETWORK_PASSPHRASES = {
   testnet: Networks.TESTNET,
@@ -95,6 +93,9 @@ const envSchema = z.object({
   TX_TIMEOUT_SECONDS: intFromEnv(30, 10),
   IDEMPOTENCY_TTL_MS: intFromEnv(600_000, 1_000),
   HEALTH_CACHE_MS: intFromEnv(10_000, 0),
+  // Sin valor, o vacío, vale ./data/relayer.db (ver src/db/path.ts).
+  DATABASE_PATH: z.string().optional().transform(resolveDatabasePath),
+  MIGRATE_ON_START: boolFromEnv,
 });
 
 const deploymentsSchema = z.object({
@@ -165,6 +166,13 @@ export interface Config {
   txTimeoutSeconds: number;
   idempotencyTtlMs: number;
   healthCacheMs: number;
+  /** Archivo de la base de datos (SQLite). Debe estar en un sistema de archivos local. */
+  databasePath: string;
+  /**
+   * Si faltan migraciones al arrancar: `true` las aplica; `false` (por defecto)
+   * se niega a arrancar y pide correr `raiz-relayer migrate`.
+   */
+  migrateOnStart: boolean;
 }
 
 export class ConfigError extends Error {
@@ -231,7 +239,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): {
   if (deployments.blend_pool) rolesByAddress[deployments.blend_pool] = "blend_pool";
 
   const config: Config = {
-    version: pkg.version,
+    version: VERSION,
     network: "testnet",
     networkPassphrase: NETWORK_PASSPHRASES.testnet,
     rpcUrl: e.RPC_URL,
@@ -268,6 +276,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): {
     txTimeoutSeconds: e.TX_TIMEOUT_SECONDS,
     idempotencyTtlMs: e.IDEMPOTENCY_TTL_MS,
     healthCacheMs: e.HEALTH_CACHE_MS,
+    databasePath: e.DATABASE_PATH,
+    migrateOnStart: e.MIGRATE_ON_START ?? false,
   };
   if (config.faucetAmountStroops <= 0n) throw new ConfigError("FAUCET_AMOUNT_STROOPS debe ser > 0.");
   // submit.ts solo inicia una llamada RPC si quedan > rpcRequestTimeoutMs de

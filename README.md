@@ -300,6 +300,8 @@ Opcionales (default entre paréntesis):
 | `TX_TIMEOUT_SECONDS` | `30` | `maxTime` de la transacción |
 | `IDEMPOTENCY_TTL_MS` | `600000` | Vida de la caché de `idempotency-key` (10 min) |
 | `HEALTH_CACHE_MS` | `10000` | Caché de `/v1/health` (la ida a RPC/Horizon se corta a los 8 s, fijo) |
+| `DATABASE_PATH` | `./data/relayer.db` | Archivo de la [base de datos](#base-de-datos-sqlite). En la imagen de contenedor, `/data/relayer.db`. Debe estar en un sistema de archivos local |
+| `MIGRATE_ON_START` | `false` | `true` → si faltan migraciones, el servidor las aplica al arrancar en vez de negarse. Para plataformas donde no se puede correr un paso previo con el volumen montado |
 
 Consecuencia para el cliente (sesión B): el **timeout HTTP de la app debe ser ≥ 95 s**
 (`JOB_DEADLINE_MS` 70 s + `RPC_REQUEST_TIMEOUT_MS` 15 s + margen), porque una respuesta válida
@@ -327,6 +329,74 @@ reintentable.
 
 ---
 
+## Base de datos (SQLite)
+
+> **Estado en `main`:** la base ya se crea, se migra, se respalda y se restaura, y el servidor
+> la exige al arrancar. Todavía **no guarda nada**: los cupos, la idempotencia y el diario de tareas
+> siguen en memoria y pasan a ella en los cambios siguientes de la 0.4.0.
+
+El relayer guarda su estado en un archivo de SQLite, con el módulo `node:sqlite` que trae Node 24:
+no hay addon nativo ni binario que se descargue al instalar. Ese módulo está en "release
+candidate" en Node 24, no estable; por eso la versión de Node va fijada y todo el acceso pasa por un
+solo archivo, `src/db/open.ts`.
+
+- **Durabilidad:** modo WAL con `synchronous=FULL` (fsync en cada commit). Lo confirmado sobrevive a
+  la muerte del proceso y a un corte de luz.
+- **Un sistema de archivos local.** WAL no funciona sobre NFS ni sobre carpetas compartidas; el
+  relayer lo comprueba al abrir y no arranca si SQLite no pudo activarlo.
+- **El archivo es del relayer.** Lleva una marca propia (`application_id`), y un archivo que no la
+  tenga —otra base de SQLite, o algo que no es una base— se rechaza sin tocarlo.
+- **Permisos:** la base, sus respaldos y la carpeta que el relayer crea quedan solo para el usuario
+  que lo corre (0600 y 0700).
+
+### Migraciones
+
+El esquema cambia solo con migraciones numeradas (`src/db/migrations/`), hacia adelante. Cada una
+corre en su propia transacción y deja su SHA-256 en la tabla `schema_migrations`.
+
+**El servidor no migra por su cuenta.** Al arrancar compara versión y checksums:
+
+| La base está… | Qué hace el servidor |
+|---|---|
+| al día | arranca |
+| vacía o atrasada | sale con código 1 y dice que hay que correr `raiz-relayer migrate` (con `MIGRATE_ON_START=true`, migra y arranca) |
+| más nueva que el código | sale con código 1: hay que arrancar la versión que la migró o restaurar un respaldo. No hay vuelta atrás automática |
+| con una migración que no coincide con la del código | sale con código 1 y no la toca |
+
+Antes de migrar una base que ya tenía un esquema anterior se guarda una instantánea al lado,
+`<base>.pre-migrate-v<versión>-<fecha>`, con su `.sha256`. Si esa instantánea no se puede escribir,
+no se migra. Las instantáneas no se borran solas.
+
+### Comandos
+
+```bash
+npm run cli -- migrate                 # en desarrollo (tsx)
+node dist/cli.js migrate               # compilado, y dentro de la imagen
+node dist/cli.js backup /ruta/relayer-2026-12-11.snapshot
+node dist/cli.js restore /ruta/relayer-2026-12-11.snapshot
+```
+
+Los tres leen `DATABASE_PATH` (o `--db <ruta>`) y nada más: no necesitan `RELAYER_ADMIN_SECRET`.
+Salen con 0 si todo fue bien, con 1 si el comando falló (una línea `Error [CÓDIGO]: …`) y con 2 si
+el uso es incorrecto.
+
+- **`backup <archivo>`** escribe una instantánea consistente en un solo archivo y, al lado,
+  `<archivo>.sha256` (formato de `sha256sum`, se comprueba con `sha256sum -c`). Se puede correr
+  **con el relayer encendido**: trae lo confirmado hasta ese momento. Nunca sobrescribe.
+- **`restore <archivo>`** exige el `.sha256`. Sobre una copia de la instantánea comprueba el
+  checksum, la integridad de SQLite y que el archivo es del relayer; si es de una versión anterior
+  del esquema, la migra. Solo entonces sustituye la base, y **se niega si otra conexión la tiene
+  abierta**: hay que detener el relayer antes. Si la base que había tenía datos, queda guardada en
+  `<base>.pre-restore-<fecha>`. Si algo falla, la base queda como estaba.
+
+El checksum importa: SQLite no guarda uno por página, así que un byte cambiado dentro de un dato
+pasa su comprobación de integridad. Solo el SHA-256 lo detecta, y hay un test que lo demuestra.
+
+Es una herramienta local, no un servicio de respaldo: dónde se guardan las instantáneas, cada
+cuánto y cuántas se conservan lo decide quien opera el relayer.
+
+---
+
 ## Setup local
 
 Requisitos: Node **24** (la versión exacta está en `.nvmrc`), npm, [Stellar CLI](https://developers.stellar.org/docs/tools/cli)
@@ -340,6 +410,7 @@ npm ci
 cp .env.example .env
 # El secret, desde la CLI (no lo pegues a mano en .env):
 export RELAYER_ADMIN_SECRET=$(stellar keys show raiz-admin-signer)
+npm run cli -- migrate     # crea ./data/relayer.db; sin esto el servidor no arranca
 npm run dev                # tsx watch src/index.ts
 curl -s http://localhost:8080/v1/health | jq .      # signerAuthorized: true
 ```
@@ -359,8 +430,20 @@ global: 1 de mint, 1 de registro y 2 de vault (se rechazan al simular; ver
 
 ```bash
 npm run typecheck   # tsc sobre src/ y test/
-npm test            # vitest: rate-limit, cola, idempotencia, encode ScVal, errores, firmante (Horizon falso), submit (RPC falso), rutas (fastify.inject)
+npm test            # vitest: rate-limit, cola, idempotencia, encode ScVal, errores, firmante (Horizon falso), submit (RPC falso), rutas (fastify.inject), base de datos y CLI
+npm run test:ci     # lo mismo con cobertura (umbral del 90 % en src/db) y reporte JUnit en reports/junit.xml; es lo que corre CI
 ```
+
+Los tests que respaldan una afirmación del modelo de amenazas llevan su identificador en el nombre,
+por ejemplo `[TM-DUR-04]`. Los de la base de datos trabajan sobre archivos reales en una carpeta
+temporal, con los mismos ajustes que producción; algunos lanzan un segundo proceso de Node para
+comprobar el comportamiento entre procesos (base en uso, `SIGKILL`) y tres arrancan el servidor de
+verdad. Ninguno usa la red.
+
+El test de respaldo y restauración parte de una instantánea versionada,
+`test/fixtures/relayer-v1.snapshot.db`, con su `.sha256`. Su receta está en
+`test/helpers/fixture.ts` y se regenera con `npm run fixture -- --force`; un test comprueba que el
+archivo versionado contiene exactamente lo que produce la receta.
 
 Integración real contra testnet (firma transacciones de verdad y consume cupos):
 
@@ -403,9 +486,22 @@ sonda pasa, sube `VERIFIED_PROTOCOL`; si falla, actualiza `@stellar/stellar-sdk`
 
 ```bash
 docker build -t raiz-relayer .
-docker run --rm -p 8080:8080 -e NETWORK=testnet \
+docker volume create raiz-relayer-data
+# 1) Migrar: la primera vez, y en cada actualización que traiga migraciones.
+docker run --rm -v raiz-relayer-data:/data raiz-relayer node dist/cli.js migrate
+# 2) Arrancar, con el mismo volumen.
+docker run --rm -p 8080:8080 -v raiz-relayer-data:/data -e NETWORK=testnet \
   -e RELAYER_ADMIN_SECRET="$(stellar keys show raiz-admin-signer)" raiz-relayer
 ```
+
+La base vive en `/data/relayer.db`. Usa un volumen con nombre, no una carpeta compartida de red: ver
+[Base de datos](#base-de-datos-sqlite). Sin el paso 1 el contenedor sale con código 1 y lo dice en
+el log.
+
+> **Fly.io y `main`:** lo que sigue describe la app `raiz-relayer`, que corre la **0.3.1** contra los
+> contratos v1 y no usa base de datos. No despliegues `main` en ella: desde que el estado va a
+> SQLite hace falta un volumen, que ese `fly.toml` todavía no declara. El despliegue de la 0.4.0 va
+> a otra app, con volumen.
 
 Fly.io (región `iad` — Ashburn; `bog` y `mia` están deprecadas en Fly y no admiten máquinas nuevas — `fly.toml` incluido):
 
@@ -849,6 +945,11 @@ Y en este repo: `git grep -E "S[A-Z0-9]{55}"` → 0 resultados.
 
 ## Notas de versión
 
+- **En `main`, hacia la 0.4.0 — estado durable.** Capa de SQLite (`node:sqlite`, WAL,
+  `synchronous=FULL`), migraciones versionadas con checksum, y los comandos `raiz-relayer migrate`,
+  `backup` y `restore`. El servidor exige una base migrada al arrancar (`DATABASE_PATH`,
+  `MIGRATE_ON_START`). Ver [Base de datos](#base-de-datos-sqlite). También: Node 24, licencia
+  Apache-2.0 y acciones de CI fijadas por SHA.
 - **0.3.1 — Protocolo 30: `/v1/health` vuelve a responder.** Desde que testnet pasó al Protocolo 30,
   `/v1/health` devolvía `503 RPC_UNREACHABLE` con el RPC sano: llamaba a `getLatestLedger`, y el SDK
   17.0.1 no sabe decodificar la cabecera de un ledger de Protocolo 30
