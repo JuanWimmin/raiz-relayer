@@ -366,7 +366,11 @@ export function txResultCodeName(result: xdr.TransactionResult): string {
   }
 }
 
-/** Códigos de tx que se resuelven reconstruyendo la transacción (1 intento). */
+/**
+ * Códigos de tx que se resuelven reconstruyendo la transacción (1 intento). En
+ * la respuesta a un envío no prueban que el sobre no entrara (ver la cabecera
+ * de stellar/submit.ts): solo se reconstruye cuando ya no puede aplicarse.
+ */
 export const REBUILDABLE_TX_CODES: ReadonlySet<string> = new Set(["txBadSeq", "txTooLate", "txInsufficientFee"]);
 
 /**

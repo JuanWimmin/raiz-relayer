@@ -1,18 +1,21 @@
 /**
  * El bucle de envío (src/stellar/submit.ts) frente a lo que puede pasar ENTRE el
- * relayer y el nodo. Vienen de la revisión adversarial de TM-DUR-05: con el
- * código anterior, los tres fallaban.
+ * relayer y el nodo. Los tres primeros vienen de la revisión adversarial de
+ * TM-DUR-05; los de txTooLate y txInsufficientFee, de extender después la misma
+ * regla a esas dos respuestas. Con el código anterior a cada cambio, fallaban.
  *
  * Todo corre con la app, el servicio y el diario REALES sobre una base en disco
  * y la red de mentira de test/helpers/chain.ts con sus reglas intactas: cada
- * sobre se aplica como mucho una vez, en su secuencia y antes de su `maxTime`.
- * Las dos subclases de aquí no tocan esas reglas ni mienten: solo cambian cómo
- * le llega al relayer la respuesta de un envío.
+ * sobre se aplica como mucho una vez, en su secuencia y antes de su `maxTime`, y
+ * a cada envío contesta en el orden de stellar-core. Las dos subclases de aquí
+ * no tocan esas reglas ni mienten: solo cambian cómo le llega al relayer la
+ * respuesta de un envío.
  */
 import { join } from "node:path";
 import type { Transaction, rpc as sdkRpc } from "@stellar/stellar-sdk";
 import type { LightMyRequestResponse } from "fastify";
 import { describe, expect, it, onTestFinished } from "vitest";
+import { txResultCodeName } from "../../src/errors.js";
 import { freshAddr, testConfig } from "../helpers/app.js";
 import { FakeChain } from "../helpers/chain.js";
 import { OPERATOR_ENV, issueCodes } from "../helpers/operator.js";
@@ -33,6 +36,10 @@ const KEY = "operacion-1";
 class RedeliveringChain extends FakeChain {
   /** Si se define, el siguiente envío se entrega otra vez pasado ese tiempo. */
   redeliverAfterMs: number | undefined;
+  /** Si es `true`, cuando llega la segunda entrega la cola del nodo está llena (`congested`). */
+  congestedOnRedelivery = false;
+  /** Lo que contestó la red a la segunda entrega: lo único que ve el relayer. */
+  redelivered: SendRes | undefined;
 
   override async sendTransaction(tx: Transaction): Promise<SendRes> {
     const first = await super.sendTransaction(tx);
@@ -40,9 +47,20 @@ class RedeliveringChain extends FakeChain {
     const wait = this.redeliverAfterMs;
     this.redeliverAfterMs = undefined;
     await new Promise<void>((resolve) => setTimeout(resolve, wait));
-    return super.sendTransaction(tx);
+    this.congested = this.congestedOnRedelivery;
+    try {
+      const again = await super.sendTransaction(tx);
+      this.redelivered = again;
+      return again;
+    } finally {
+      this.congested = false;
+    }
   }
 }
+
+/** El nombre del resultado de una respuesta ERROR (`txTooLate`…), o su estado si no es un ERROR. */
+const answerName = (res: SendRes | undefined): string | undefined =>
+  res?.status === "ERROR" && res.errorResult !== undefined ? txResultCodeName(res.errorResult) : res?.status;
 
 /**
  * La red acepta el sobre y lo dice con una palabra que el SDK 17 no tiene en su
@@ -105,6 +123,83 @@ describe("el envío no da por rechazado un sobre que la red pudo aceptar", () =>
     expect(chain.violations).toEqual([]);
     expect(falselyNotApplied(relayer, chain), "el diario da por «rechazado» un sobre que la red aplicó").toEqual([]);
     expect(chain.applied(), "una petición, una aplicación en la cadena").toHaveLength(1);
+  });
+
+  it("[TM-DUR-05] un txTooLate en el primer envío tampoco prueba nada: el POST repetido llegó pasado el maxTime de un sobre que ya había entrado. Una petición, un sobre, una aplicación", async () => {
+    // Un ledger por segundo, para que el maxTime del sobre quede atrás en cuanto pase.
+    const chain = networkOf(() => new RedeliveringChain({ ledgerEveryMs: 1_000 }));
+    // Sobres que caducan a los 10 s: el mínimo que admite TX_TIMEOUT_SECONDS.
+    const relayer = await bootRelayer(join(tmpDir(), "relayer.db"), chain, { config: testConfig({ TX_TIMEOUT_SECONDS: "10" }) });
+
+    // La segunda entrega llega 12 s después de la primera (menos que el timeout del RPC, 15 s). Entre
+    // las dos el sobre se aplicó y su maxTime pasó: stellar-core mira el maxTime antes que la
+    // secuencia, así que la red contesta txTooLate, no txBadSeq.
+    chain.redeliverAfterMs = 12_000;
+    const res = await drive(deposit(relayer, KEY, freshAmount()));
+    await advance(40_000);
+
+    expect(answerName(chain.redelivered), "lo que vio el relayer").toBe("txTooLate");
+    const [only, ...others] = relayer.journal.attempts(1);
+    expect(others, "un solo sobre firmado").toEqual([]);
+    expect(only?.state).toBe("success");
+    expect(chain.get(only?.txHash ?? "")?.state).toBe("applied_ok");
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ txHash: only?.txHash });
+    expect(chain.violations).toEqual([]);
+    expect(falselyNotApplied(relayer, chain), "el diario da por «rechazado» un sobre que la red aplicó").toEqual([]);
+    expect(chain.applied(), "una petición, una aplicación en la cadena").toHaveLength(1);
+  });
+
+  it("[TM-DUR-05] un txInsufficientFee en el primer envío tampoco prueba nada: el POST repetido llegó con la cola del nodo llena, y el sobre ya había entrado. Una petición, un sobre, una aplicación", async () => {
+    const chain = networkOf(() => new RedeliveringChain());
+    const relayer = await bootRelayer(join(tmpDir(), "relayer.db"), chain, { config: testConfig() });
+
+    // La segunda entrega llega 6 s después de la primera, como en el caso de txBadSeq, pero con la
+    // cola del nodo llena: stellar-core mira el límite de la cola antes de validar el sobre, así que
+    // la red contesta txInsufficientFee aunque el sobre ya se aplicó.
+    chain.redeliverAfterMs = 6_000;
+    chain.congestedOnRedelivery = true;
+    const res = await drive(deposit(relayer, KEY, freshAmount()));
+    await advance(40_000);
+
+    expect(answerName(chain.redelivered), "lo que vio el relayer").toBe("txInsufficientFee");
+    const [only, ...others] = relayer.journal.attempts(1);
+    expect(others, "un solo sobre firmado").toEqual([]);
+    expect(only?.state).toBe("success");
+    expect(chain.get(only?.txHash ?? "")?.state).toBe("applied_ok");
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ txHash: only?.txHash });
+    expect(chain.violations).toEqual([]);
+    expect(falselyNotApplied(relayer, chain), "el diario da por «rechazado» un sobre que la red aplicó").toEqual([]);
+    expect(chain.applied(), "una petición, una aplicación en la cadena").toHaveLength(1);
+  });
+
+  it("[TM-DUR-05] con la cola llena de verdad el sobre no entró, y aun así no se da por rechazado: la petición acaba en TX_TIMEOUT y el reintento con la misma llave aplica la operación una sola vez", async () => {
+    const chain = networkOf(() => new FakeChain());
+    const relayer = await bootRelayer(join(tmpDir(), "relayer.db"), chain, { config: testConfig() });
+    const amount = freshAmount();
+
+    chain.congested = true;
+    const first = await drive(deposit(relayer, KEY, amount));
+    chain.congested = false;
+    const [only, ...others] = chain.seen();
+    expect(others, "un solo sobre").toEqual([]);
+    expect(only?.state, "la red no lo aceptó").toBe("rejected");
+    // Quien llamaba recibe el hash del sobre, que podía entrar todavía. El diario no lo da por
+    // rechazado: lo anota como caducado cuando hay prueba de que ya no puede aplicarse.
+    expect(first.statusCode).toBe(503);
+    expect(first.json()).toMatchObject({ error: { code: "TX_TIMEOUT", details: { txHash: only?.hash } } });
+    expect(relayer.journal.attempts(1).map((a) => [a.state, a.txResult])).toEqual([["expired", "txTooLate"]]);
+
+    // Quien llamaba reintenta con la misma llave: el primer sobre ya caducó, y sale otro.
+    const retry = await drive(deposit(relayer, KEY, amount));
+    await advance(40_000);
+    expect(retry.statusCode).toBe(200);
+    const [applied, ...more] = chain.applied();
+    expect(more, "una llave, una aplicación en la cadena").toEqual([]);
+    expect(retry.json()).toMatchObject({ txHash: applied?.hash });
+    expect(chain.violations).toEqual([]);
+    expect(falselyNotApplied(relayer, chain), "el diario da por «rechazado» un sobre que la red aplicó").toEqual([]);
   });
 
   it("[TM-DUR-05] un estado de envío que el SDK no conoce no es un rechazo: quien llama recibe el sobre que la red aplicó y el reintento con la misma llave no aplica otro", async () => {

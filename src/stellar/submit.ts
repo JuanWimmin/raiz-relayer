@@ -9,8 +9,8 @@
  *   (c) simulate    → atribución de Error(Contract, #N) al contrato que falló
  *   (d) sign + hash → firma la clave del relayer (la maestra o un firmante de la cuenta)
  *   (e) send        → PENDING/DUPLICATE: poll · TRY_AGAIN_LATER/red: REENVIAR
- *                      EL MISMO ENVELOPE · ERROR: mapear o rebuild · txBadSeq
- *                      o un estado que el SDK no conoce: poll
+ *                      EL MISMO ENVELOPE · ERROR: mapear · txBadSeq, txTooLate,
+ *                      txInsufficientFee o un estado que el SDK no conoce: poll
  *   (f) poll        → SUCCESS / FAILED / NOT_FOUND (expirada → rebuild)
  *   (g) rebuild     → como máximo 1 por job, y solo cuando es seguro
  *
@@ -18,19 +18,25 @@
  * segundo envelope mientras el primero pueda aplicarse todavía. Reenviar el
  * MISMO envelope es siempre seguro (la red lo aplica como mucho una vez); lo
  * peligroso es reconstruir con secuencia nueva sin saber qué pasó con el
- * anterior. Por eso solo reconstruimos cuando (1) el PRIMER send devolvió un
- * ERROR que dice que la red no aceptó el envelope, o (2) el poll dice NOT_FOUND
- * y el ledger ya cerró más tarde que `maxTime` (ya no puede aplicarse), o (3)
- * el poll dice FAILED (aplicada con fallo: definitivo). Si el deadline vence
+ * anterior. Por eso solo reconstruimos cuando (1) el poll dice NOT_FOUND y el
+ * ledger ya cerró más tarde que `maxTime` (ya no puede aplicarse), o (2) el poll
+ * dice FAILED (aplicada con fallo: definitivo). Un ERROR del envío no
+ * reconstruye nunca: o prueba que la red no aceptó el sobre, y es un error para
+ * quien llama, o no prueba nada, y se pregunta por el hash. Si el deadline vence
  * con un hash en vuelo, devolvemos TX_TIMEOUT con ese hash y NO reconstruimos.
  *
- * Lo que NO cuenta como rechazo, ni en el primer envío: `txBadSeq` (es lo que
- * contesta la red a una segunda entrega de un sobre ya aplicado, y algo entre
- * el relayer y el nodo, como un balanceador que reintenta, puede entregar dos
- * veces el mismo POST sin que el relayer lo vea) y cualquier `status` que no
- * sea ERROR (un RPC más nuevo que el SDK, o un intermediario fuera de la
- * especificación: el SDK no valida ese campo). En los dos casos se pregunta por
- * el hash, como tras un reenvío, y decide la red.
+ * Lo que NO cuenta como rechazo, ni en el primer envío:
+ *  - `txBadSeq`, `txTooLate` y `txInsufficientFee`. Es lo que contesta la red a
+ *    una segunda entrega de un sobre que ya entró, y algo entre el relayer y el
+ *    nodo (un balanceador que reintenta, un proveedor de RPC con failover) puede
+ *    entregar dos veces el mismo POST sin que el relayer lo vea. stellar-core
+ *    mira el límite de su cola (`TransactionQueue::canAdd`: txInsufficientFee)
+ *    y el `maxTime` del sobre (`commonValidPreSeqNum`: txTooLate) ANTES que la
+ *    secuencia (`commonValid`: txBadSeq), así que esa segunda entrega puede
+ *    recibir cualquiera de los tres.
+ *  - Cualquier `status` que no sea ERROR (un RPC más nuevo que el SDK, o un
+ *    intermediario fuera de la especificación: el SDK no valida ese campo).
+ * En los dos casos se pregunta por el hash, como tras un reenvío, y decide la red.
  *
  * Presupuesto de tiempo. El deadline se comprueba ANTES de cada llamada RPC
  * (`ensureBudget`): una llamada solo arranca si quedan más de
@@ -125,12 +131,6 @@ const POLL_INTERVAL_MS = 3_000;
 const MAX_REBUILDS = 1;
 /** Primer `Error(Tipo, Detalle)` del texto de simulación, para details. */
 const HOST_ERROR_RE = /Error\((\w+), ([^)]+)\)/;
-/**
- * Secuencia ya gastada. Ni en el primer envío prueba que la red no aceptara el
- * sobre: es justo lo que contesta a una segunda entrega de uno ya aplicado (ver
- * la cabecera). Ante él se pregunta por el hash.
- */
-const SEQUENCE_SPENT = "txBadSeq";
 
 const GetTxStatus = sdkRpc.Api.GetTransactionStatus;
 
@@ -399,17 +399,12 @@ async function sendAndPoll(ctx: Ctx, built: Built): Promise<Outcome> {
     const name = sent.errorResult ? txResultCodeName(sent.errorResult) : "unknown";
     logger.warn({ label: ctx.label, txHash: built.hash, attempt, txResult: name }, "send: ERROR");
     if (REBUILDABLE_TX_CODES.has(name)) {
-      // Solo un PRIMER intento rechazado dice que la red nunca aceptó el
-      // envelope. Si ya hubo un envío anterior (fallo de red / TRY_AGAIN_LATER),
-      // un txBadSeq puede significar justo lo contrario: que aquel envío SÍ se
-      // aplicó y la secuencia avanzó. Y un txBadSeq tampoco lo dice en el
-      // primero: el mismo POST pudo llegar dos veces por el camino. Reconstruir
-      // ahí sería un doble gasto; pasamos al poll del hash, que decide con
-      // SUCCESS/FAILED/expiración.
-      if (attempt === 1 && name !== SEQUENCE_SPENT) {
-        ctx.deps.journal?.settled(built.hash, { state: "rejected", txResult: name });
-        return { kind: "rebuild", txResult: name, accepted: false };
-      }
+      // txBadSeq, txTooLate o txInsufficientFee: ninguno prueba que la red no
+      // aceptara el sobre, ni en el primer intento (ver la cabecera). Tras un
+      // envío anterior (fallo de red / TRY_AGAIN_LATER) aquel pudo aplicarse; y
+      // en el primero, el mismo POST pudo llegar dos veces por el camino.
+      // Reconstruir ahí sería un doble gasto: pasamos al poll del hash, que
+      // decide con SUCCESS/FAILED/expiración.
       logger.warn(
         { label: ctx.label, txHash: built.hash, attempt, txResult: name },
         "send: ERROR que no prueba que el sobre no entrara; verificando el hash antes de decidir",

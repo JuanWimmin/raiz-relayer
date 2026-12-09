@@ -12,7 +12,14 @@
  *    último ledger cerró antes de su `maxTime`;
  *  - al cerrar un ledger se aplican los sobres en espera; aplicado (bien o con
  *    fallo), la secuencia de la cuenta avanza;
- *  - un sobre en espera cuyo `maxTime` ya pasó se descarta: no se aplica nunca.
+ *  - un sobre en espera cuyo `maxTime` ya pasó se descarta: no se aplica nunca;
+ *  - a un envío contesta en el orden de stellar-core (`TransactionQueue::canAdd`
+ *    y `TransactionFrame::commonValid`): DUPLICATE si el sobre ya está en
+ *    espera; txInsufficientFee si la cola está llena (`congested`), porque el
+ *    límite de la cola se mira antes de validar el sobre; txTooLate si ya pasó
+ *    su `maxTime`, porque se mira antes que la secuencia; y txBadSeq si su
+ *    secuencia no es la siguiente, también porque ya se aplicó. Así, la segunda
+ *    entrega de un sobre ya aplicado no siempre recibe txBadSeq.
  *
  * `behavior` decide qué hace la red con lo que le llega:
  *   ok      lo aplica con éxito en el siguiente ledger
@@ -128,6 +135,12 @@ export class FakeChain {
   freezeAt: FreezePoint | undefined;
   /** Hay una llamada colgada. */
   frozen = false;
+  /**
+   * La cola del nodo está llena y la comisión del sobre no basta para entrar en
+   * ella: un envío recibe txInsufficientFee antes de que se mire nada más del
+   * sobre (salvo que ya esté en espera), como en stellar-core.
+   */
+  congested = false;
   private readonly held: Array<() => void> = [];
 
   ledger = 1_000;
@@ -310,12 +323,17 @@ export class FakeChain {
       answer = new Error("ECONNRESET (la red nunca recibe el sobre)");
     } else if (known.state === "waiting") {
       answer = { ...base, status: "DUPLICATE" };
+    } else if (this.congested) {
+      // La cola, llena: stellar-core lo mira antes de validar el sobre.
+      if (known.state === "lost") known.state = "rejected";
+      answer = error(xdr.TransactionResultResult.txInsufficientFee());
+    } else if (this.closeTime > known.maxTime) {
+      // El maxTime se mira antes que la secuencia: también lo recibe un sobre que ya se aplicó.
+      if (known.state === "lost") known.state = "rejected";
+      answer = error(xdr.TransactionResultResult.txTooLate());
     } else if (known.state === "applied_ok" || known.state === "applied_fail") {
       // Ya se aplicó: su secuencia está gastada.
       answer = error(xdr.TransactionResultResult.txBadSeq());
-    } else if (this.closeTime > known.maxTime) {
-      if (known.state === "lost") known.state = "rejected";
-      answer = error(xdr.TransactionResultResult.txTooLate());
     } else if (known.sequence !== this.sequence + 1n) {
       if (known.state === "lost") known.state = "rejected";
       answer = error(xdr.TransactionResultResult.txBadSeq());

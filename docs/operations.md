@@ -46,11 +46,15 @@ después de que lo maten, a la única pregunta que importa: ¿esta operación se
 | `needs_review` | no se pudo saber si se aplicó | ocupada hasta que una persona la cierre |
 
 Un sobre pasa de `pending` a `success`, `failed`, `expired`, `rejected` (la red no lo aceptó al
-recibirlo: un `ERROR` en el primer envío) o `unknown`. Dos respuestas del envío no cuentan como
-rechazo, aunque lleguen en el primero: `txBadSeq`, que es lo que recibe una segunda entrega de un
-sobre que ya entró (un balanceador o un proveedor de RPC que repite el POST), y cualquier estado
-que no sea `ERROR` ni uno de los que conoce el SDK. Con ellas se pregunta por el hash, como tras un
-reenvío. Las tareas terminadas se borran del diario cuando vence su plazo, con sus
+recibirlo: un `ERROR` en el primer envío) o `unknown`. Algunas respuestas del envío no cuentan
+como rechazo, aunque lleguen en el primero. Unas son `txBadSeq`, `txTooLate` y `txInsufficientFee`:
+es lo que puede recibir una segunda entrega de un sobre que ya entró (un balanceador o un proveedor
+de RPC que repite el POST), porque stellar-core mira el límite de su cola y el `maxTime` del sobre
+antes que la secuencia. La otra es cualquier estado que no sea `ERROR` ni uno de los que conoce el
+SDK. Con ellas se pregunta por el hash, como tras un reenvío. Si el sobre de verdad no entró (la red
+estaba congestionada, o su `maxTime` ya había pasado), la petición acaba en `TX_TIMEOUT` con su hash,
+y el reintento con la misma llave recibe lo que pasó en la cadena: si el sobre caducó sin entrar, la
+operación se hace con otro. Las tareas terminadas se borran del diario cuando vence su plazo, con sus
 sobres; las abiertas y las que esperan revisión no se borran nunca.
 
 ### Cómo se decide qué pasó con un sobre
@@ -113,12 +117,12 @@ anterior dejó tareas abiertas`, con cuántas abortó (`aborted`), el hash del s
   firmó el sobre (reloj de la máquina). Con un reloj más adelantado que eso **y** el relayer caído
   casi tanto como la retención del RPC, podría dar por caducado un sobre que sí se aplicó. Mantén la
   hora de la máquina sincronizada (NTP).
-- **Un rechazo en el primer envío se cree, salvo `txBadSeq`.** Si algo entre el relayer y el nodo
-  repite el POST de un sobre que ya entró, la segunda entrega suele recibir `txBadSeq`, y eso no
-  se toma por rechazo. Pero si llega pasado el `maxTime` del sobre, o con la cola del nodo llena, la
-  red contesta `txTooLate` o `txInsufficientFee`: el relayer lo anota como `rejected`, firma otro
-  sobre y la operación se aplicaría dos veces. Solo pasa con un intermediario que repite el POST, y
-  ningún test lo cubre.
+- **Un rechazo en el primer envío se cree, salvo `txBadSeq`, `txTooLate` y `txInsufficientFee`.**
+  stellar-core da otras respuestas antes de mirar la secuencia, y casi todas dependen solo del
+  sobre. Las que dependen de la configuración de la red (los límites de recursos de Soroban, las
+  claves congeladas) solo engañarían si una actualización de la red la cambiara entre dos entregas
+  del mismo POST: el relayer tomaría por rechazo la respuesta a la segunda, y un reintento con la
+  misma llave firmaría otro sobre.
 - **La base no recuerda de qué red ni de qué cuenta es.** No reutilices un archivo de base en un
   despliegue con otra cuenta admin u otra red.
 - **Protege de la muerte del proceso, no de perder el disco.** Lo confirmado sobrevive a un
