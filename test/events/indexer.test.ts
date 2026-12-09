@@ -39,6 +39,7 @@ import { advance, fakeTime } from "../helpers/relayer.js";
 import { closing, tmpDir } from "../helpers/tmp.js";
 
 type RawEvent = sdkRpc.Api.RawEventResponse;
+type RawPage = sdkRpc.Api.RawGetEventsResponse;
 
 const T0 = Date.UTC(2026, 11, 9, 15, 0, 0);
 const SOURCES = eventSourcesFor({ pool: POOL, treasury: TREASURY });
@@ -682,6 +683,24 @@ describe("cuando el RPC falla o contesta mal", () => {
     expect(log.of("error")[0]).toMatchObject({ fields: { code: "CURSOR_REGRESSED" } });
     expect(store.list(ALL)).toEqual([]);
     expect(store.source(POOL, "payment")).toMatchObject({ cursor: endOfLedger(5_000), lastLedger: 5_000 });
+  });
+
+  it.each<[string, (page: RawPage) => RawPage, string]>([
+    ["sin decir cuál es su último ledger", (page) => ({ ...page, latestLedger: undefined }) as unknown as RawPage, "RANGE_UNKNOWN"],
+    ["con el cursor por delante del último ledger que dice tener", (page) => ({ ...page, cursor: endOfLedger(page.latestLedger + 1) }), "CURSOR_AHEAD"],
+  ])("una respuesta de getEvents %s detiene la fuente: de esa página no se guarda nada", async (_name, tamper, code) => {
+    const { store, rpc, indexer, log } = setup({ rpc: { latest: 5_000, events: [paymentEvent({ ledger: 2_000 })] } });
+    rpc.tamper = (page, request) => (toPool(request) ? tamper(page) : page);
+    const reports = await indexer.tick();
+    expect(report(reports, "payment")).toMatchObject({ outcome: "failed", inserted: 0 });
+    expect(report(reports, "execution").outcome).toBe("caught-up");
+    expect(store.list(ALL)).toEqual([]);
+    expect(store.source(POOL, "payment")).toMatchObject({ cursor: null, lastLedger: null });
+    expect(log.of("error")[0]).toMatchObject({ fields: { kind: "payment", code } });
+
+    // Control: con la respuesta tal como la da el RPC, la misma página entra.
+    rpc.tamper = undefined;
+    expect(report(await indexer.tick(), "payment")).toMatchObject({ outcome: "caught-up", inserted: 1 });
   });
 
   const good = paymentEvent({ ledger: 2_000 });

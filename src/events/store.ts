@@ -9,11 +9,14 @@
  *    antes, no queda nada y la página se vuelve a pedir con el cursor anterior;
  *    si muere después, ya está todo y el cursor apunta a la siguiente. El id del
  *    evento es la llave primaria: un evento que llega repetido no se duplica.
+ *    Tampoco entra dos veces con dos ids: la transacción y la posición de un
+ *    evento son la otra llave única de la tabla.
  *  - **Lo que no cuadra no se acepta en silencio.** Un evento que llega con un
- *    id ya guardado y otro contenido, una página pedida con un cursor que ya no
- *    es el de la fuente (otro proceso la movió) o un cursor que retrocede hacen
- *    fallar el `commit` entero con `EventIndexError`: no se escribe nada y el
- *    cursor no avanza.
+ *    id ya guardado y otro contenido, o con la transacción y la posición de
+ *    otro ya guardado y otro id; una página pedida con un cursor que ya no es
+ *    el de la fuente (otro proceso la movió), o un cursor que retrocede —de un
+ *    ledger a otro o dentro del mismo— hacen fallar el `commit` entero con
+ *    `EventIndexError`: no se escribe nada y el cursor no avanza.
  *  - **Los huecos no se borran.** Son rangos de ledgers en los que el índice
  *    puede no tenerlo todo: los que el RPC ya no conservaba cuando se fueron a
  *    leer (`retention`) y los de un evento que esta versión no supo decodificar
@@ -31,17 +34,22 @@ import type { EventSourceSpec } from "./sources.js";
 export type EventGapReason = "retention" | "undecodable";
 
 export type EventIndexErrorCode =
-  /** Llegó un evento con un id que ya está guardado y con otro contenido. */
+  /**
+   * Llegó un evento con un id que ya está guardado y con otro contenido, o con
+   * la transacción y la posición de otro ya guardado y otro id.
+   */
   | "EVENT_CONFLICT"
   /** La página se pidió con un cursor que ya no es el de la fuente. */
   | "CURSOR_MOVED"
-  /** El cursor nuevo queda por detrás de lo que ya estaba leído. */
+  /** El cursor nuevo queda por detrás de lo que ya estaba leído, o del cursor que ya tenía la fuente. */
   | "CURSOR_REGRESSED"
+  /** El cursor nuevo queda por delante del último ledger que el propio RPC dice tener. */
+  | "CURSOR_AHEAD"
   /** El cursor o el id de un evento no tienen la forma esperada. */
   | "CURSOR_FORMAT"
   /** Un evento llegó sin alguno de sus datos de cabecera (ledger, hora, transacción). */
   | "EVENT_MALFORMED"
-  /** El RPC no dijo qué rango de ledgers conserva. */
+  /** El RPC no dijo qué rango de ledgers conserva (`getHealth`) o cuál es su último ledger (`getEvents`). */
   | "RANGE_UNKNOWN"
   /** La fuente no existe. Es un error de programación. */
   | "SOURCE_UNKNOWN";
@@ -240,6 +248,7 @@ export class EventStore {
   private readonly qAdvance: Statement;
   private readonly qInsertEvent: Statement;
   private readonly qEventById: Statement<EventRow>;
+  private readonly qEventIdAt: Statement<{ id: string }>;
   private readonly qList: Statement<EventRow>;
   private readonly qInsertGap: Statement;
   private readonly qGaps: Statement<GapRow>;
@@ -258,11 +267,15 @@ export class EventStore {
     this.qAdvance = db.prepare(
       "UPDATE event_sources SET cursor = ?3, last_ledger = ?4, updated_at = ?5 WHERE id = ?1 AND cursor IS ?2",
     );
+    /* Sin columna en el ON CONFLICT: vale para las dos llaves únicas de la tabla, el id y
+     * (transacción, posición, fuente). Con cualquiera de las dos la fila no entra, y `commit`
+     * mira con cuál chocó. */
     this.qInsertEvent = db.prepare(
       "INSERT INTO events (id, source_id, ledger, closed_at, tx_hash, event_index, territory_id, payload) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
     );
     this.qEventById = db.prepare<EventRow>(`${SELECT_EVENT}WHERE e.id = ?`);
+    this.qEventIdAt = db.prepare<{ id: string }>("SELECT id FROM events WHERE tx_hash = ? AND event_index = ? AND source_id = ?");
     this.qList = db.prepare<EventRow>(
       `${SELECT_EVENT}WHERE (?1 IS NULL OR s.kind = ?1) AND (?2 IS NULL OR e.territory_id = ?2) ` +
         "AND (?3 IS NULL OR e.id > ?3) AND e.ledger <= ?4 ORDER BY e.id LIMIT ?5",
@@ -328,6 +341,15 @@ export class EventStore {
           `El RPC devolvió para ${source.kind} un cursor en el ledger ${page.lastLedger}, por detrás de lo ya leído (${floor}). No se escribe nada.`,
         );
       }
+      /* Dentro de un ledger también hay un antes y un después, y `last_ledger` no lo ve. Los cursores
+       * tienen ancho fijo: compararlos como texto es compararlos por la cadena (src/events/cursor.ts).
+       * El mismo cursor no es un retroceso: en la punta el RPC lo repite hasta que cierra otro ledger. */
+      if (source.cursor !== null && page.cursor < source.cursor) {
+        throw new EventIndexError(
+          "CURSOR_REGRESSED",
+          `El RPC devolvió para ${source.kind} un cursor (${page.cursor}) anterior al que ya tenía la fuente (${source.cursor}). No se escribe nada.`,
+        );
+      }
 
       const at = this.now();
       let gaps = 0;
@@ -354,7 +376,16 @@ export class EventStore {
           inserted += 1;
           continue;
         }
-        const known = this.qEventById.get([event.id]) as EventRow;
+        const known = this.qEventById.get([event.id]);
+        if (known === undefined) {
+          /* No chocó el id: chocó la otra llave única. Ese lugar de esa transacción ya lo ocupa un evento con otro id. */
+          const other = this.qEventIdAt.get([event.txHash, eventIndex, sourceId]) as { id: string };
+          throw new EventIndexError(
+            "EVENT_CONFLICT",
+            `El evento ${event.id} llega con la transacción y la posición de ${other.id}, que ya está guardado con otro id. ` +
+              "No se escribe nada de esta página: hay que mirar qué está devolviendo el RPC.",
+          );
+        }
         const same =
           known.source_id === sourceId &&
           known.ledger === event.ledger &&

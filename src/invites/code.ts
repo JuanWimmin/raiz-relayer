@@ -6,7 +6,8 @@
  *  - 20 símbolos: 19 de datos (95 bits de un generador criptográfico) y uno de
  *    control (Luhn mod 32). Se muestra en cuatro grupos de cinco.
  *  - Antes de validar se normaliza lo que la persona tecleó: mayúsculas, sin
- *    guiones ni espacios, `I` y `L` pasan a `1`, `O` pasa a `0`.
+ *    guiones ni espacios, `I` y `L` pasan a `1`, `O` pasa a `0`. Solo se acepta
+ *    ASCII: con cualquier otro carácter el código está mal formado.
  *  - Lo que se guarda es `SHA-256("raiz-invite-v1\0" || código normalizado)`.
  *    El código en claro no se guarda en ninguna parte.
  *
@@ -35,6 +36,13 @@ export const INVITE_TYPED_MAX_CHARS = 64;
 const BASE = INVITE_ALPHABET.length;
 const VALUE_OF = new Map<string, number>([...INVITE_ALPHABET].map((symbol, value) => [symbol, value]));
 const NORMALIZED_RE = new RegExp(`^[${INVITE_ALPHABET}]{${INVITE_CODE_LENGTH}}$`);
+/**
+ * Lo único que puede traer lo tecleado: letras y dígitos ASCII, y lo que se
+ * quita al normalizar (`SEPARATORS_RE`).
+ */
+const TYPED_RE = /^[0-9A-Za-z \t\n\r-]*$/;
+/** Lo que se quita al normalizar: el guion y el espacio en blanco ASCII (espacio, tabulador, salto de línea y retorno de carro). */
+const SEPARATORS_RE = /[ \t\n\r-]/g;
 const HASH_DOMAIN = Buffer.from(`${INVITE_FORMAT}\0`, "ascii");
 
 /**
@@ -82,12 +90,19 @@ export function formatInviteCode(normalized: string): string {
  * Lo que la persona tecleó, normalizado; o `undefined` si no tiene la forma de
  * un código o su símbolo de control no cuadra. No consulta nada: un código mal
  * formado se rechaza sin tocar la base.
+ *
+ * Solo ASCII, y se comprueba ANTES de pasar a mayúsculas: `toUpperCase`
+ * convierte letras de otros alfabetos en letras ASCII ("ß" → "SS", "ı" → "I",
+ * "ſ" → "S"), y `\s` cuenta como espacio caracteres que una persona no ve
+ * (U+00A0, U+FEFF, U+2028). Sin esta comprobación, lo tecleado con ellos
+ * acabaría siendo un código válido.
  */
 export function normalizeInviteCode(typed: string): string | undefined {
   if (typed.length > INVITE_TYPED_MAX_CHARS) return undefined;
+  if (!TYPED_RE.test(typed)) return undefined;
   const normalized = typed
     .toUpperCase()
-    .replace(/[\s-]/g, "")
+    .replace(SEPARATORS_RE, "")
     .replace(/[IL]/g, "1")
     .replace(/O/g, "0");
   if (!NORMALIZED_RE.test(normalized)) return undefined;

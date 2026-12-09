@@ -46,6 +46,10 @@ Valen para todo lo que sigue.
 - **El código de invitación es al portador y no prueba control de la dirección.** Quien tenga el
   código lo canjea para la dirección que quiera, y nadie comprueba que esa persona viva en el
   barrio.
+- **Una vez firmado el sobre, el canje no se puede cortar.** Revocar un código, o retirar la llave
+  que lo emitió, detiene el canje que todavía no ha firmado su sobre. El que ya lo firmó sigue su
+  curso: si la red aplica ese sobre, la credencial queda emitida y el código, canjeado
+  ([revocar](operations.md#emitir-consultar-y-revocar)).
 - **La IP se seudonimiza, no se anonimiza.** Mientras existe la sal del día —dos días—, quien
   tenga la base puede deshacer el seudónimo ([lo que esto no es](data-inventory.md#lo-que-esto-no-es)).
 - **El índice de eventos puede tener huecos si el relayer estuvo caído más que la retención del RPC; se reportan.**
@@ -80,15 +84,15 @@ falla.
 | ID | Afirmación | Dónde se prueba |
 |---|---|---|
 | TM-INV-01 | Un código ya canjeado se rechaza y hubo una sola emisión | `test/invites/redeem.test.ts`, `test/invites/store.test.ts` |
-| TM-INV-02 | Un código revocado se rechaza | `test/cli/invites.test.ts`, `test/invites/redeem.test.ts`, `test/invites/store.test.ts`, `test/operator/routes.test.ts` |
+| TM-INV-02 | Un código revocado se rechaza | `test/adversarial/canje.test.ts`, `test/cli/invites.test.ts`, `test/invites/redeem.test.ts`, `test/invites/store.test.ts`, `test/operator/routes.test.ts` |
 | TM-INV-03 | Un código vencido se rechaza | `test/invites/redeem.test.ts` |
-| TM-INV-04 | Un código mal formado se rechaza sin consultar la base | `test/invites/code.test.ts`, `test/invites/redeem.test.ts` |
+| TM-INV-04 | Un código mal formado se rechaza sin buscarlo en la base | `test/adversarial/canje.test.ts`, `test/invites/code.test.ts`, `test/invites/redeem.test.ts` |
 | TM-INV-05 | Un código bien formado pero inexistente se rechaza | `test/invites/redeem.test.ts` |
 | TM-INV-06 | Canjes concurrentes del mismo código: exactamente una emisión | `test/invites/redeem.test.ts`, `test/invites/store.test.ts` |
-| TM-INV-07 | Tras N fallos desde una IP responde 429 con `Retry-After`; los canjes exitosos no gastan ese cupo | `test/invites/redeem.test.ts`, `test/rateLimit.test.ts`, `test/submit.test.ts` |
-| TM-INV-08 | Emisión, revocación, canje, liberación y rechazo de un código existente dejan un evento encadenado; alterar una fila rompe la verificación; la tabla no admite `UPDATE` ni `DELETE` | `test/audit/log.test.ts`, `test/cli/audit.test.ts`, `test/db/migrate.test.ts`, `test/invites/redeem.test.ts`, `test/invites/store.test.ts`, `test/operator/routes.test.ts` |
+| TM-INV-07 | Tras N fallos desde una IP en una ventana de una hora responde 429 con `Retry-After` hasta que la ventana termina o dan las 00:00 UTC; los canjes exitosos no gastan ese cupo | `test/adversarial/operador.test.ts`, `test/invites/redeem.test.ts`, `test/rateLimit.test.ts`, `test/submit.test.ts` |
+| TM-INV-08 | Emisión, revocación, canje, liberación y rechazo de un código existente dejan un evento encadenado; alterar una fila rompe la verificación; la tabla no admite `UPDATE` ni `DELETE` | `test/adversarial/operador.test.ts`, `test/audit/log.test.ts`, `test/cli/audit.test.ts`, `test/db/migrate.test.ts`, `test/invites/redeem.test.ts`, `test/invites/store.test.ts`, `test/operator/routes.test.ts` |
 | TM-INV-09 | Ningún código en texto plano en reposo: base, WAL, respaldo y logs | `test/db/migrate.test.ts`, `test/invites/redeem.test.ts`, `test/invites/store.test.ts` |
-| TM-INV-10 | Los códigos emitidos con una llave retirada se rechazan | `test/invites/redeem.test.ts` |
+| TM-INV-10 | Los códigos emitidos con una llave retirada se rechazan | `test/adversarial/canje.test.ts`, `test/invites/redeem.test.ts` |
 | TM-INV-11 | El endpoint anónimo ya no emite credenciales, con o sin llaves de operador configuradas | `test/invites/redeem.test.ts`, `test/routes.test.ts` |
 | TM-INV-12 | La API de emisión no recibe ni devuelve códigos, solo hashes | `test/cli/invites.test.ts`, `test/cli/invitesHttp.test.ts`, `test/operator/routes.test.ts` |
 
@@ -98,7 +102,7 @@ falla.
 |---|---|---|
 | TM-OP-01 | Sin firma, con firma inválida o con llave desconocida: 401 | `test/cli/invites.test.ts`, `test/operator/auth.test.ts`, `test/operator/routes.test.ts` |
 | TM-OP-02 | Un nonce repetido o un timestamp fuera de ventana se rechazan | `test/maintenance.test.ts`, `test/operator/auth.test.ts`, `test/operator/routes.test.ts` |
-| TM-OP-03 | Una firma válida para otra audiencia, otra ruta u otro cuerpo se rechaza | `test/cli/invitesHttp.test.ts`, `test/operator/auth.test.ts`, `test/operator/routes.test.ts` |
+| TM-OP-03 | Una firma válida para otra audiencia, otra ruta u otro cuerpo se rechaza | `test/adversarial/operador.test.ts`, `test/cli/invitesHttp.test.ts`, `test/operator/auth.test.ts`, `test/operator/routes.test.ts` |
 | TM-OP-04 | Una llave retirada no emite ni revoca, y no puede reactivarse por configuración | `test/operator/auth.test.ts`, `test/operator/keys.test.ts`, `test/operator/routes.test.ts` |
 
 ### Durabilidad
@@ -108,28 +112,28 @@ falla.
 | TM-DUR-01 | Migración: de vacío a la última versión; repetirla no cambia nada; un checksum alterado se detecta; una base de versión anterior migra con sus filas | `test/db/migrate.test.ts` |
 | TM-DUR-02 | Cupos, idempotencia, diario, invitaciones y cursor sobreviven a un reinicio, incluido un `SIGKILL` real del proceso | `test/durability.test.ts`, `test/events/durability.test.ts`, `test/events/indexer.test.ts`, `test/events/store.test.ts`, `test/invites/redeem.test.ts`, `test/journal/requests.test.ts`, `test/journal/sigkill.test.ts`, `test/journal/store.test.ts` |
 | TM-DUR-03 | Matriz de puntos de caída: como mucho una aplicación en cadena por tarea, y el reintento con la misma llave devuelve lo que pasó en la cadena | `test/journal/crashMatrix.test.ts`, `test/journal/requests.test.ts`, `test/journal/sigkill.test.ts`, `test/journal/startup.test.ts`, `test/journal/store.test.ts`, `test/maintenance.test.ts` |
-| TM-DUR-04 | Respaldo y restauración: la instantánea conocida verifica su checksum y deja las filas exactas esperadas | `test/db/backup.test.ts` |
-| TM-DUR-05 | Nunca se construye un segundo envelope mientras el primero pueda aplicarse; "no aplicado" solo se declara con prueba | `test/db/migrate.test.ts`, `test/journal/requests.test.ts`, `test/journal/resolve.test.ts`, `test/journal/startup.test.ts`, `test/journal/store.test.ts`, `test/reads.test.ts`, `test/routes.test.ts`, `test/submit.test.ts` |
+| TM-DUR-04 | Respaldo y restauración: la instantánea conocida verifica su checksum y deja las filas exactas esperadas | `test/adversarial/durabilidad.test.ts`, `test/db/backup.test.ts` |
+| TM-DUR-05 | Nunca se construye un segundo envelope mientras el primero pueda aplicarse; "no aplicado" solo se declara con prueba | `test/adversarial/envio.test.ts`, `test/db/migrate.test.ts`, `test/journal/requests.test.ts`, `test/journal/resolve.test.ts`, `test/journal/startup.test.ts`, `test/journal/store.test.ts`, `test/reads.test.ts`, `test/routes.test.ts`, `test/submit.test.ts` |
 
 ### Cupos
 
 | ID | Afirmación | Dónde se prueba |
 |---|---|---|
-| TM-LIM-01 | El cliente no elige su clave de IP: en modo socket las cabeceras se ignoran; en modo cabecera solo valen desde un proxy confiable | `test/clientIp.test.ts`, `test/clientKey.test.ts` |
+| TM-LIM-01 | El cliente no elige su clave de IP: en modo socket las cabeceras se ignoran; en modo cabecera solo valen desde un proxy confiable | `test/adversarial/privacidad-eventos.test.ts`, `test/clientIp.test.ts`, `test/clientKey.test.ts` |
 
 ### Privacidad
 
 | ID | Afirmación | Dónde se prueba |
 |---|---|---|
-| TM-LOG-01 | Los logs no contienen IP en claro, nombres, coordenadas ni códigos | `test/invites/redeem.test.ts`, `test/privacy.test.ts` |
+| TM-LOG-01 | Los logs no contienen IP en claro, nombres, coordenadas ni códigos | `test/adversarial/privacidad-eventos.test.ts`, `test/invites/redeem.test.ts`, `test/privacy.test.ts` |
 | TM-DB-01 | La base no guarda IP en claro; sales y ventanas vencidas se purgan | `test/maintenance.test.ts` |
 
 ### Índice de eventos
 
 | ID | Afirmación | Dónde se prueba |
 |---|---|---|
-| TM-EVT-01 | Cada evento del índice se guarda una sola vez, también tras un reinicio, un `SIGKILL` o una página repetida | `test/db/migrate.test.ts`, `test/events/durability.test.ts`, `test/events/indexer.test.ts`, `test/events/routes.test.ts`, `test/events/store.test.ts`, `test/maintenance.test.ts` |
-| TM-EVT-02 | Lo que el índice no pudo leer consta como hueco, y la API no presenta como completo un tramo que lo tiene | `test/db/migrate.test.ts`, `test/events/indexer.test.ts`, `test/events/routes.test.ts`, `test/events/store.test.ts`, `test/maintenance.test.ts` |
+| TM-EVT-01 | Cada evento del índice se guarda una sola vez, también tras un reinicio, un `SIGKILL` o una página repetida | `test/adversarial/privacidad-eventos.test.ts`, `test/db/migrate.test.ts`, `test/events/durability.test.ts`, `test/events/indexer.test.ts`, `test/events/routes.test.ts`, `test/events/store.test.ts`, `test/maintenance.test.ts` |
+| TM-EVT-02 | Lo que el índice no pudo leer consta como hueco, y la API no presenta como completo un tramo que lo tiene | `test/adversarial/privacidad-eventos.test.ts`, `test/db/migrate.test.ts`, `test/events/indexer.test.ts`, `test/events/routes.test.ts`, `test/events/store.test.ts`, `test/maintenance.test.ts` |
 | TM-EVT-03 | Los decodificadores solo aceptan la forma exacta de los eventos de v1; lo que no cuadra no se guarda y queda anotado | `test/events/decode.test.ts`, `test/events/indexer.test.ts`, `test/events/routes.test.ts` |
 
 Las tres últimas (`TM-EVT-…`) no vienen del plan del SOW 2: se añadieron con el índice de eventos.
@@ -169,10 +173,13 @@ dinero.
 ### Qué lo acota
 
 - **Cupos del lado del servidor** ([tabla](api.md#límites-y-cupos)):
-  - por IP y minuto: 60, en cualquier ruta (los 404 también cuentan);
+  - por IP y minuto: 60, en cualquier ruta (los 404 también cuentan). Queda fuera lo que el
+    servidor HTTP de Node corta antes de que haya una petición (HTTP mal formado, cabeceras de más
+    de 16 KiB, un `CONNECT`): no cuenta, sale sin el sobre de error y no deja línea de log;
   - por IP y día: faucet 10, registro 10, vault 20. Una sola IP ya no puede agotar el cupo global
     de faucet ni de registro;
-  - por IP y hora: 10 canjes de invitación rechazados;
+  - por IP y hora: 10 canjes de invitación rechazados; la cuenta empieza de cero a las 00:00 UTC
+    ([qué no impide](#qué-no-impide));
   - por dirección: 1 faucet cada 10 min, un soulbound por dirección y para siempre
     (`ALREADY_RESIDENT`, nunca se re-mintea) y un comercio por dirección (`MERCHANT_EXISTS`);
   - globales por día: faucet 50, registro 20, credenciales 20, vault 20. Son el techo de lo que el
@@ -209,7 +216,10 @@ dinero.
   hacer ese preflight. Una web de terceros no puede usar los navegadores de sus visitantes para
   repartir peticiones entre muchas IP. La app nativa no necesita CORS.
 - **Anti doble gasto** en el pipeline: reenviar el mismo envelope siempre es seguro; solo se
-  reconstruye con secuencia nueva si la tx anterior es `NOT_FOUND` y su `maxTime` venció.
+  reconstruye con secuencia nueva si la tx anterior es `NOT_FOUND` y su `maxTime` venció, si se
+  aplicó con fallo o si la red la rechazó en el primer envío. Un `txBadSeq` no cuenta como rechazo
+  (es lo que recibe una segunda entrega de un sobre que ya entró), ni un estado de envío que el SDK
+  no conozca: en los dos casos se pregunta por el hash.
 - **La clave que firma solo está en env** (`RELAYER_ADMIN_SECRET`); al arrancar el proceso
   verifica on-chain que esa clave puede firmar por la cuenta admin (`deployments.admin`) y se niega
   a arrancar si no; los logs no llevan secretos, cabeceras ni cuerpos
@@ -241,12 +251,40 @@ dinero.
   llave activa emite los códigos que quiera, hasta el cupo de credenciales del día. La auditoría lo
   deja escrito; no lo impide. Si la llave se compromete hay que
   [retirarla](operations.md#si-la-llave-del-operador-se-compromete).
+- **Repetir una petición del operador si el reloj del relayer retrocede.** El nonce de una petición
+  aceptada se guarda al menos diez minutos, contados con el reloj del relayer. Con un reloj que
+  solo avanza eso basta: cuando el nonce se borra, el timestamp firmado ya quedó fuera de la
+  ventana de 120 segundos. Pero el relayer no recuerda la hora más alta que ha visto: si, después
+  de borrarse el nonce, su reloj vuelve a menos de dos minutos de la hora firmada —lo que exige
+  retroceder al menos seis minutos (ocho si la petición se firmó con los dos relojes en hora), y
+  más cuanto más tarde llegue la purga, que corre cada hora—, quien haya capturado esa petición
+  entera puede presentarla otra vez, una por cada retroceso. Solo esa, tal cual: no puede cambiarle un byte ni firmar otra. Una revocación
+  de todo (`--all`) o de lo que emitió una llave alcanzaría también lo emitido después; una emisión
+  repetida no emite dos veces; una consulta devuelve metadatos, nunca códigos.
 - **Bloquear los canjes de una red.** Diez canjes rechazados en una hora —códigos inventados, pero
   bien formados— dejan a esa IP, y a todos los que salen por ella, sin poder canjear hasta que pase
-  la hora.
-- **Una auditoría reescrita por quien tiene el archivo.** La cadena detecta una fila alterada o
-  quitada de en medio; quien puede escribir en la base puede recalcularla entera o recortarla por
-  el final, y eso solo se nota contra un [punto de control](operations.md#auditoría) guardado fuera.
+  la hora o den las 00:00 UTC.
+- **Pasar del cupo de canjes rechazados al cruzar la medianoche.** Ese cupo se cuenta por el
+  seudónimo de la IP, que cambia cada día: a las 00:00 UTC la cuenta empieza de cero aunque la hora
+  no haya terminado. En la ventana de una hora que cruza la medianoche una IP puede llegar al doble
+  del cupo —20 rechazos con el valor por defecto—, y como cada ventana es fija y empieza en el
+  primer rechazo, en una hora de reloj que cruce la medianoche caben hasta 29. El `Retry-After` de
+  un `429` puede anunciar más espera de la que queda. Con códigos de 95 bits de azar, eso no acerca a nadie a adivinar uno. Contarlo con
+  algo más estable que el seudónimo del día obligaría a guardar de cada IP un identificador que
+  dura más que su sal, contra TM-DB-01.
+- **Una auditoría reescrita por quien tiene el archivo.** La cadena detecta una fila alterada,
+  quitada de en medio o añadida fuera de ella (con un `id` menor que 1); quien puede escribir en la
+  base puede recalcularla entera o recortarla por el final, y eso solo se nota contra un
+  [punto de control](operations.md#auditoría) guardado fuera.
+- **Dejar sin evento los rechazos de una llave del operador.** Una petición de operador rechazada
+  queda en la auditoría solo si nombra una llave que consta, y hasta 20 por llave y hora, para que
+  desde fuera no se pueda inflar la tabla. Ese tope lo gasta cualquiera que conozca el id de una
+  llave, sin tener su clave: bastan veinte peticiones que la nombren con una firma inventada. Lo
+  que se le rechace a esa llave hasta que termine la hora —también la repetición de una petición
+  capturada— responde `401` y queda en el log con su motivo, pero no en la auditoría. No sirve
+  para emitir ni para revocar, y no toca los eventos que ya están ni los de lo que sí se acepta.
+  De paso, el `audit.count` de `/v1/health` sube con cada rechazo auditado: desde fuera se puede
+  saber si un id de llave consta, aunque el `401` sea siempre el mismo.
 - **Gastar el cupo de vault desde una sola IP.** Su cupo por IP es igual al global por defecto
   (20): una IP puede consumir las operaciones del día y dejar la pantalla Yield sin poder mover
   fondos hasta las 00:00 UTC. No se pierde nada, pero se bloquea.
@@ -263,6 +301,10 @@ dinero.
 - **Un sobre del que nadie puede decir qué pasó.** Si el relayer está caído más tiempo del que el
   RPC y Horizon conservan su historia, la operación queda [en revisión](operations.md#runbook-una-tarea-en-revisión)
   hasta que la cierre una persona.
+- **Un envío repetido por el camino que llega tarde o con la red congestionada.** Si algo entre
+  el relayer y el nodo entrega dos veces el mismo envío, y la segunda entrega de un sobre que ya
+  entró recibe `txTooLate` o `txInsufficientFee` en vez de `txBadSeq`, el relayer lo toma por un
+  rechazo y firma otro sobre ([detalle](operations.md#lo-que-esto-no-hace)).
 - **Relacionar las peticiones de un mismo día.** El seudónimo de una IP es estable durante el día
   UTC: quien lea los logs sabe que dos peticiones vinieron de la misma red, aunque no de cuál. Y
   mientras la sal existe, quien tenga la base puede [deshacer el seudónimo](data-inventory.md#lo-que-esto-no-es).

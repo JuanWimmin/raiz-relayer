@@ -25,6 +25,11 @@
  * ruta y el hash del cuerpo, reusar la firma para otra cosa; el timestamp y el
  * nonce, repetirla.
  *
+ * La firma vale para los bytes del cuerpo que el relayer leyó. Una petición que
+ * trae un cuerpo que no se leyó (un GET con cuerpo: Fastify no lo lee) se
+ * rechaza como cualquier firma que no cubre lo que llega, en vez de darla por
+ * buena contra el cuerpo vacío.
+ *
  * Se verifica en este orden: llave conocida y activa, timestamp a menos de 120
  * segundos, firma válida, nonce no visto. El nonce se guarda solo DESPUÉS de
  * verificar la firma: una petición sin autenticar no puede llenar la tabla.
@@ -132,7 +137,11 @@ export interface OperatorRequest {
   method: string;
   path: string;
   headers: Readonly<Record<string, string | string[] | undefined>>;
-  body: Uint8Array;
+  /**
+   * Los bytes del cuerpo tal como llegaron; vacío si la petición no trae cuerpo.
+   * `null` si trae uno que no se leyó: ninguna firma lo cubre y se rechaza.
+   */
+  body: Uint8Array | null;
 }
 
 export class OperatorAuth {
@@ -179,7 +188,8 @@ export class OperatorAuth {
     const timestamp = Number(timestampText);
     if (Math.abs(Math.floor(now / 1000) - timestamp) > OPERATOR_TIMESTAMP_WINDOW_SECONDS) return fail("stale_timestamp");
 
-    // 3. Firma.
+    // 3. Firma, sobre los bytes que se leyeron. Un cuerpo que llegó y no se leyó no lo cubre ninguna.
+    if (req.body === null) return fail("bad_signature");
     const message = operatorMessage({ audience: this.audience, method: req.method, path: req.path, timestamp: timestampText, nonce, body: req.body });
     let valid = false;
     try {

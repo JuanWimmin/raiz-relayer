@@ -46,7 +46,11 @@ después de que lo maten, a la única pregunta que importa: ¿esta operación se
 | `needs_review` | no se pudo saber si se aplicó | ocupada hasta que una persona la cierre |
 
 Un sobre pasa de `pending` a `success`, `failed`, `expired`, `rejected` (la red no lo aceptó al
-recibirlo) o `unknown`. Las tareas terminadas se borran del diario cuando vence su plazo, con sus
+recibirlo: un `ERROR` en el primer envío) o `unknown`. Dos respuestas del envío no cuentan como
+rechazo, aunque lleguen en el primero: `txBadSeq`, que es lo que recibe una segunda entrega de un
+sobre que ya entró (un balanceador o un proveedor de RPC que repite el POST), y cualquier estado
+que no sea `ERROR` ni uno de los que conoce el SDK. Con ellas se pregunta por el hash, como tras un
+reenvío. Las tareas terminadas se borran del diario cuando vence su plazo, con sus
 sobres; las abiertas y las que esperan revisión no se borran nunca.
 
 ### Cómo se decide qué pasó con un sobre
@@ -57,6 +61,8 @@ prueba**:
 1. La red dice que se aplicó, bien o con fallo: es definitivo.
 2. No lo conoce y el último ledger cerró **antes** del `maxTime` del sobre: todavía puede aplicarse.
    Se reenvía **el mismo sobre** —la red lo aplica como mucho una vez— y se sigue preguntando.
+   La excepción es el sobre de un canje cuya invitación ya no se puede canjear (la revocaron, o se
+   retiró la llave que la emitió): ese no se reenvía, solo se pregunta por él.
 3. No lo conoce, el último ledger cerró **después** de `maxTime` y la historia que conserva ese RPC
    cubre toda la vida del sobre, con una hora de margen: caducó sin aplicarse (`TX_EXPIRED`).
 4. No lo conoce pero su historia no llega tan atrás (el relayer estuvo caído más que la retención
@@ -99,11 +105,20 @@ anterior dejó tareas abiertas`, con cuántas abortó (`aborted`), el hash del s
 - **`jobs settle` confía en quien lo ejecuta.** Deja un evento en la [auditoría](#auditoría)
   (`job.settled`, con la tarea, el hash y lo que se decidió), pero el evento no dice qué persona
   fue: lo escribe quien tenga acceso a la máquina y al archivo de la base.
+- **`jobs settle` solo cierra tareas en `needs_review`**: una tarea que se queda en `in_flight`
+  porque la consulta por su sobre falla siempre no tiene cierre manual, y mientras tanto el relayer
+  no firma ningún sobre más.
 - **La regla 3 supone que el reloj de la máquina no va más de una hora por delante del de la red**
   en el momento de firmar: compara la historia del RPC (reloj de la red) con el momento en que se
   firmó el sobre (reloj de la máquina). Con un reloj más adelantado que eso **y** el relayer caído
   casi tanto como la retención del RPC, podría dar por caducado un sobre que sí se aplicó. Mantén la
   hora de la máquina sincronizada (NTP).
+- **Un rechazo en el primer envío se cree, salvo `txBadSeq`.** Si algo entre el relayer y el nodo
+  repite el POST de un sobre que ya entró, la segunda entrega suele recibir `txBadSeq`, y eso no
+  se toma por rechazo. Pero si llega pasado el `maxTime` del sobre, o con la cola del nodo llena, la
+  red contesta `txTooLate` o `txInsufficientFee`: el relayer lo anota como `rejected`, firma otro
+  sobre y la operación se aplicaría dos veces. Solo pasa con un intermediario que repite el POST, y
+  ningún test lo cubre.
 - **La base no recuerda de qué red ni de qué cuenta es.** No reutilices un archivo de base en un
   despliegue con otra cuenta admin u otra red.
 - **Protege de la muerte del proceso, no de perder el disco.** Lo confirmado sobrevive a un
@@ -195,8 +210,12 @@ node dist/cli.js invites revoke --batch <id del lote>    # o --ids 12,13 · --is
 - **`list`** filtra por `--batch`, `--issuer` y `--status` (`issued`, `reserved`, `redeemed`,
   `revoked`) y pagina con `--limit` (100) y `--after`. De cada invitación dice su estado, su lote,
   cuándo vence y, si se canjeó, la dirección y la transacción.
-- **`revoke`** pide un solo selector. Una invitación con un canje en curso no se puede cortar —el
-  sobre puede estar ya en la red—: queda revocada si ese canje no llega a aplicarse.
+- **`revoke`** pide un solo selector. Con un canje en curso, depende de hasta dónde llegó ese
+  canje. Si todavía no firmó su sobre, se detiene ahí: responde `410 INVITE_REVOKED` y la invitación
+  queda revocada. Una vez firmado el sobre, el canje no se puede cortar —el sobre puede estar ya en
+  la red—: la invitación queda canjeada si se aplica y revocada si no. Lo que el relayer deja de
+  hacer es reenviar ese sobre por su cuenta cuando [recupera](#diario-de-tareas) una tarea que
+  quedó a medias: solo comprueba si se aplicó y, si no, espera a que caduque.
 - Ante un `401`, el CLI compara lo que sí es público —la audiencia que anuncia el relayer y su
   reloj— y dice qué revisar. La firma solo vale con menos de 120 segundos de desfase.
 
@@ -217,7 +236,10 @@ Las invitaciones no se borran nunca.
 1. Crea una llave nueva (`invites keygen`) y cambia `OPERATOR_KEYS`: añade la nueva y deja la vieja
    con `"status": "retired"` (o quítala). Reinicia el relayer.
    Desde ese momento la llave vieja no firma nada y **sus códigos pendientes ya no se canjean**
-   (`410 INVITE_ISSUER_RETIRED`).
+   (`410 INVITE_ISSUER_RETIRED`). Tampoco el que tenía un canje a medias: si ese canje no había
+   firmado nada, el reinicio lo aborta; si dejó un sobre firmado, el relayer ya no lo reenvía, solo
+   comprueba si se aplicó y espera a que caduque. Queda un caso: una vez firmado el sobre, el canje
+   no se puede cortar, y si ese sobre ya había salido a la red antes del reinicio puede aplicarse.
 2. Con la llave nueva, revoca lo que dejó la vieja: `invites revoke --issuer <id de la vieja>`.
 3. Revisa qué se hizo con ella: `invites list --issuer <id de la vieja>` y `audit tail`.
 
@@ -238,7 +260,7 @@ o reemplazo de una fila— y cada fila encadena la anterior:
 |---|---|
 | Alta y retiro de una llave del operador | el id de la llave; en el alta, su clave pública |
 | Emisión de un lote | la llave que firmó, el lote, cuántos códigos, el territorio y el vencimiento |
-| Revocación | la llave que firmó, el selector y qué invitaciones cambió |
+| Revocación | la llave que firmó, el selector y qué invitaciones cambió. Con `--ids`, siempre; con los otros selectores, si esa lista no cabe (más de 2 000 caracteres, ya resumida en rangos), solo cuántas fueron: cada invitación guarda quién la revocó y cuándo |
 | Reserva, canje y liberación de una invitación | la invitación y su tarea; en el canje, la dirección y la transacción |
 | Rechazo de un código que existe (revocado, vencido, ya canjeado…) | la invitación y el motivo; **no** la dirección que lo intentó |
 | Petición de operador rechazada | solo si nombra una llave que consta, y hasta 20 por llave y hora |
@@ -276,7 +298,7 @@ publica `audit.count` y `audit.head`. Guárdalos de vez en cuando en otro sitio.
   credenciales al día: sube `RATE_MINT_DAILY` antes. Los canjes que salen bien no gastan el cupo de
   rechazos por IP, así que muchas personas detrás de la misma red no se bloquean entre sí. Diez
   canjes rechazados en una hora desde esa red —códigos vencidos, revocados o ya usados; un error de
-  tecleo no cuenta— sí la dejan sin poder canjear hasta que pase la hora
+  tecleo no cuenta— sí la dejan sin poder canjear hasta que pase la hora o den las 00:00 UTC
   ([Límites y cupos](api.md#límites-y-cupos)).
 
 ## Índice de eventos
@@ -365,11 +387,12 @@ sigue— y de la página no se escribe nada:
 
 | `code` en el log | Qué pasó |
 |---|---|
-| `EVENT_CONFLICT` | El RPC devolvió un evento con un `id` que ya está guardado, y con otro contenido |
-| `CURSOR_REGRESSED` | El cursor que devolvió queda por detrás de lo que ya estaba leído |
+| `EVENT_CONFLICT` | El RPC devolvió un evento con un `id` que ya está guardado, y con otro contenido; o un evento ya guardado (la misma transacción y la misma posición) con otro `id` |
+| `CURSOR_REGRESSED` | El cursor que devolvió queda por detrás de lo que ya estaba leído, también dentro de un mismo ledger |
+| `CURSOR_AHEAD` | El cursor que devolvió queda por delante del último ledger que esa misma respuesta dice tener |
 | `CURSOR_FORMAT` | Un cursor, el que devolvió el RPC o el guardado, no tiene la forma esperada |
 | `EVENT_MALFORMED` | Un evento llegó sin su `id`, su ledger, su hora o su transacción, o no cuadran entre sí |
-| `RANGE_UNKNOWN` | `getHealth` no dijo qué rango de ledgers conserva el RPC |
+| `RANGE_UNKNOWN` | `getHealth` no dijo qué rango de ledgers conserva el RPC, o `getEvents` no dijo cuál es su último ledger |
 
 El relayer lo vuelve a intentar en cada pasada —si la causa era pasajera, sigue solo— y lo escribe
 en el log con nivel `error`: `índice de eventos: la fuente no avanza hasta que alguien lo revise`.
@@ -386,8 +409,9 @@ indexador contra la red sin tocar la base. Si el RPC cambió de formato, toca ac
 
 - **No trae historia.** Empieza donde el RPC todavía conserva datos. Lo anterior al `startLedger`
   de una fuente no está, y un hueco no se rellena.
-- **Confía en el RPC.** Da por leído un ledger que el RPC dice haber recorrido: si el RPC omitiera
-  un evento, el índice no lo sabría. Lo que sí detecta está en la tabla de arriba. Para comprobar un
+- **Confía en el RPC.** Da por leído un ledger que el RPC dice haber recorrido, si no pasa del
+  último que esa misma respuesta dice tener: si el RPC omitiera un evento, el índice no lo sabría.
+  Lo que sí detecta está en la tabla de arriba. Para comprobar un
   dato, cada evento lleva el `txHash` con el que buscarlo en la cadena.
 - **Solo dos tipos de evento, y de los contratos v1:** `payment` y `execution`. Lo demás que emiten
   los contratos no se indexa. Los eventos de los contratos v2 entran con la 0.5.0.

@@ -407,6 +407,69 @@ describe("settle: insistir hasta saber", () => {
     expect(jobError()).toMatchObject({ code: "TX_EXPIRED", retryable: true });
   });
 
+  it("[reglas 2 y 3] un sobre cuyo reenvío está vetado no se reenvía: solo se pregunta por él y, cuando vence, se declara caducado", async () => {
+    const { resolver, journal, rpc, env, jobId, job, attempt, jobError, logs, sleeps } = setup();
+    const asked: Array<[number, string]> = [];
+    journal.guardResend((a) => {
+      asked.push([a.jobId, a.txHash]);
+      return false;
+    });
+    rpc.gets = [stillValid(), stillValid(), notFound({ latestClose: MAX_TIME + 1, oldestClose: COVERS })];
+    await expect(resolver.settle()).resolves.toEqual({ pending: false });
+
+    // Nada sale a la red: las tres llamadas son consultas por el hash.
+    expect(rpc.sent).toEqual([]);
+    expect(rpc.asked).toEqual([env.hash, env.hash, env.hash]);
+    expect(sleeps).toEqual([3_000, 3_000]);
+    // El veto se pregunta cada vez que tocaría reenviar, con el sobre que quedó pendiente.
+    expect(asked).toEqual([
+      [jobId, env.hash],
+      [jobId, env.hash],
+    ]);
+    // Y se cierra con la misma prueba que cualquier sobre vencido.
+    expect(attempt()).toMatchObject({ state: "expired", txResult: "txTooLate" });
+    expect(job()).toMatchObject({ state: "failed", idempotencyKey: null });
+    expect(jobError()).toMatchObject({ code: "TX_EXPIRED", retryable: true });
+    // Se avisa una vez, no en cada consulta.
+    const warned = logs.lines().filter((l) => String(l["msg"]).startsWith("recuperación: el sobre pendiente no se reenvía"));
+    expect(warned).toMatchObject([{ jobId, txHash: env.hash }]);
+  });
+
+  it("[regla 1] que el reenvío esté vetado no impide asentar lo que diga la red: si el sobre ya había salido y se aplicó, consta como aplicado", async () => {
+    const { resolver, journal, rpc, env, job } = setup();
+    journal.guardResend(() => false);
+    rpc.gets = [stillValid(), success(4_400_030)];
+    await expect(resolver.settle()).resolves.toEqual({ pending: false });
+
+    expect(rpc.sent).toEqual([]);
+    expect(job()?.state).toBe("succeeded");
+    expect(JSON.parse(job()?.result ?? "null")).toMatchObject({ txHash: env.hash, ledger: 4_400_030 });
+  });
+
+  it("[TM-DUR-05] [regla 2] vetado y sin prueba de que venció, el sobre sigue pendiente pasada tras pasada, y nadie firma", async () => {
+    const { resolver, journal, rpc, attempt } = setup();
+    journal.guardResend(() => false);
+    rpc.getDefault = stillValid();
+    await expect(resolver.settle()).resolves.toEqual({ pending: true });
+    await expect(resolver.settle()).resolves.toEqual({ pending: true });
+
+    expect(rpc.sent).toEqual([]);
+    expect(attempt()?.state).toBe("pending");
+    expectSigningBlocked(await rejection(resolver.clearBeforeSigning()));
+  });
+
+  it("[regla 2] el veto se pregunta justo antes de reenviar: si deja de vetarse, el sobre se reenvía, y una vez entregado no se pregunta más", async () => {
+    const { resolver, journal, rpc, env, job } = setup();
+    let calls = 0;
+    journal.guardResend(() => (calls += 1) > 1);
+    rpc.gets = [stillValid(), stillValid(), stillValid(), success()];
+    await expect(resolver.settle()).resolves.toEqual({ pending: false });
+
+    expect(rpc.sent).toEqual([env.envelopeXdr]);
+    expect(calls).toBe(2);
+    expect(job()?.state).toBe("succeeded");
+  });
+
   it("[TM-DUR-05] una hora que no es un número positivo vale lo mismo que ninguna: no prueba que el sobre venciera", async () => {
     for (const bogus of ["0", "-5", "mañana", Number.NaN]) {
       const { resolver, rpc, attempt } = setup();

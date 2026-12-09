@@ -56,7 +56,8 @@ misma pasada vacía el WAL.
 
 **Los respaldos conservan lo que había.** Una instantánea —las de `backup` y las automáticas
 `pre-migrate` y `pre-restore`— guarda todo lo anterior tal como estaba cuando se sacó, y nadie la
-purga. Quien quiera mantener esos plazos tiene que borrar las suyas.
+purga. Lo mismo una base dañada que `restore` apartó (`<base>.damaged-<fecha>`, con su `-wal` y su
+`-shm`). Quien quiera mantener esos plazos tiene que borrar las suyas.
 
 **Lo que no se borra** —invitaciones, auditoría e índice de eventos— es el registro de a quién se
 le emitió una credencial y con qué invitación, y una copia de eventos que ya son públicos. No hay
@@ -114,7 +115,7 @@ falla si en lo escrito aparece la IP, el nombre o una coordenada.
   ya no se puede reconstruir.
 - **Los respaldos conservan lo que había.** Una instantánea (`backup`, y las automáticas
   `pre-migrate` y `pre-restore`) guarda las sales y los seudónimos del momento en que se sacó, y
-  nadie las purga. Quien quiera mantener el plazo de dos días tiene que borrar las suyas.
+  nadie las purga. Lo mismo una base dañada que `restore` apartó (`<base>.damaged-<fecha>`). Quien quiera mantener el plazo de dos días tiene que borrar las suyas.
 - **Con el relayer apagado no se purga nada.** Lo primero que hace al arrancar es ponerse al día.
 - **Borrar no es triturar.** Lo borrado se sobrescribe dentro del archivo de la base; los bloques
   que el sistema de archivos ya había liberado (un WAL truncado, por ejemplo) quedan fuera de su

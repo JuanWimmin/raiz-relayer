@@ -31,7 +31,10 @@ Las únicas rutas con credenciales son las del operador, `/v1/operator/*`: van
 [firmadas](#rutas-del-operador-firmadas) y sin una firma válida responden `401`.
 Todas las rutas —también `GET /v1/live`, `GET /v1/health`, `GET /v1/events`, las del operador y las inexistentes: un
 404 cuenta— están bajo el limitador por IP y minuto, y cada `POST` de la app tiene además sus
-[cupos](#límites-y-cupos).
+[cupos](#límites-y-cupos). Queda fuera lo que no llega a ser una petición: lo que el servidor HTTP
+de Node corta por no ser HTTP válido (línea de petición o cabeceras mal formadas, más de 16 KiB de
+cabeceras, HTTP/1.1 sin `Host`, un `CONNECT`) y lo que llega mientras el proceso se cierra. Eso no
+cuenta en el cupo, sale sin el sobre de error y sin línea de log, y la conexión se cierra.
 
 **Idempotencia (opcional, durable):** header `idempotency-key` (≤ 64 chars). Cada operación que
 pasa la validación y los preflights queda registrada como una tarea en la base de datos
@@ -276,11 +279,22 @@ el relayer no la guarda ni la sirve ([qué guarda](operations.md#qué-guarda)).
 
 **Para leerlo todo y seguir al día:** pedir sin `after`; mientras `nextAfter` no sea `null`, repetir
 con `after=<nextAfter>`; y más tarde, para ver lo nuevo, repetir con `after` igual al `id` del
-último evento recibido. Así no se pierde ni se repite ninguno, porque solo se sirven eventos de
-ledgers hasta `throughLedger`, que es hasta donde están leídas **todas** las fuentes de la consulta.
-Lo que una fuente ya tenga de ledgers posteriores no sale hasta que las demás lleguen ahí, de modo
-que nunca aparece más tarde un evento con un `id` anterior a uno ya servido. `throughLedger` es
-`null` —y `events` viene vacío— mientras alguna fuente no haya leído nada.
+último evento recibido. Solo se sirven eventos de ledgers hasta `throughLedger`, que es hasta donde
+están leídas **todas** las fuentes de la consulta: lo que una fuente ya tenga de ledgers posteriores
+no sale hasta que las demás lleguen ahí. Así, **mientras las fuentes activas de la consulta sean
+las mismas**, no se pierde ni se repite ninguno: nunca aparece más tarde un evento con un `id` anterior
+a uno ya servido. `throughLedger` es `null` —y `events` viene vacío— mientras alguna fuente no haya
+leído nada.
+
+**Si cambian las fuentes activas, eso deja de valer.** Pasa cuando el relayer arranca con otro
+archivo de despliegue (otros contratos), y también cuando vuelve a uno anterior. La fuente que
+entra empieza en su `startLedger`, en general una semana atrás; la que vuelve retoma la lectura
+donde la dejó. En los dos casos sus eventos de esos ledgers entran con `id` anteriores a los ya
+servidos. Quien siga con `after` no los recibe nunca, y la respuesta no lo marca como hueco. Se nota
+con lo que ya trae cada respuesta: si cambia el conjunto de fuentes con `active: true` en `sources`
+—aparece una (`kind` y `contractId`) que no estaba, o una que estaba con `active: false` pasa a
+`true`—, hay que volver a leer desde el principio, sin `after`; lo que ya se tenía llega otra vez
+con el mismo `id`.
 
 **¿Está todo?** `sources` dice desde qué ledger responde cada fuente (`startLedger`) y hasta cuál
 lleva leído (`lastLedger`). De antes de `startLedger` el índice no tiene nada, y no dice tenerlo.
@@ -386,9 +400,11 @@ Lo normal es no llamarlas a mano: las usa [`raiz-relayer invites`](operations.md
 - **La consulta devuelve metadatos**: nunca un código, que el relayer no tiene, ni su hash.
   `counts` cuenta todo lo que cumple el filtro de lote y de llave, no solo la página; `expired`,
   cuántas de las `issued` ya vencieron.
-- **Revocar** afecta a lo que no esté canjeado. `inFlight` son las que tenían un canje en curso:
-  quedan revocadas si ese canje no llega a aplicarse. `unchanged` (solo con `ids`) son las que no
-  cambiaron: no existen, ya estaban canjeadas o ya estaban revocadas.
+- **Revocar** afecta a lo que no esté canjeado. `inFlight` son las que tenían un canje en curso.
+  Si ese canje todavía no firmó su sobre, se detiene y responde `410 INVITE_REVOKED`. Una vez
+  firmado el sobre, el canje no se puede cortar: la invitación queda canjeada si el sobre se aplica
+  y revocada si no. `unchanged` (solo con `ids`) son las que no cambiaron: no existen, ya estaban
+  canjeadas o ya estaban revocadas.
 - Las fechas de estas rutas van en **segundos Unix**.
 
 **La firma.** Cada petición lleva cuatro cabeceras:
@@ -498,7 +514,9 @@ Aclaraciones:
   del código —no existe, revocado, vencido, de una llave retirada, ya canjeado o en uso por otra
   dirección—. No cuentan un código mal formado (un error de tecleo: `400`), `ALREADY_RESIDENT` (el
   problema es la dirección), un fallo de la red ni un cupo. Agotado el límite, esa IP recibe `429`
-  también con códigos buenos, hasta una hora después de su primer rechazo.
+  también con códigos buenos, hasta una hora después de su primer rechazo o hasta las 00:00 UTC, lo
+  que llegue antes: la cuenta va por el seudónimo del día de la IP y a esa hora empieza de cero,
+  aunque el `Retry-After` haya anunciado más ([qué no impide](threat-model.md#qué-no-impide)).
 - **Vault:** por defecto el cupo por IP (20) es igual al global (20), así que ahí una sola IP sí
   puede gastar el cupo del día. Baja `VAULT_PER_IP_DAILY` si quieres el mismo reparto que en los
   demás.
@@ -514,7 +532,9 @@ Aclaraciones:
   no quema cupo: un `400` y los errores de preflight (`ACCOUNT_NOT_FOUND`, `NO_TRUSTLINE`,
   `TRUSTLINE_DEAUTHORIZED` y `FAUCET_EMPTY` en el faucet; `MERCHANT_EXISTS` en el registro;
   `ALREADY_RESIDENT` y `BARRIO_ADMIN_NOT_SET` en el canje). Un código rechazado tampoco gasta el
-  cupo de credenciales; lo que gasta es uno de los rechazos por hora de esa IP. Lo que solo aparece
+  cupo de credenciales; lo que gasta es uno de los rechazos por hora de esa IP. La excepción es el
+  canje que se detiene porque revocaron su código mientras esperaba turno: gasta las dos cosas,
+  porque ya había consumido su unidad del cupo de credenciales al aceptarse. Lo que solo aparece
   al simular la transacción —ya dentro del envío— **sí** consume cupo: `BARRIO_NOT_FOUND`, los
   `CONTRACT_ERROR` del vault; y también un `TX_TIMEOUT` (la tx puede aplicarse después y no debe
   poder repetirse gratis).

@@ -6,7 +6,8 @@
  * Release en borrador.
  *
  *   node scripts/release-assets.mjs --dir <carpeta> --tag v0.4.0 --commit <sha> \
- *     --image ghcr.io/<dueño>/raiz-relayer@sha256:<digest> [--compose compose.yaml] [--notes <salida.md>]
+ *     --image ghcr.io/<dueño>/raiz-relayer@sha256:<digest> [--claims docs/threat-model.claims.json] \
+ *     [--compose compose.yaml] [--notes <salida.md>]
  *
  * En `--dir` tienen que estar ya, traídos de los jobs anteriores:
  *   claims-report.json  el informe de afirmaciones (scripts/claims-report.mjs)
@@ -14,11 +15,16 @@
  *   sbom.spdx.json      el SBOM de la imagen
  *   image-digest.txt    la imagen, con su digest
  *   e1-redeem.json      la evidencia del canje real (scripts/deploy/redeem.ts)
- * Copia ahí `compose.yaml` y escribe `SHA256SUMS`.
+ * Copia ahí `compose.yaml` y escribe `SHA256SUMS`. `--claims` y `--compose` son
+ * los del árbol del tag: el workflow corre en su checkout. El repositorio es el de
+ * GITHUB_REPOSITORY, que pone GitHub Actions (fuera de él, hay que darlo).
  *
  * No da por buenos unos adjuntos que no hablen de lo mismo: el informe tiene
- * que estar en verde y ser de ese commit y de ese JUnit, y el canje, haberse
- * hecho con esa imagen. Si algo no cuadra sale con 1 y no escribe nada.
+ * que estar en verde y ser de ese commit, de ese JUnit y del modelo de amenazas
+ * del tag; en el JUnit no puede fallar ningún test ni haber ninguno saltado (en la
+ * pasada de una versión no se salta nada: lo que se salta a propósito lo hace en
+ * Windows o sin bash); la imagen tiene que ser la de este repositorio, y el canje,
+ * haberse hecho con ella. Si algo no cuadra sale con 1 y no escribe nada.
  *
  * Sin dependencias: corre con Node, sin `npm ci`.
  */
@@ -26,6 +32,7 @@ import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { parseJunit } from "./claims-report.mjs";
 
 /** Los adjuntos, en el orden en que se listan. `SHA256SUMS` va aparte: es el que los suma. */
 export const ASSETS = /** @type {const} */ (["claims-report.json", "junit.xml", "sbom.spdx.json", "image-digest.txt", "compose.yaml", "e1-redeem.json"]);
@@ -37,10 +44,33 @@ const IMAGE = /^(ghcr\.io\/[a-z0-9._/-]+)@(sha256:[0-9a-f]{64})$/;
 const EXPLORER = "https://stellar.expert/explorer/testnet/tx/";
 /** Lo primero que dicen las notas: el límite de la versión, con las mismas palabras que en la documentación. */
 export const BANNER = "Solo testnet, sin auditoría de seguridad, no apto para dinero real.";
+/** El archivo de afirmaciones del que tiene que salir el informe, en el árbol del tag. */
+const CLAIMS_FILE = "docs/threat-model.claims.json";
 
-/** @typedef {{ dir: string, tag: string, commit: string, image: string, compose: string, notes: string | null, repository: string | null, run: string | null }} Options */
+/**
+ * @typedef {{
+ *   dir: string, tag: string, commit: string, image: string, claims: string, compose: string, notes: string | null,
+ *   repository: string | null, run: string | null, githubRepository: string | null,
+ * }} Options
+ */
 
 const sha256 = (/** @type {Buffer} */ content) => createHash("sha256").update(content).digest("hex");
+const withoutBom = (/** @type {string} */ text) => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+
+/**
+ * Los tests del JUnit que fallan y los que están saltados.
+ * @param {Buffer} content
+ */
+function junitOutcome(content) {
+  const junit = parseJunit(withoutBom(content.toString("utf8")));
+  return {
+    junit,
+    failed: junit.cases.filter((test) => test.status === "failed"),
+    skipped: junit.cases.filter((test) => test.status === "skipped"),
+  };
+}
+/** Los nombres de unos tests, los tres primeros. */
+const testNames = (/** @type {{ name: string }[]} */ tests) => tests.slice(0, 3).map((test) => test.name).join(" · ") + (tests.length > 3 ? " · …" : "");
 
 /**
  * @param {unknown} value
@@ -64,7 +94,9 @@ function json(content) {
 /**
  * Comprueba los adjuntos. Devuelve lo que no cuadra; vacío si todo está bien.
  * @param {Record<string, Buffer | undefined>} files Cada adjunto por su nombre; `undefined` si falta.
- * @param {{ tag: string, commit: string, image: string }} expected
+ * @param {{ tag: string, commit: string, image: string, githubRepository: string | null, claimsFile: Buffer | undefined }} expected
+ *   `githubRepository` es `<dueño>/<repositorio>`, el de GITHUB_REPOSITORY; `claimsFile`, el archivo de
+ *   afirmaciones del árbol del tag (docs/threat-model.claims.json).
  * @returns {string[]}
  */
 export function checkAssets(files, expected) {
@@ -75,11 +107,18 @@ export function checkAssets(files, expected) {
   if (tag === null) problems.push(`El tag ${expected.tag} no tiene la forma vX.Y.Z ni vX.Y.Z-rc.N`);
   if (image === null) problems.push(`La imagen tiene que venir con su digest (ghcr.io/…@sha256:…): ${expected.image}`);
   if (!/^[0-9a-f]{40}$/.test(expected.commit)) problems.push(`El commit no es un SHA completo: ${expected.commit}`);
+  if (!expected.githubRepository) {
+    problems.push("No se sabe de qué repositorio es la versión (GITHUB_REPOSITORY): sin eso no se puede comprobar que la imagen es la suya");
+  } else if (image !== null && image[1] !== `ghcr.io/${expected.githubRepository.toLowerCase()}`) {
+    // El nombre que le pone el workflow `release`: GHCR solo admite minúsculas.
+    problems.push(`La imagen no es la de este repositorio (ghcr.io/${expected.githubRepository.toLowerCase()}): ${expected.image}`);
+  }
+  if (expected.claimsFile === undefined || expected.claimsFile.length === 0) problems.push(`Falta el archivo de afirmaciones del tag (${CLAIMS_FILE}), o está vacío`);
   for (const name of ASSETS) {
     const content = files[name];
     if (content === undefined || content.length === 0) problems.push(`Falta ${name}, o está vacío`);
   }
-  if (problems.length > 0 || tag === null || image === null) return problems;
+  if (problems.length > 0 || tag === null || image === null || expected.claimsFile === undefined) return problems;
   const version = tag[1];
   const digest = image[2];
 
@@ -88,7 +127,9 @@ export function checkAssets(files, expected) {
     problems.push("claims-report.json no es un objeto JSON");
   } else {
     const totals = isRecord(claims.totals) ? claims.totals : {};
-    const sources = isRecord(claims.sources) && isRecord(claims.sources.junit) ? claims.sources.junit : {};
+    const sources = isRecord(claims.sources) ? claims.sources : {};
+    const junitSource = isRecord(sources.junit) ? sources.junit : {};
+    const claimsSource = isRecord(sources.claims) ? sources.claims : {};
     if (claims.ok !== true) problems.push("El informe de afirmaciones no está en verde");
     if (!Array.isArray(claims.problems) || claims.problems.length > 0) problems.push("El informe de afirmaciones trae problemas");
     if (typeof totals.claims !== "number" || totals.claims < 1 || totals.claims !== totals.claimsPassed) {
@@ -96,7 +137,27 @@ export function checkAssets(files, expected) {
     }
     if (claims.commit !== expected.commit) problems.push(`El informe de afirmaciones es de otro commit: ${String(claims.commit)}`);
     if (claims.version !== version) problems.push(`El informe de afirmaciones es de otra versión: ${String(claims.version)}`);
-    if (sources.sha256 !== sha256(/** @type {Buffer} */ (files["junit.xml"]))) problems.push("El JUnit adjunto no es el del informe de afirmaciones");
+    if (junitSource.sha256 !== sha256(/** @type {Buffer} */ (files["junit.xml"]))) problems.push("El JUnit adjunto no es el del informe de afirmaciones");
+    // Un informe hecho con otra lista de afirmaciones (una sola, o la de otra versión) saldría en verde igual.
+    if (claimsSource.sha256 !== sha256(expected.claimsFile)) problems.push(`El informe de afirmaciones no es del modelo de amenazas de este tag (${CLAIMS_FILE})`);
+  }
+
+  // El informe solo mira los tests que citan una afirmación; aquí cuentan todos.
+  try {
+    const { junit, failed, skipped } = junitOutcome(/** @type {Buffer} */ (files["junit.xml"]));
+    if (junit.cases.length === 0 || junit.declared === null || junit.declared.tests !== junit.cases.length) {
+      problems.push("El JUnit no dice cuántos tests trae, o no trae todos los que dice");
+    }
+    if (failed.length > 0) {
+      problems.push(`En el JUnit ${failed.length === 1 ? "hay un test que falla" : `hay ${failed.length} tests que fallan`}: ${testNames(failed)}`);
+    } else if ((junit.declared?.failures ?? 0) > 0 || (junit.declared?.errors ?? 0) > 0) {
+      problems.push("El JUnit dice que hay tests que fallan o que dan error");
+    }
+    if (skipped.length > 0) {
+      problems.push(`En el JUnit ${skipped.length === 1 ? "hay un test saltado" : `hay ${skipped.length} tests saltados`}, y en la pasada de una versión no se salta ninguno: ${testNames(skipped)}`);
+    }
+  } catch (e) {
+    problems.push(`junit.xml no se puede leer: ${e instanceof Error ? e.message : String(e)}`);
   }
 
   const redeem = json(/** @type {Buffer} */ (files["e1-redeem.json"]));
@@ -134,7 +195,8 @@ export function checksums(files) {
 }
 
 /**
- * Las notas del Release.
+ * Las notas del Release. Solo de unos adjuntos que ya pasaron `checkAssets`: de
+ * un JUnit con tests que fallan o saltados no hay notas (lanza un error).
  * @param {Record<string, Buffer | undefined>} files
  * @param {{ tag: string, image: string, repository: string | null, run: string | null }} context
  * @returns {string}
@@ -143,6 +205,8 @@ export function releaseNotes(files, context) {
   const claims = json(/** @type {Buffer} */ (files["claims-report.json"])) ?? {};
   const redeem = json(/** @type {Buffer} */ (files["e1-redeem.json"])) ?? {};
   const totals = isRecord(claims.totals) ? claims.totals : {};
+  const { junit, failed, skipped } = junitOutcome(/** @type {Buffer} */ (files["junit.xml"]));
+  if (failed.length > 0 || skipped.length > 0) throw new Error("release-assets: no hay notas para un JUnit con tests que fallan o saltados");
   const at = (/** @type {string} */ path) => (context.repository === null ? `\`${path}\`` : `[\`${path}\`](${context.repository}/blob/${context.tag}/${path})`);
   const slug = context.repository === null ? "<dueño>/raiz-relayer" : context.repository.replace(/^https?:\/\/[^/]+\//, "");
   const lines = [
@@ -157,8 +221,9 @@ export function releaseNotes(files, context) {
     `Los pasos, con su explicación, están en ${at("docs/build.md")}.`,
     "",
     "```bash",
-    "# La firma del tag, sin GitHub: con git y la lista de llaves del repositorio",
-    `git fetch origin main && git fetch origin "+refs/tags/${context.tag}:refs/tags/${context.tag}"`,
+    "# La firma del tag, sin GitHub: con git y la lista de llaves de la rama principal.",
+    "# Desde una copia de la rama principal, no después de `git checkout` del tag.",
+    `git fetch origin "+refs/heads/main:refs/remotes/origin/main" "+refs/tags/${context.tag}:refs/tags/${context.tag}"`,
     `bash scripts/verify-tag.sh ${context.tag}`,
     "# De dónde salió la imagen",
     `gh attestation verify oci://${context.image} --repo ${slug}`,
@@ -171,7 +236,7 @@ export function releaseNotes(files, context) {
     "| Archivo | Qué es |",
     "|---|---|",
     `| \`claims-report.json\` | Cada afirmación del modelo de amenazas (${at("docs/threat-model.md")}) con los tests que la respaldan: ${String(totals.claimsPassed)} de ${String(totals.claims)} |`,
-    `| \`junit.xml\` | El reporte de tests del que sale ese informe: ${String(totals.tests)} tests; ${String(totals.passed)} pasan, ${String(totals.failed)} fallan y ${String(totals.skipped)} están saltados |`,
+    `| \`junit.xml\` | El reporte de tests del que sale ese informe: los ${junit.cases.length} tests pasan, y ninguno está saltado |`,
     "| `sbom.spdx.json` | El SBOM de la imagen, el mismo que va con ella en el registro |",
     "| `image-digest.txt` | La imagen, con su digest |",
     "| `compose.yaml` | El despliegue de referencia de esta versión |",
@@ -193,7 +258,7 @@ function parseArgs(argv, env) {
   for (let i = 0; i < argv.length; i += 2) {
     const flag = argv[i] ?? "";
     const value = argv[i + 1];
-    if (!["--dir", "--tag", "--commit", "--image", "--compose", "--notes"].includes(flag)) throw new Error(`Opción desconocida: ${flag}`);
+    if (!["--dir", "--tag", "--commit", "--image", "--claims", "--compose", "--notes"].includes(flag)) throw new Error(`Opción desconocida: ${flag}`);
     if (value === undefined || value.startsWith("--")) throw new Error(`A ${flag} le falta su valor`);
     given[flag.slice(2)] = value;
   }
@@ -206,10 +271,12 @@ function parseArgs(argv, env) {
     tag: /** @type {string} */ (given.tag),
     commit: /** @type {string} */ (given.commit),
     image: /** @type {string} */ (given.image),
+    claims: given.claims ?? CLAIMS_FILE,
     compose: given.compose ?? "compose.yaml",
     notes: given.notes ?? null,
     repository,
     run: repository !== null && env.GITHUB_RUN_ID ? `${repository}/actions/runs/${env.GITHUB_RUN_ID}` : null,
+    githubRepository: env.GITHUB_REPOSITORY || null,
   };
 }
 
@@ -224,6 +291,8 @@ export function main(argv, env, log = (line) => void console.log(line)) {
   let options;
   /** @type {Record<string, Buffer | undefined>} */
   const files = {};
+  /** @type {Buffer | undefined} */
+  let claimsFile;
   try {
     options = parseArgs(argv, env);
     if (!existsSync(options.dir) || !statSync(options.dir).isDirectory()) throw new Error(`No existe la carpeta ${options.dir}`);
@@ -231,12 +300,13 @@ export function main(argv, env, log = (line) => void console.log(line)) {
       const path = name === "compose.yaml" ? resolve(options.compose) : join(options.dir, name);
       files[name] = existsSync(path) ? readFileSync(path) : undefined;
     }
+    claimsFile = existsSync(options.claims) ? readFileSync(options.claims) : undefined;
   } catch (e) {
     log(`release-assets: ${e instanceof Error ? e.message : String(e)}`);
     return 2;
   }
 
-  const problems = checkAssets(files, options);
+  const problems = checkAssets(files, { tag: options.tag, commit: options.commit, image: options.image, githubRepository: options.githubRepository, claimsFile });
   if (problems.length > 0) {
     for (const problem of problems) log(`release-assets: ${problem}`);
     return 1;

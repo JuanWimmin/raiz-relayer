@@ -191,3 +191,93 @@ describe("[TM-INV-08] alterar una fila rompe la verificación", () => {
     expect(audit.head().count).toBe(1_203);
   });
 });
+
+describe("[TM-INV-08] una fila que no está en la cadena rompe la verificación", () => {
+  const OUTSIDE = "está fuera de la cadena, que empieza en el evento 1";
+  /** 2^60: un entero que SQLite guarda y que no cabe en un número de JavaScript. */
+  const HUGE = "1152921504606846976";
+
+  function chain(n: number) {
+    const ctx = setup();
+    for (let i = 1; i <= n; i += 1) {
+      ctx.audit.append({ kind: "invite.reserved", actor: "client", subject: `invite:${i}`, detail: { jobId: i } });
+      ctx.clock.advance(1_000);
+    }
+    return ctx;
+  }
+
+  /**
+   * Un INSERT corriente, de los que la tabla admite sin quitar ningún trigger,
+   * con el id que se quiera. `prevHash` es SQL: por defecto, 32 bytes a cero.
+   */
+  function plant(db: ReturnType<typeof freshDatabase>, id: string, at = "1", prevHash = "zeroblob(32)"): void {
+    db.exec(
+      `INSERT INTO audit_events (id, at, kind, actor, detail, prev_hash, hash) VALUES (${id}, ${at}, 'invites.revoked', 'operator:op-1', '{}', ${prevHash}, zeroblob(32))`,
+    );
+  }
+
+  it("un id 0 o negativo: la cadena cuadra entera y aun así la tabla no está íntegra, con punto de control o sin él", () => {
+    const { db, audit } = chain(5);
+    const checkpoint = audit.head();
+    expect(audit.verify(checkpoint)).toMatchObject({ ok: true, count: 5 });
+
+    plant(db, "0");
+    // Ni la cuenta ni la cabeza cambian: el punto de control que se publica no lo delata.
+    expect(audit.head()).toEqual(checkpoint);
+    const one = { ok: false, verified: 5, brokenAt: 0, reason: `${OUTSIDE} (1 fila con id menor que 1)` };
+    expect(audit.verify()).toEqual(one);
+    expect(audit.verify(checkpoint)).toEqual(one);
+
+    // Con varias dice cuántas son y nombra la primera.
+    plant(db, "-7");
+    expect(audit.verify()).toEqual({ ok: false, verified: 5, brokenAt: -7, reason: `${OUTSIDE} (2 filas con id menor que 1)` });
+    // También el id más bajo que SQLite guarda, que no cabe en un número: se nombra exacto, como `bigint`.
+    plant(db, "-9223372036854775808");
+    expect(audit.verify()).toEqual({ ok: false, verified: 5, brokenAt: -(2n ** 63n), reason: `${OUTSIDE} (3 filas con id menor que 1)` });
+    // El evento siguiente se encadena como siempre, y la tabla sigue sin estar íntegra.
+    expect(audit.append({ kind: "invite.rejected", actor: "client", subject: "invite:1" }).id).toBe(6);
+    expect(audit.verify()).toMatchObject({ ok: false, verified: 6, brokenAt: -(2n ** 63n) });
+  });
+
+  it("una tabla que solo tiene filas fuera de la cadena no es una auditoría sin eventos", () => {
+    const { db, audit } = setup();
+    expect(audit.verify()).toEqual({ ok: true, count: 0, head: null });
+    plant(db, "-4");
+    expect(audit.verify()).toEqual({ ok: false, verified: 0, brokenAt: -4, reason: `${OUTSIDE} (1 fila con id menor que 1)` });
+  });
+
+  it("una cadena rota se dice antes que una fila fuera de ella", () => {
+    const { db, audit } = chain(5);
+    plant(db, "0");
+    dropTriggers(db);
+    db.exec("DELETE FROM audit_events WHERE id = 2");
+    expect(audit.verify()).toEqual({ ok: false, verified: 1, brokenAt: 3, reason: "después del evento 1 viene el 3: falta al menos una fila" });
+  });
+
+  it("un salto al final, también a un id que no cabe en un número", () => {
+    const jump = chain(5);
+    plant(jump.db, "7");
+    expect(jump.audit.verify()).toEqual({ ok: false, verified: 5, brokenAt: 7, reason: "después del evento 5 viene el 7: falta al menos una fila" });
+
+    // Leerlo como número haría lanzar a `node:sqlite`; aquí se nombra, exacto.
+    const far = chain(5);
+    plant(far.db, HUGE);
+    expect(far.audit.verify()).toEqual({
+      ok: false,
+      verified: 5,
+      brokenAt: 2n ** 60n,
+      reason: `después del evento 5 viene el ${HUGE}: falta al menos una fila`,
+    });
+  });
+
+  it("una fila encadenada con una fecha que no cabe en un número no se da por buena ni corta la verificación", () => {
+    const { db, audit } = chain(5);
+    plant(db, "6", HUGE, "(SELECT hash FROM audit_events WHERE id = 5)");
+    expect(audit.verify()).toEqual({
+      ok: false,
+      verified: 5,
+      brokenAt: 6,
+      reason: `su fecha (${HUGE}) no es una que el relayer pueda haber escrito`,
+    });
+  });
+});

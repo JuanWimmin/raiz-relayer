@@ -106,7 +106,7 @@ debe sondear esa misma ruta y no `/v1/health`, que responde `503` cuando cae la 
 
 | Qué | Dónde se monta | Qué hay |
 |---|---|---|
-| `raiz-relayer-data`, volumen con nombre | `/data` | La base (`relayer.db`, con `relayer.db-wal` y `relayer.db-shm`), las instantáneas automáticas (`relayer.db.pre-migrate-v…`, `relayer.db.pre-restore-…`, cada una con su `.sha256`) y los respaldos que se escriban ahí |
+| `raiz-relayer-data`, volumen con nombre | `/data` | La base (`relayer.db`, con `relayer.db-wal` y `relayer.db-shm`), las instantáneas automáticas (`relayer.db.pre-migrate-v…`, `relayer.db.pre-restore-…`, cada una con su `.sha256`), las bases dañadas que `restore` apartó (`relayer.db.damaged-…`, con su `-wal` y su `-shm`) y los respaldos que se escriban ahí |
 | `tmpfs` | `/tmp` | En memoria. Se pierde al parar |
 | la imagen | `/` | Solo lectura |
 
@@ -251,7 +251,9 @@ solo archivo, `src/db/open.ts`.
 ### Migraciones
 
 El esquema cambia solo con migraciones numeradas (`src/db/migrations/`), hacia adelante. Cada una
-corre en su propia transacción y deja su SHA-256 en la tabla `schema_migrations`.
+corre en su propia transacción y deja su SHA-256 en la tabla `schema_migrations`. Ese checksum
+cubre el texto de la migración, no el esquema que resulta: un índice o una tabla que alguien quite o
+cambie a mano en la base no lo detectan ni el arranque ni `restore`.
 
 **El servidor no migra por su cuenta.** Al arrancar compara versión y checksums:
 
@@ -264,7 +266,12 @@ corre en su propia transacción y deja su SHA-256 en la tabla `schema_migrations
 
 Antes de migrar una base que ya tenía un esquema anterior se guarda una instantánea al lado,
 `<base>.pre-migrate-v<versión>-<fecha>`, con su `.sha256`. Si esa instantánea no se puede escribir,
-no se migra. Las instantáneas no se borran solas.
+no se migra. Las instantáneas no se borran solas. Una migración que falla también deja la suya al
+lado de la base, con ese nombre y su `.sha256`. Si solo faltaba una migración, la base queda como
+estaba. Si faltaban varias, las anteriores a la que falló quedan aplicadas, porque cada una va en
+su propia transacción, y esa instantánea es la única vuelta atrás: no la borres hasta que la
+migración termine. Cada intento fallido deja otra copia entera, así que con `MIGRATE_ON_START=true` y una plataforma
+que reinicia sola se acumulan.
 
 ### Comandos
 
@@ -295,7 +302,14 @@ operador, hablan con un relayer por HTTP y no abren ninguna base. Están en
   checksum, la integridad de SQLite y que el archivo es del relayer; si es de una versión anterior
   del esquema, la migra. Solo entonces sustituye la base, y **se niega si otra conexión la tiene
   abierta**: hay que detener el relayer antes. Si la base que había tenía datos, queda guardada en
-  `<base>.pre-restore-<fecha>`. Si algo falla, la base queda como estaba.
+  `<base>.pre-restore-<fecha>`. Si está dañada (SQLite no la puede abrir o no la puede copiar
+  entera) y su cabecera dice que es del relayer, no hay copia que sacar: se aparta, con su `-wal` y
+  su `-shm`, a `<base>.damaged-<fecha>`, la salida dice dónde quedó y la restauración sigue. No se
+  borra nada. Un archivo dañado cuya cabecera no dice que sea del relayer no se toca: apártalo tú.
+  Tampoco uno vacío (0 bytes) con un `-wal` que tiene datos, porque SQLite borraría ese `-wal` al
+  abrirlo. Si algo falla, la base queda como estaba (si estaba dañada y ya se había apartado, el
+  error dice dónde quedó; si falló al apartar el archivo principal cuando SQLite ya había borrado
+  el `-wal`, dice dónde quedó la copia de ese `-wal`).
 
 - **`jobs list`** muestra las tareas del [diario](operations.md#diario-de-tareas), las más recientes primero
   (`--state <estado>`, `--limit <n>` —50 por defecto—, `--json`). De cada una, su estado, el código
@@ -307,7 +321,8 @@ operador, hablan con un relayer por HTTP y no abren ninguna base. Están en
   encendido. Si la tarea es el canje de una invitación, la invitación se cierra con ella, y la
   decisión queda en la auditoría (`job.settled`); todo en una transacción.
 - **`audit verify`** recorre la cadena de [auditoría](operations.md#auditoría) y sale con 1 en la primera fila
-  alterada o que falte. Con `--checkpoint <n>:<hash>` la compara además con un punto de control
+  alterada o que falte, y también si la tabla tiene alguna fila que no está en la cadena. Con
+  `--checkpoint <n>:<hash>` la compara además con un punto de control
   guardado fuera (el `audit.count` y el `audit.head` que publicó `/v1/health` en algún momento):
   es lo que detecta una cadena recortada por el final o reescrita entera. Al terminar muestra el
   punto de control de ese momento. Solo lectura.
@@ -359,7 +374,8 @@ el volumen y no recibe el `.env`.
 
 `restore` comprueba el checksum y la integridad antes de tocar nada, migra la instantánea si es de
 un esquema anterior, y guarda la base que había en `/data/relayer.db.pre-restore-<fecha>`, con su
-`.sha256`. Cuando compruebes que todo está en su sitio, borra del volumen lo que ya no haga falta:
+`.sha256` (si estaba dañada, la aparta en `/data/relayer.db.damaged-<fecha>`). Cuando compruebes
+que todo está en su sitio, borra del volumen lo que ya no haga falta:
 la copia del respaldo y, más adelante, esa base anterior
 (`docker compose exec -T relayer rm /data/<archivo>`).
 

@@ -80,6 +80,18 @@ function tamper(file: string, trigger: string, sql: string): void {
   }
 }
 
+/** Planta una fila con ese id: un INSERT corriente, de los que la tabla admite sin quitar ningún trigger. */
+function plant(file: string, id: number | bigint): void {
+  const db = openDatabase(file);
+  try {
+    db.prepare(
+      "INSERT INTO audit_events (id, at, kind, actor, detail, prev_hash, hash) VALUES (?, ?, 'invites.revoked', ?, '{}', zeroblob(32), zeroblob(32))",
+    ).run([id, T0 - 30 * DAY, `operator:${KEY_ID}`]);
+  } finally {
+    db.close();
+  }
+}
+
 describe("raiz-relayer audit verify", () => {
   it("[TM-INV-08] con la cadena íntegra sale con 0 y da el punto de control para guardar fuera", () => {
     const { file, env } = database(threeEvents);
@@ -166,6 +178,65 @@ describe("raiz-relayer audit verify", () => {
       out: [],
       err: [
         "Error: la auditoría NO cuadra con el punto de control: el evento 3 no tiene el hash del punto de control: la cadena fue reescrita.",
+        "  Eventos que sí cuadran, desde el primero: 3.",
+      ],
+    });
+  });
+
+  it("[TM-INV-08] una fila plantada fuera de la cadena rompe la verificación: sale con 1 y dice cuál, con punto de control o sin él", () => {
+    const { file, env } = database(threeEvents);
+    const saved = onDisk(file, (state) => state.audit.head());
+    plant(file, 0);
+    // Lo que publica /v1/health no cambia: la fila está antes del primer evento.
+    expect(onDisk(file, (state) => state.audit.head())).toEqual(saved);
+
+    const outside = {
+      code: 1,
+      out: [],
+      err: [
+        "Error: la auditoría NO cuadra. Evento #0: está fuera de la cadena, que empieza en el evento 1 (1 fila con id menor que 1).",
+        "  Eventos que sí cuadran, desde el primero: 3.",
+      ],
+    };
+    expect(cli(["audit", "verify"], env)).toEqual(outside);
+    expect(cli(["audit", "verify", "--checkpoint", `${saved.count}:${saved.head}`], env)).toEqual(outside);
+    // `audit tail` la muestra como una fila más: quien dice si la tabla está íntegra es `audit verify`.
+    expect(cli(["audit", "tail"], env).out.map((line) => line.slice(0, 2))).toEqual(["#0", "#1", "#2", "#3"]);
+
+    // Una tabla que solo tiene filas así no es «una auditoría sin eventos».
+    const only = database(() => undefined);
+    plant(only.file, -4);
+    plant(only.file, -9);
+    expect(cli(["audit", "verify"], only.env)).toEqual({
+      code: 1,
+      out: [],
+      err: [
+        "Error: la auditoría NO cuadra. Evento #-9: está fuera de la cadena, que empieza en el evento 1 (2 filas con id menor que 1).",
+        "  Eventos que sí cuadran, desde el primero: 0.",
+      ],
+    });
+  });
+
+  it("[TM-INV-08] una fila plantada después de la cadena, con un salto, rompe la verificación: dice su id exacto aunque no quepa en un número", () => {
+    const jump = database(threeEvents);
+    plant(jump.file, 5);
+    expect(cli(["audit", "verify"], jump.env)).toEqual({
+      code: 1,
+      out: [],
+      err: [
+        "Error: la auditoría NO cuadra. Evento #5: después del evento 3 viene el 5: falta al menos una fila.",
+        "  Eventos que sí cuadran, desde el primero: 3.",
+      ],
+    });
+
+    // 2^60: SQLite lo guarda y un número de JavaScript no lo representa exacto.
+    const far = database(threeEvents);
+    plant(far.file, 2n ** 60n);
+    expect(cli(["audit", "verify"], far.env)).toEqual({
+      code: 1,
+      out: [],
+      err: [
+        "Error: la auditoría NO cuadra. Evento #1152921504606846976: después del evento 3 viene el 1152921504606846976: falta al menos una fila.",
         "  Eventos que sí cuadran, desde el primero: 3.",
       ],
     });

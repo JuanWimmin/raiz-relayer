@@ -27,10 +27,20 @@
  * `issued`; si no se pudo saber (`needs_review`), sigue reservada hasta que
  * quien opera cierre la tarea.
  *
- * Revocar una invitación reservada no detiene un canje que ya puede estar
- * firmado y en la red. La deja marcada: queda `revoked` si ese canje no llega a
- * aplicarse, y `redeemed` si se aplica. Mientras tanto ninguna otra dirección
- * puede tomarla.
+ * Revocar una invitación reservada la deja marcada (`revoked_at`), y lo que
+ * pasa después depende de hasta dónde llegó su canje. Si todavía no registró
+ * ningún sobre firmado, se detiene ahí: la ruta pregunta `haltReason` justo
+ * antes de la escritura anticipada, el canje responde INVITE_REVOKED y la
+ * invitación queda `revoked`. Una vez firmado el sobre, el canje no se puede
+ * cortar —el sobre puede estar ya en la red—: queda `redeemed` si se aplica y
+ * `revoked` si no. Mientras tanto ninguna otra dirección puede tomarla.
+ *
+ * Lo mismo si lo que pasa con el canje en curso es que se retira la llave que
+ * emitió la invitación, con una diferencia: si el canje no se aplica, la
+ * invitación no queda `revoked` sino `issued`, y se rechaza por su llave
+ * (INVITE_ISSUER_RETIRED). En los dos casos la recuperación deja de reenviar
+ * por su cuenta el sobre de ese canje (`Journal.guardResend`): solo comprueba
+ * si se aplicó, y cuando caduca cierra la tarea.
  */
 import { randomBytes } from "node:crypto";
 import type { AuditLog } from "../audit/log.js";
@@ -55,7 +65,11 @@ export const INVITE_MAX_LIFETIME_MS = 90 * 86_400_000;
 export const INVITE_CLOCK_TOLERANCE_MS = 120_000;
 /** Invitaciones por página al listar, como mucho. */
 export const INVITE_LIST_MAX = 500;
-/** Más allá de este largo, la lista de ids no se copia al evento de auditoría. */
+/**
+ * Más allá de este largo, la lista de ids no se copia al evento de auditoría.
+ * No vale para una revocación por `ids` de hasta `INVITE_BATCH_MAX` (lo más que
+ * la API admite en una llamada): esa lista se copia siempre, y son unos pocos KB.
+ */
 const AUDIT_IDS_MAX_CHARS = 2_000;
 
 export type InviteStatus = "issued" | "reserved" | "redeemed" | "revoked";
@@ -462,6 +476,25 @@ export class InviteStore {
   }
 
   /**
+   * Por qué el canje que corre esa tarea ya no debe seguir: revocaron su
+   * invitación con el canje en curso, o se retiró la llave que la emitió.
+   * `undefined` si puede seguir, y también si esa tarea no tiene ninguna
+   * invitación reservada (no es un canje, o ya se cerró).
+   *
+   * Lo preguntan los dos sitios donde un canje todavía se puede detener: la
+   * ruta, justo antes de registrar un sobre recién firmado, y la recuperación,
+   * antes de volver a enviar uno que quedó sin resultado. El vencimiento no
+   * cuenta aquí: la invitación se reservó a tiempo.
+   */
+  haltReason(jobId: number): InviteRejected | undefined {
+    const row = this.qReservedByJob.get([jobId]);
+    if (row === undefined) return undefined;
+    if (row.revoked_at !== null) return new InviteRejected("INVITE_REVOKED", row.id);
+    if (row.issuer_status !== "active") return new InviteRejected("INVITE_ISSUER_RETIRED", row.id);
+    return undefined;
+  }
+
+  /**
    * Deja constancia de un canje rechazado. Si el código existe, un evento de
    * auditoría (sin la dirección que lo intentó); si no, solo se cuenta.
    */
@@ -549,6 +582,8 @@ export class InviteStore {
       }
 
       const touched = compactIds([...result.revoked, ...result.inFlight]);
+      // Quien revoca por `ids` nombra como mucho INVITE_BATCH_MAX por llamada: el evento dice siempre cuáles cambiaron.
+      const listed = (how === "ids" && ids.length <= INVITE_BATCH_MAX) || touched.length <= AUDIT_IDS_MAX_CHARS;
       this.audit.append({
         kind: "invites.revoked",
         actor: `operator:${by.keyId}`,
@@ -560,7 +595,7 @@ export class InviteStore {
           revoked: result.revoked.length,
           inFlight: result.inFlight.length,
           // Qué invitaciones, en rangos. Si la lista no cabe, queda en cada fila (`revoked_at`, `revoked_by`).
-          ids: touched.length <= AUDIT_IDS_MAX_CHARS ? touched : null,
+          ids: listed ? touched : null,
         },
       });
       return result;

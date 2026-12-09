@@ -627,9 +627,9 @@ describe("submitTransaction", () => {
     expect(rpc.getAccountCalls).toBe(1);
   });
 
-  it("(5) send ERROR txBadSeq sin hash aceptado → rebuild una vez (getAccount ×2) → éxito", async () => {
+  it("(5) send ERROR txInsufficientFee en el primer envío → rebuild una vez (getAccount ×2) → éxito", async () => {
     const rpc = new FakeRpc();
-    rpc.sendQueue = [sendError(txResult(xdr.TransactionResultResult.txBadSeq())), sendPending()];
+    rpc.sendQueue = [sendError(txResult(xdr.TransactionResultResult.txInsufficientFee())), sendPending()];
     rpc.getQueue = [getSuccess(4_365_440)];
 
     const result = await submitTransaction(deps(rpc), sorobanSpec(config.contracts.governance));
@@ -643,16 +643,16 @@ describe("submitTransaction", () => {
     expect(hashOfXdr(rpc.sentXdrs[1] ?? "")).toBe(result.txHash);
   });
 
-  it("(5b) un segundo txBadSeq tras el rebuild → TX_FAILED con txResult (máx. 1 rebuild)", async () => {
+  it("(5b) un segundo txInsufficientFee tras el rebuild → TX_FAILED con txResult (máx. 1 rebuild)", async () => {
     const rpc = new FakeRpc();
     rpc.sendQueue = [
-      sendError(txResult(xdr.TransactionResultResult.txBadSeq())),
-      sendError(txResult(xdr.TransactionResultResult.txBadSeq())),
+      sendError(txResult(xdr.TransactionResultResult.txInsufficientFee())),
+      sendError(txResult(xdr.TransactionResultResult.txInsufficientFee())),
     ];
 
     const e = await relayerError(submitTransaction(deps(rpc), sorobanSpec(config.contracts.governance)));
     expect(e.code).toBe("TX_FAILED");
-    expect(e.details).toMatchObject({ txResult: "txBadSeq", rebuilds: 1 });
+    expect(e.details).toMatchObject({ txResult: "txInsufficientFee", rebuilds: 1 });
     expect(rpc.getAccountCalls).toBe(2);
     expect(rpc.sentXdrs).toHaveLength(2);
   });
@@ -727,7 +727,7 @@ describe("submitTransaction", () => {
 
   it("(6d) rebuild necesario sin presupuesto para getAccount+simulate+send → TX_TIMEOUT sin segunda getAccount", async () => {
     const rpc = new FakeRpc();
-    rpc.sendQueue = [sendError(txResult(xdr.TransactionResultResult.txBadSeq())), sendPending()];
+    rpc.sendQueue = [sendError(txResult(xdr.TransactionResultResult.txInsufficientFee())), sendPending()];
     rpc.getQueue = [getSuccess()];
     const clock = fakeClock();
     // Tres llamadas de 12 s: al recibir el ERROR quedan 34 s, menos que los
@@ -738,7 +738,7 @@ describe("submitTransaction", () => {
     const e = await relayerError(submitTransaction(deps(rpc, clock), sorobanSpec(config.contracts.governance)));
 
     expect(e.code).toBe("TX_TIMEOUT");
-    expect(e.details).toMatchObject({ txHash: null, txResult: "txBadSeq" });
+    expect(e.details).toMatchObject({ txHash: null, txResult: "txInsufficientFee" });
     expect(rpc.getAccountCalls).toBe(1);
     expect(rpc.simulated).toHaveLength(1);
     expect(rpc.sentXdrs).toHaveLength(1);
@@ -953,15 +953,83 @@ describe("submitTransaction — txBadSeq tras un reenvío no reconstruye", () =>
     expect(result.txHash).toBe(hashOfXdr(rpc.sentXdrs[0]!));
   });
 
-  it("(10) ERROR txBadSeq en el PRIMER send sí reconstruye (la red nunca aceptó el envelope)", async () => {
+  it("(10) ERROR txBadSeq en el PRIMER send tampoco reconstruye: el mismo POST pudo llegar dos veces y aquel primero entrar → poll del hash → SUCCESS", async () => {
+    // Un balanceador que reintenta, o un proveedor de RPC con failover, entrega
+    // dos veces el mismo POST: la primera entrega entró y se aplicó, y el relayer
+    // solo ve la respuesta de la segunda, txBadSeq. Reconstruir = doble gasto.
     const rpc = new FakeRpc();
-    rpc.sendQueue = [sendError(txResult(xdr.TransactionResultResult.txBadSeq())), sendPending()];
+    rpc.sendQueue = [sendError(txResult(xdr.TransactionResultResult.txBadSeq()))];
     rpc.getQueue = [getSuccess(4_365_441)];
     const result = await submitTransaction(deps(rpc), sorobanSpec(config.contracts.governance));
 
     expect(result.ledger).toBe(4_365_441);
-    expect(rpc.getAccountCalls).toBe(2); // exactamente un rebuild
+    expect(rpc.getAccountCalls).toBe(1); // ni un rebuild
+    expect(rpc.sentXdrs).toHaveLength(1);
+    expect(result.txHash).toBe(hashOfXdr(rpc.sentXdrs[0] ?? ""));
+  });
+
+  it("(10b) ERROR txBadSeq en el PRIMER send de un sobre que no entró: se pregunta hasta que caduca y solo entonces se reconstruye", async () => {
+    const rpc = new FakeRpc();
+    rpc.sendQueue = [sendError(txResult(xdr.TransactionResultResult.txBadSeq())), sendPending()];
+    const farFuture = Math.floor(Date.now() / 1000) + 3_600;
+    rpc.getQueue = [getNotFound(1), getNotFound(farFuture), getSuccess(4_365_442)];
+    const clock = fakeClock();
+
+    const result = await submitTransaction(deps(rpc, clock), sorobanSpec(config.contracts.governance));
+
+    expect(result.ledger).toBe(4_365_442);
+    expect(rpc.getAccountCalls).toBe(2);
+    expect(rpc.sentXdrs).toHaveLength(2);
     expect(rpc.sentXdrs[0]).not.toBe(rpc.sentXdrs[1]);
+    expect(hashOfXdr(rpc.sentXdrs[1] ?? "")).toBe(result.txHash);
+    // Dos consultas por el primer sobre antes de firmar el segundo.
+    expect(clock.sleeps.slice(0, 2)).toEqual([3_000, 3_000]);
+  });
+
+  it("(10c) ERROR txBadSeq en el PRIMER send y el hash no aparece ni caduca antes del deadline → TX_TIMEOUT con ESE hash: puede aplicarse todavía", async () => {
+    const rpc = new FakeRpc();
+    rpc.sendQueue = [sendError(txResult(xdr.TransactionResultResult.txBadSeq()))];
+    rpc.getDefault = getNotFound(1);
+
+    const e = await relayerError(submitTransaction(deps(rpc), sorobanSpec(config.contracts.governance)));
+
+    expect(e.code).toBe("TX_TIMEOUT");
+    expect(e.details?.txHash).toBe(hashOfXdr(rpc.sentXdrs[0] ?? ""));
+    expect(rpc.getAccountCalls).toBe(1);
+    expect(rpc.sentXdrs).toHaveLength(1);
+  });
+});
+
+describe("submitTransaction — un estado de envío que el SDK no conoce no es un rechazo", () => {
+  /** Lo que manda un RPC más nuevo que el SDK, o un intermediario fuera de la especificación: el SDK no valida `status`. */
+  const sendOdd = (status: string): SendRes => ({ ...sendPending(), status }) as unknown as SendRes;
+
+  it("(11) estado desconocido → poll del hash → SUCCESS, sin TX_FAILED ni rebuild", async () => {
+    const rpc = new FakeRpc();
+    rpc.sendQueue = [sendOdd("QUEUED")];
+    rpc.getQueue = [getSuccess(4_365_443)];
+
+    const result = await submitTransaction(deps(rpc), sorobanSpec(config.contracts.governance));
+
+    expect(result.ledger).toBe(4_365_443);
+    expect(result.txHash).toBe(hashOfXdr(rpc.sentXdrs[0] ?? ""));
+    expect(rpc.getAccountCalls).toBe(1);
+    expect(rpc.sentXdrs).toHaveLength(1);
+  });
+
+  it("(11b) estado desconocido y el hash no aparece → TX_TIMEOUT con ese hash, sin firmar otro sobre", async () => {
+    for (const status of ["QUEUED", "", "error"]) {
+      const rpc = new FakeRpc();
+      rpc.sendQueue = [sendOdd(status)];
+      rpc.getDefault = getNotFound(1);
+
+      const e = await relayerError(submitTransaction(deps(rpc), sorobanSpec(config.contracts.governance)));
+
+      expect(e.code, status).toBe("TX_TIMEOUT");
+      expect(e.details?.txHash, status).toBe(hashOfXdr(rpc.sentXdrs[0] ?? ""));
+      expect(rpc.getAccountCalls, status).toBe(1);
+      expect(rpc.sentXdrs, status).toHaveLength(1);
+    }
   });
 });
 
@@ -1048,7 +1116,7 @@ describe("submitTransaction — diario de intentos", () => {
 
   it("[TM-DUR-05] `rejected` solo si el PRIMER envío devuelve ERROR; el sobre reconstruido se avisa antes de salir, como el primero", async () => {
     const rpc = new FakeRpc();
-    rpc.sendQueue = [sendError(txResult(xdr.TransactionResultResult.txBadSeq())), sendPending()];
+    rpc.sendQueue = [sendError(txResult(xdr.TransactionResultResult.txInsufficientFee())), sendPending()];
     rpc.getQueue = [getSuccess(4_365_441)];
     const { journal, events } = recordingJournal(rpc);
 
@@ -1057,7 +1125,7 @@ describe("submitTransaction — diario de intentos", () => {
     expect(kinds(events)).toEqual(["signed", "settled:rejected", "signed", "settled:success"]);
     const [first, rejected, second, done] = events;
     if (first?.type !== "signed" || second?.type !== "signed") throw new Error("se esperaban dos sobres");
-    expect(rejected).toEqual({ type: "settled", hash: first.hash, state: "rejected", txResult: "txBadSeq" });
+    expect(rejected).toEqual({ type: "settled", hash: first.hash, state: "rejected", txResult: "txInsufficientFee" });
     // El segundo sobre es otro, y también se anotó antes de enviarse.
     expect(second.hash).not.toBe(first.hash);
     expect(second.sentBefore).toBe(1);
@@ -1082,6 +1150,38 @@ describe("submitTransaction — diario de intentos", () => {
     const e = await relayerError(submitTransaction(journaled(rpc2, unknown.journal), sorobanSpec(config.contracts.governance)));
     expect(e).toMatchObject({ code: "TX_FAILED", details: { stage: "send", txResult: "txInternalError" } });
     expect(kinds(unknown.events)).toEqual(["signed"]);
+  });
+
+  it("[TM-DUR-05] un txBadSeq en el PRIMER envío no asienta `rejected`: puede ser la segunda entrega del mismo POST, con el sobre ya aplicado; se asienta lo que diga la red", async () => {
+    const rpc = new FakeRpc();
+    rpc.sendQueue = [sendError(txResult(xdr.TransactionResultResult.txBadSeq()))];
+    rpc.getQueue = [getSuccess(4_365_444)];
+    const { journal, events } = recordingJournal(rpc);
+
+    const result = await submitTransaction(journaled(rpc, journal), sorobanSpec(config.contracts.governance));
+
+    expect(kinds(events)).toEqual(["signed", "settled:success"]);
+    expect(events[1]).toMatchObject({ hash: events[0]?.hash, ledger: 4_365_444 });
+    expect(result.txHash).toBe(events[0]?.hash);
+  });
+
+  it("[TM-DUR-05] un estado de envío que el SDK no conoce no asienta nada hasta que la red diga qué pasó con el sobre", async () => {
+    const odd = (): SendRes => ({ ...sendPending(), status: "QUEUED" }) as unknown as SendRes;
+    const rpc = new FakeRpc();
+    rpc.sendQueue = [odd()];
+    rpc.getQueue = [getSuccess(4_365_445)];
+    const applied = recordingJournal(rpc);
+    await submitTransaction(journaled(rpc, applied.journal), sorobanSpec(config.contracts.governance));
+    expect(kinds(applied.events)).toEqual(["signed", "settled:success"]);
+
+    // Y si no aparece: TX_TIMEOUT con su hash, y el sobre sigue pendiente.
+    const rpc2 = new FakeRpc();
+    rpc2.sendQueue = [odd()];
+    rpc2.getDefault = getNotFound(1);
+    const flying = recordingJournal(rpc2);
+    const e = await relayerError(submitTransaction(journaled(rpc2, flying.journal), sorobanSpec(config.contracts.governance)));
+    expect(e).toMatchObject({ code: "TX_TIMEOUT", details: { txHash: flying.events[0]?.hash } });
+    expect(kinds(flying.events)).toEqual(["signed"]);
   });
 
   it("[TM-DUR-05] si se acaba el tiempo con el sobre en vuelo, o el RPC no deja enviarlo, no se asienta nada: sigue pendiente", async () => {
