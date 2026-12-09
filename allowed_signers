@@ -8,5 +8,5 @@
 #   <quién, sin espacios> namespaces="git" ssh-ed25519 AAAA…
 #
 # Solo claves PÚBLICAS. Mientras no haya ninguna, ningún tag pasa la comprobación
-# y no se publica ninguna versión. Cómo se crea la llave y cómo se comprueba un
-# tag: docs/build.md.
+# y no se publica ninguna versión. Cómo se crea la llave, cómo se retira (se borra
+# su línea: `valid-before` no la retira) y cómo se comprueba un tag: docs/build.md.

@@ -8,8 +8,10 @@
 # la imagen. El detalle está en scripts/deploy/redeem.ts.
 #
 # Cuándo corre:
-#  - A mano (Actions → testnet-e2e → Run workflow). Con una imagen publicada
-#    (`ghcr.io/…@sha256:…`) prueba esa; sin ella, construye la de la rama.
+#  - A mano (Actions → testnet-e2e → Run workflow). Con una imagen publicada por
+#    este repositorio (`ghcr.io/<dueño>/<repositorio>@sha256:…`, en minúsculas)
+#    prueba esa; ninguna otra, porque corre con el firmante real. Sin ella,
+#    construye la de la rama.
 #  - Al etiquetar: lo llama `release` con la imagen recién publicada.
 #
 # Necesita el entorno `testnet` de este repositorio, con el secreto
@@ -30,7 +32,7 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: "Imagen publicada, con su digest (ghcr.io/…@sha256:…). Vacío: se construye la de esta rama."
+        description: "Imagen publicada por este repositorio, con su digest (ghcr.io/<dueño>/<repositorio>@sha256:…, en minúsculas). Vacío: se construye la de esta rama."
         required: false
         default: ""
         type: string
@@ -93,8 +95,13 @@ jobs:
           IMAGE: ${{ inputs.image }}
         run: |
           set -euo pipefail
-          if ! printf '%s' "$IMAGE" | grep -Eq '^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'; then
-            echo "::error::La imagen tiene que venir con su digest: ghcr.io/<dueño>/<nombre>@sha256:<64 hex>"
+          # La imagen corre con la clave del firmante real: solo vale la de este
+          # repositorio, con el nombre que le pone `release` (en minúsculas), y por
+          # su digest. Se compara la cadena entera, no línea a línea.
+          name="ghcr.io/${GITHUB_REPOSITORY,,}"
+          digest="${IMAGE#"$name@"}"
+          if [ "$IMAGE" != "$name@$digest" ] || ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::La imagen tiene que ser la de este repositorio, por su digest: $name@sha256:<64 hex>"
             exit 1
           fi
           docker pull "$IMAGE"

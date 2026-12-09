@@ -1,7 +1,11 @@
-# syntax=docker/dockerfile:1
 # ──────────────────────────────────────────────────────────────────────────────
 # raiz-relayer — imagen de producción (Docker Compose, Fly.io o cualquier runtime
 # de contenedores).
+#
+# Sin directiva `# syntax=`: no hace falta ningún frontend de BuildKit traído por
+# tag (que podría cambiar sin que cambie este archivo). Todo lo de aquí es
+# sintaxis clásica; si algún día hace falta (RUN --mount, heredocs, COPY --link),
+# la directiva va fijada por digest.
 #
 # Dos etapas: `build` compila TypeScript con las devDependencies; `runtime` solo
 # lleva las dependencias de producción, dist/ y config/.

@@ -5,11 +5,19 @@
  * No sustituye al workflow `compose-boot`, que mira el contenedor que corre.
  * Esto falla antes, en `npm test` y sin Docker, si alguien quita una
  * restricción de un archivo o añade una acción sin fijar.
+ *
+ * Los pasos de los workflows que deciden si una versión sigue adelante (el
+ * commit del tag, el borrador del Release, la imagen que se lanza con el
+ * firmante real) además se corren con bash, con `gh` y `docker` cambiados por
+ * funciones que apuntan lo que se les pide.
  */
-import { readFileSync, readdirSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { BOOT_BACKUP_FILE } from "../../scripts/deploy/boot.js";
 import { ASSETS, CHECKSUMS } from "../../scripts/release-assets.mjs";
+import { bash } from "../helpers/bash.js";
+import { tmpDir } from "../helpers/tmp.js";
 
 const read = (path: string): string => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8").replace(/\r\n/g, "\n");
 /** Las líneas que hacen algo: sin comentarios ni líneas vacías. */
@@ -39,14 +47,107 @@ function jobsOf(text: string): Record<string, string[]> {
   }
   return jobs;
 }
-/** Los permisos que pide un job; vacío si se queda con los del workflow. */
+/** La clave `permissions`, en cualquier sangría, y lo que lleve detrás en la misma línea. */
+const PERMISSIONS = /^(\s*)["']?permissions["']?\s*:(.*)$/;
+/**
+ * Los permisos que pide un job, uno por línea; vacío si se queda con los del
+ * workflow. Si no van en bloque (`write-all`, un mapa en la misma línea…), lo que
+ * lleven en la línea.
+ */
 function permissionsOf(job: string[]): string[] {
-  const at = job.indexOf("    permissions:");
+  const at = job.findIndex((line) => PERMISSIONS.exec(line)?.[1] === "    ");
   if (at === -1) return [];
+  const inline = (PERMISSIONS.exec(job[at] as string)?.[2] ?? "").trim();
+  if (inline !== "") return [inline];
   const end = job.findIndex((line, i) => i > at && !/^ {6}\S/.test(line));
   return job.slice(at + 1, end === -1 ? undefined : end).map((line) => line.trim());
 }
 const perJob = <T>(jobs: Record<string, string[]>, of: (job: string[]) => T): Record<string, T> => Object.fromEntries(Object.entries(jobs).map(([name, job]) => [name, of(job)]));
+/** Una clave de YAML en una línea, con o sin guion de lista delante y con o sin comillas. */
+const key = (name: string): RegExp => new RegExp(`^\\s*(- )?["']?${name}["']?\\s*:`);
+
+/** Un paso de un job, tal cual está escrito (con sus comentarios). */
+interface Step {
+  /** Su `name:`; si no tiene, la acción de su `uses:` (sin versión), y si tampoco, su `run:`. */
+  name: string;
+  /** La acción de su `uses:`, sin versión. */
+  uses: string | null;
+  lines: string[];
+}
+/** Los pasos de un job, en su orden. */
+function stepsOf(text: string, job: string): Step[] {
+  const lines = text.split("\n");
+  const start = lines.indexOf(`  ${job}:`, lines.indexOf("jobs:"));
+  if (start === -1) throw new Error(`No está el job ${job}`);
+  const end = lines.findIndex((line, i) => i > start && /^ {0,2}[^\s#]/.test(line));
+  const steps: Step[] = [];
+  for (const line of lines.slice(start + 1, end === -1 ? undefined : end)) {
+    if (line.startsWith("      - ")) steps.push({ name: "", uses: null, lines: [] });
+    steps.at(-1)?.lines.push(line);
+  }
+  const value = (step: Step, name: string): string | null => {
+    const pattern = new RegExp(`^ {6}(?:- | {2})${name}:\\s*(.*)$`);
+    const found = step.lines.map((line) => pattern.exec(line)?.[1]).find((match) => match !== undefined);
+    return found === undefined ? null : found.replace(/\s+#.*$/, "").trim();
+  };
+  for (const step of steps) {
+    step.uses = value(step, "uses")?.replace(/@.*$/, "") ?? null;
+    step.name = value(step, "name") ?? step.uses ?? value(step, "run") ?? "";
+  }
+  return steps;
+}
+/** Cómo se lista un paso: su nombre y, si es otra cosa, la acción que usa. */
+const label = (step: Step): string => (step.uses !== null && step.uses !== step.name ? `${step.name} (${step.uses})` : step.name);
+/** El paso de ese nombre; tiene que haber uno y solo uno. */
+function stepNamed(text: string, job: string, name: string): Step {
+  const found = stepsOf(text, job).filter((step) => step.name === name);
+  if (found.length !== 1) throw new Error(`En el job ${job} hay ${found.length} pasos «${name}»`);
+  return found[0] as Step;
+}
+/** El guion de un paso: lo que lleva en `run:`, sin la sangría del YAML. */
+function scriptOf(step: Step): string {
+  const at = step.lines.findIndex((line) => /^ {6}(?:- | {2})run:/.test(line));
+  if (at === -1) throw new Error(`El paso «${step.name}» no tiene run`);
+  const first = (step.lines[at] as string).replace(/^ {6}(?:- | {2})run:\s*/, "");
+  if (first !== "|") return `${first}\n`;
+  const body: string[] = [];
+  for (const line of step.lines.slice(at + 1)) {
+    if (line.trim() !== "" && !line.startsWith("          ")) break;
+    body.push(line.slice(10));
+  }
+  return `${body.join("\n").trimEnd()}\n`;
+}
+
+const slashes = (path: string): string => path.replace(/\\/g, "/");
+/** Una carpeta para correr un paso: hace de RUNNER_TEMP, y en ella van los archivos de Actions y las llamadas apuntadas. */
+function stepPlace(): string {
+  const dir = slashes(tmpDir());
+  mkdirSync(`${dir}/runner/release`, { recursive: true });
+  for (const file of ["env", "output", "summary", "llamadas"]) writeFileSync(`${dir}/${file}`, "");
+  return dir;
+}
+/**
+ * Corre el guion de un paso como GitHub Actions (bash -eo pipefail), con `gh` y
+ * `docker` cambiados por funciones que apuntan cada llamada, un argumento entre
+ * «» detrás de otro. La lista de Releases que da `gh api --paginate` es la del
+ * archivo $RELEASES. Nada de GitHub Actions de esta pasada llega al guion: sus
+ * archivos (GITHUB_ENV…) son los de la carpeta, y lo que Actions pone siempre
+ * (GITHUB_ACTIONS, CI, GITHUB_RUN_ID…) va con valores fijos, para que una
+ * guarda que solo mire si corre en Actions se comporte aquí como allí.
+ */
+function runStep(dir: string, script: string, env: Record<string, string>): { code: number | null; out: string; calls: string[] } {
+  const stubs = [
+    `gh() { { printf 'gh'; printf ' «%s»' "$@"; printf '\\n'; } >> "$CALLS"; if [ "$1 $2" = "api --paginate" ]; then cat "$RELEASES"; fi; }`,
+    `docker() { { printf 'docker'; printf ' «%s»' "$@"; printf '\\n'; } >> "$CALLS"; }`,
+  ].join("\n");
+  const outside = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GITHUB_") && !name.startsWith("RUNNER_")));
+  const actions = { GITHUB_ACTIONS: "true", CI: "true", GITHUB_RUN_ID: "1", GITHUB_RUN_ATTEMPT: "1" };
+  const result = spawnSync(bash as string, ["--noprofile", "--norc", "-eo", "pipefail", "-c", `${stubs}\n${script}`], {
+    env: { ...outside, ...actions, GITHUB_ENV: `${dir}/env`, GITHUB_OUTPUT: `${dir}/output`, GITHUB_STEP_SUMMARY: `${dir}/summary`, RUNNER_TEMP: `${dir}/runner`, CALLS: `${dir}/llamadas`, ...env },
+    encoding: "utf8",
+  });
+  return { code: result.status, out: `${result.stdout}${result.stderr}`, calls: readFileSync(`${dir}/llamadas`, "utf8").split("\n").filter((line) => line !== "") };
+}
 
 describe("Dockerfile", () => {
   const dockerfile = read("Dockerfile");
@@ -59,6 +160,10 @@ describe("Dockerfile", () => {
     expect(images.every((match) => match !== null)).toBe(true);
     expect(images[0]?.[1]).toBe(images[1]?.[1]);
     expect(images[0]?.[2]).toBe(read(".nvmrc").trim());
+  });
+
+  it("no pide a BuildKit un frontend por tag (`# syntax=`): se construye con el que trae BuildKit", () => {
+    expect(dockerfile.split("\n").filter((line) => /^#\s*syntax\s*=/i.test(line))).toEqual([]);
   });
 
   it("ningún paquete ejecuta código al instalarse, y la etapa final no lleva dependencias de desarrollo", () => {
@@ -222,6 +327,15 @@ describe("workflows", () => {
     }
   });
 
+  it("los permisos van siempre en bloque, uno por línea: ni `write-all`, ni `read-all`, ni un mapa en la misma línea", () => {
+    for (const { name, text } of workflows) {
+      expect(
+        code(text).filter((line) => (PERMISSIONS.exec(line)?.[2] ?? "").trim() !== ""),
+        name,
+      ).toEqual([]);
+    }
+  });
+
   it("solo `release` pide permisos de escritura: el job de la imagen, los tres de publicarla; el del borrador, el de crearlo", () => {
     const writes = workflows.flatMap(({ name, text }) =>
       code(text)
@@ -229,13 +343,99 @@ describe("workflows", () => {
         .map((line) => `${name}: ${line.trim()}`),
     );
     expect(writes).toEqual(["release.yml: packages: write", "release.yml: id-token: write", "release.yml: attestations: write", "release.yml: contents: write"]);
-    expect(perJob(jobsOf(read(".github/workflows/release.yml")), permissionsOf)).toEqual({
-      tag: [],
-      test: [],
-      image: ["contents: read", "packages: write", "id-token: write", "attestations: write"],
-      e2e: ["contents: read", "packages: read"],
-      draft: ["contents: write"],
+    // Y lo que pide cada job de cada workflow: nada que no esté aquí.
+    expect(Object.fromEntries(workflows.map(({ name, text }) => [name, perJob(jobsOf(text), permissionsOf)]))).toEqual({
+      "ci.yml": { test: [], docker: [] },
+      "compose-boot.yml": { boot: [] },
+      "release.yml": {
+        tag: [],
+        test: [],
+        image: ["contents: read", "packages: write", "id-token: write", "attestations: write"],
+        e2e: ["contents: read", "packages: read"],
+        draft: ["contents: write"],
+      },
+      "sonda.yml": { testnet: [] },
+      "testnet-e2e.yml": { redeem: ["contents: read", "packages: read"] },
+      "ttl-demo.yml": { ttl: [] },
     });
+  });
+
+  it("ningún job ni paso sigue adelante cuando falla: no hay `continue-on-error`", () => {
+    for (const { name, text } of workflows) expect(code(text).filter((line) => key("continue-on-error").test(line)), name).toEqual([]);
+  });
+
+  it("ningún paso cambia el shell: uno propio (`shell: bash -c '… || true'`) se traga el código de salida igual que `continue-on-error`", () => {
+    for (const { name, text } of workflows) expect(code(text).filter((line) => key("shell").test(line)), name).toEqual([]);
+  });
+
+  it("los jobs que corren los tests hacen eso y nada más: ni un paso ni una clave de más, tampoco en la cabecera del workflow", () => {
+    // Las acciones, sin su commit: que vayan fijadas lo comprueba otro test, y así Dependabot no rompe este.
+    const pinned = (job: string[] | undefined): string[] => (job ?? []).map((line) => line.replace(/@[0-9a-f]{40}$/, ""));
+    const steps = (upload: string[]): string[] => [
+      "    steps:",
+      "      - uses: actions/checkout",
+      "        with:",
+      "          persist-credentials: false",
+      "      - uses: actions/setup-node",
+      "        with:",
+      "          node-version-file: .nvmrc",
+      "          cache: npm",
+      "      - run: npm ci",
+      "      - run: npm audit --omit=dev --audit-level=high",
+      "      - run: npm run typecheck",
+      "      - run: npm run test:ci",
+      "      - name: Informe de afirmaciones",
+      "        run: npm run claims",
+      ...upload,
+    ];
+    expect(pinned(jobsOf(read(".github/workflows/release.yml")).test)).toEqual([
+      "    name: tests e informe de afirmaciones del commit etiquetado",
+      "    needs: tag",
+      "    runs-on: ubuntu-latest",
+      "    timeout-minutes: 20",
+      ...steps([
+        "      - name: Guardar el JUnit y el informe de afirmaciones",
+        "        uses: actions/upload-artifact",
+        "        with:",
+        "          name: informe",
+        "          path: |",
+        "            reports/junit.xml",
+        "            reports/claims-report.json",
+        "          if-no-files-found: error",
+        "          retention-days: 90",
+        "          overwrite: true",
+      ]),
+    ]);
+    expect(pinned(jobsOf(read(".github/workflows/ci.yml")).test)).toEqual([
+      "    name: typecheck + test",
+      "    runs-on: ubuntu-latest",
+      ...steps([
+        "      - name: Guardar el reporte de tests, el informe de afirmaciones y la cobertura",
+        "        if: always()",
+        "        uses: actions/upload-artifact",
+        "        with:",
+        "          name: reportes-de-tests",
+        "          path: |",
+        "            reports/junit.xml",
+        "            reports/claims-report.json",
+        "            coverage/coverage-summary.json",
+        "          if-no-files-found: warn",
+        "          retention-days: 90",
+        "          overwrite: true",
+      ]),
+    ]);
+    // Un `env:` o un `defaults:` del workflow entero cambiaría cómo corren esos pasos sin tocarlos.
+    for (const name of ["ci.yml", "release.yml"]) expect(code(read(`.github/workflows/${name}`)).filter((line) => /^["']?(env|defaults)["']?\s*:/.test(line)), name).toEqual([]);
+  });
+
+  it("en `release` no hay nada condicional: ningún job ni paso lleva `if:`; en `ci`, los pasos de los tests tampoco", () => {
+    expect(code(read(".github/workflows/release.yml")).filter((line) => key("if").test(line))).toEqual([]);
+    const ci = read(".github/workflows/ci.yml");
+    // El único `if:` de `ci` es el del paso que guarda los reportes aunque algo falle.
+    expect(code(ci).filter((line) => key("if").test(line))).toEqual(["        if: always()"]);
+    expect(stepsOf(ci, "test").filter((step) => step.lines.some((line) => key("if").test(line))).map((step) => step.name)).toEqual([
+      "Guardar el reporte de tests, el informe de afirmaciones y la cobertura",
+    ]);
   });
 
   it("ningún checkout deja el token en la configuración de git", () => {
@@ -294,11 +494,36 @@ describe("workflows", () => {
     const needs = perJob(jobs, (job) => job.find((line) => line.startsWith("    needs: "))?.slice("    needs: ".length) ?? "");
     expect(needs).toEqual({ tag: "", test: "tag", image: "[tag, test]", e2e: "image", draft: "[tag, test, image, e2e]" });
     expect(jobs.image).toContain("          tags: ${{ steps.name.outputs.name }}:${{ needs.tag.outputs.tag }}");
+    // El paso que construye y publica, entero: ni un build-arg de más (BUILDKIT_SYNTAX elige el frontend de
+    // BuildKit, como `# syntax=`) ni una caché de fuera.
+    expect(code(stepNamed(release, "image", "Construir y publicar").lines.join("\n")).map((line) => line.replace(/@[0-9a-f]{40}$/, ""))).toEqual([
+      "      - name: Construir y publicar",
+      "        id: build",
+      "        uses: docker/build-push-action",
+      "        with:",
+      "          context: .",
+      "          push: true",
+      "          tags: ${{ steps.name.outputs.name }}:${{ needs.tag.outputs.tag }}",
+      "          build-args: |",
+      "            SOURCE=${{ github.server_url }}/${{ github.repository }}",
+      "            REVISION=${{ needs.tag.outputs.commit }}",
+      "            VERSION=${{ needs.tag.outputs.tag }}",
+      "          provenance: mode=max",
+      "          sbom: true",
+    ]);
     expect(jobs.e2e).toContain("      image: ${{ needs.image.outputs.image }}");
     // Ningún otro workflow publica: todos construyen con `push: false`.
     for (const { name, text } of workflows) {
       if (name !== "release.yml") expect(code(text).some((line) => line.trim() === "push: true"), name).toBe(false);
     }
+  });
+
+  it("el job del tag termina comprobando que el tag sigue en el commit de esta pasada", () => {
+    const release = read(".github/workflows/release.yml");
+    expect(stepsOf(release, "tag").map(label)).toEqual(["actions/checkout", "Traer el tag con su firma y la rama principal", "Comprobar el tag", "El commit comprobado es el de esta pasada"]);
+    // Lo que se compara es lo que dijo verify-tag.sh, y es lo que el job entrega a los demás.
+    expect(stepNamed(release, "tag", "El commit comprobado es el de esta pasada").lines).toContain("          COMMIT: ${{ steps.verify.outputs.commit }}");
+    expect(jobsOf(release).tag).toContain("      commit: ${{ steps.verify.outputs.commit }}");
   });
 
   it("el Release queda en borrador, con los adjuntos que comprueba scripts/release-assets.mjs, y el workflow no lo publica", () => {
@@ -316,10 +541,21 @@ describe("workflows", () => {
     expect(draft.slice(check, check + 2).join(" ")).toContain('--commit "$COMMIT" --image "$IMAGE" --notes "$RUNNER_TEMP/notas.md"');
     expect(draft).toContain("          COMMIT: ${{ needs.tag.outputs.commit }}");
     expect(draft).toContain("          IMAGE: ${{ needs.image.outputs.image }}");
-    // Publicar es cosa de una persona: aquí no se edita ni se publica ningún Release.
+    // El job del borrador no hace más que esto: un paso o una acción de más (que use el token) se nota.
+    expect(stepsOf(release, "draft").map(label)).toEqual([
+      "actions/checkout",
+      "Traer el JUnit y el informe de afirmaciones (actions/download-artifact)",
+      "Traer el digest y el SBOM (actions/download-artifact)",
+      "Traer la evidencia del canje (actions/download-artifact)",
+      "actions/setup-node",
+      "Reunir y comprobar los adjuntos",
+      "Crear el Release en borrador",
+    ]);
+    // Publicar es cosa de una persona: ningún workflow edita ni publica un Release, por ninguna vía.
+    // `false`, `0` y `f` son las tres formas de decir falso que entiende `gh` (y sus mayúsculas).
+    const publishing = [/\bgh\s+release\s+(edit|upload|delete)\b/, /\bdraft\b["']?\s*[=:]\s*["']?(false|0|f)\b/i, /--draft[\s=]+["']?(false|0|f)\b/i, /\b(PATCH|PUT)\b/i, /releases\/latest/];
     for (const { name, text } of workflows) {
-      const lines = code(text).join("\n");
-      expect(lines, name).not.toMatch(/gh release (edit|upload|delete)|--draft=false|releases\/latest/);
+      for (const pattern of publishing) expect(code(text).filter((line) => pattern.test(line)), `${name}: ${String(pattern)}`).toEqual([]);
     }
     // Lo que el borrador trae de otros jobs existe: cada artefacto que se baja, alguien lo sube.
     const names = (text: string, action: string): string[] => {
@@ -360,5 +596,146 @@ describe("workflows", () => {
   it("Dependabot vigila npm, las acciones y la imagen base", () => {
     const dependabot = read(".github/dependabot.yml");
     for (const ecosystem of ["npm", "github-actions", "docker"]) expect(dependabot).toContain(`package-ecosystem: ${ecosystem}\n`);
+  });
+});
+
+// Cada caso lanza bash una o varias veces: con la máquina cargada, los 10 s por defecto se quedan cortos.
+describe.skipIf(bash === null)("los pasos que deciden, corridos con bash", { timeout: 60_000 }, () => {
+  const release = read(".github/workflows/release.yml");
+  const SHA = "a".repeat(40);
+
+  it("el tag que se movió después de empujarlo no sigue: el commit comprobado tiene que ser el de esta pasada", () => {
+    const script = scriptOf(stepNamed(release, "tag", "El commit comprobado es el de esta pasada"));
+    // El texto entero: lo que se prueba aquí es lo que corre Actions, sin condiciones que solo se den allí.
+    expect(script).toBe(
+      [
+        'if [ "$COMMIT" != "$GITHUB_SHA" ]; then',
+        '  echo "::error::El tag $GITHUB_REF_NAME apunta a $COMMIT y esta pasada es de $GITHUB_SHA: el tag se movió después de empujarlo"',
+        "  exit 1",
+        "fi",
+        "",
+      ].join("\n"),
+    );
+    expect(runStep(stepPlace(), script, { COMMIT: SHA, GITHUB_SHA: SHA, GITHUB_REF_NAME: "v0.4.0" }).code).toBe(0);
+    const moved = runStep(stepPlace(), script, { COMMIT: SHA, GITHUB_SHA: "b".repeat(40), GITHUB_REF_NAME: "v0.4.0" });
+    expect(moved.code).toBe(1);
+    expect(moved.out).toContain(`::error::El tag v0.4.0 apunta a ${SHA} y esta pasada es de ${"b".repeat(40)}: el tag se movió después de empujarlo`);
+  });
+
+  describe("el paso que crea el borrador", () => {
+    const script = scriptOf(stepNamed(release, "draft", "Crear el Release en borrador"));
+
+    it("es este texto, entero: la guarda del Release publicado y las banderas del borrador no dependen de nada", () => {
+      expect(script).toBe(
+        [
+          "set -euo pipefail",
+          'cd "$RUNNER_TEMP/release"',
+          'gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.tag_name == \\"$GITHUB_REF_NAME\\") | \\"\\(.id) \\(.draft)\\"" > "$RUNNER_TEMP/existentes.txt"',
+          "while read -r id draft; do",
+          '  if [ "$draft" != "true" ]; then',
+          '    echo "::error::Ya hay un Release publicado para $GITHUB_REF_NAME: no se toca"',
+          "    exit 1",
+          "  fi",
+          '  gh api -X DELETE "repos/$GH_REPO/releases/$id"',
+          'done < "$RUNNER_TEMP/existentes.txt"',
+          "",
+          'flags=(--draft --verify-tag --title "raiz-relayer $TAG" --notes-file "$RUNNER_TEMP/notas.md")',
+          'if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi',
+          'gh release create "$GITHUB_REF_NAME" "${flags[@]}" \\',
+          "  claims-report.json junit.xml sbom.spdx.json image-digest.txt compose.yaml e1-redeem.json SHA256SUMS",
+          'echo "Release en borrador creado. Lo publica una persona: $GITHUB_SERVER_URL/$GH_REPO/releases" >> "$GITHUB_STEP_SUMMARY"',
+          "",
+        ].join("\n"),
+      );
+    });
+    /** Corre el paso con estos Releases ya creados para el tag («id draft», uno por línea). */
+    const create = (existing: string, prerelease: string): ReturnType<typeof runStep> & { dir: string } => {
+      const dir = stepPlace();
+      writeFileSync(`${dir}/releases`, existing);
+      const env = { GH_TOKEN: "token-de-prueba", GH_REPO: "alguien/raiz-relayer", TAG: "0.4.0", PRERELEASE: prerelease, GITHUB_REF_NAME: "v0.4.0", GITHUB_SERVER_URL: "https://github.com", RELEASES: `${dir}/releases` };
+      return { ...runStep(dir, script, env), dir };
+    };
+    const LISTING = 'gh «api» «--paginate» «repos/alguien/raiz-relayer/releases» «--jq» «.[] | select(.tag_name == "v0.4.0") | "\\(.id) \\(.draft)"»';
+    const created = (dir: string, extra: string[]): string =>
+      `gh «release» «create» «v0.4.0» ${["--draft", "--verify-tag", "--title", "raiz-relayer 0.4.0", "--notes-file", `${dir}/runner/notas.md`, ...extra, ...ASSETS, CHECKSUMS].map((arg) => `«${arg}»`).join(" ")}`;
+
+    it("si ya hay un Release publicado de ese tag, no lo toca ni crea otro: falla", () => {
+      const run = create("123 false\n", "false");
+      expect(run.code).toBe(1);
+      expect(run.out).toContain("::error::Ya hay un Release publicado para v0.4.0: no se toca");
+      expect(run.calls).toEqual([LISTING]);
+    });
+
+    it("un borrador anterior del mismo tag se borra, y el nuevo se crea en borrador (y de prelanzamiento si es un ensayo)", () => {
+      const run = create("77 true\n", "true");
+      expect(run.code).toBe(0);
+      expect(run.calls).toEqual([LISTING, "gh «api» «-X» «DELETE» «repos/alguien/raiz-relayer/releases/77»", created(run.dir, ["--prerelease"])]);
+    });
+
+    it("sin Releases de ese tag, solo crea el borrador", () => {
+      const run = create("", "false");
+      expect(run.code).toBe(0);
+      expect(run.calls).toEqual([LISTING, created(run.dir, [])]);
+    });
+  });
+
+  it("testnet-e2e, a mano, solo trae una imagen de este repositorio, por su digest: es la que corre con el firmante real", () => {
+    const e2e = read(".github/workflows/testnet-e2e.yml");
+    const step = stepNamed(e2e, "redeem", "Traer la imagen por su digest");
+    expect(step.lines).toContain("          IMAGE: ${{ inputs.image }}");
+    const script = scriptOf(step);
+    // El texto entero, como el de los pasos de `release` que deciden.
+    expect(script).toBe(
+      [
+        "set -euo pipefail",
+        "# La imagen corre con la clave del firmante real: solo vale la de este",
+        "# repositorio, con el nombre que le pone `release` (en minúsculas), y por",
+        "# su digest. Se compara la cadena entera, no línea a línea.",
+        'name="ghcr.io/${GITHUB_REPOSITORY,,}"',
+        'digest="${IMAGE#"$name@"}"',
+        'if [ "$IMAGE" != "$name@$digest" ] || ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then',
+        '  echo "::error::La imagen tiene que ser la de este repositorio, por su digest: $name@sha256:<64 hex>"',
+        "  exit 1",
+        "fi",
+        'docker pull "$IMAGE"',
+        'echo "RELAYER_IMAGE=$IMAGE" >> "$GITHUB_ENV"',
+        "",
+      ].join("\n"),
+    );
+    // El nombre se calcula igual que en `release`, que es quien publica la imagen.
+    expect(script).toContain('\nname="ghcr.io/${GITHUB_REPOSITORY,,}"\n');
+    expect(scriptOf(stepNamed(release, "image", "Nombre de la imagen"))).toBe('echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"\n');
+
+    const pull = (image: string): ReturnType<typeof runStep> & { env: string } => {
+      const dir = stepPlace();
+      return { ...runStep(dir, script, { IMAGE: image, GITHUB_REPOSITORY: "JuanWimmin/raiz-relayer" }), env: readFileSync(`${dir}/env`, "utf8") };
+    };
+    const digest = `sha256:${"ab".repeat(32)}`;
+    const ours = `ghcr.io/juanwimmin/raiz-relayer@${digest}`;
+    const accepted = pull(ours);
+    expect(accepted.out).toBe("");
+    expect(accepted.code).toBe(0);
+    expect(accepted.calls).toEqual([`docker «pull» «${ours}»`]);
+    expect(accepted.env).toBe(`RELAYER_IMAGE=${ours}\n`);
+
+    for (const image of [
+      `ghcr.io/otra-persona/raiz-relayer@${digest}`, // de otro dueño
+      `ghcr.io/juanwimmin/otro@${digest}`, // otro repositorio
+      `ghcr.io/juanwimmin/raiz-relayer-x@${digest}`, // uno que empieza igual
+      `ghcr.io/juanwimmin/raiz-relayer/otra@${digest}`, // debajo del nuestro
+      `ghcr.io/JuanWimmin/raiz-relayer@${digest}`, // el nombre, sin pasar a minúsculas
+      `docker.io/juanwimmin/raiz-relayer@${digest}`, // otro registro
+      "ghcr.io/juanwimmin/raiz-relayer:0.4.0", // por su tag
+      `ghcr.io/juanwimmin/raiz-relayer:0.4.0@${digest}`, // por su tag y su digest
+      `ghcr.io/juanwimmin/raiz-relayer@sha256:${"AB".repeat(32)}`, // el digest en mayúsculas
+      `ghcr.io/juanwimmin/raiz-relayer@sha256:${"ab".repeat(31)}`, // un digest corto
+      `${ours}\nNODE_OPTIONS=--require=/tmp/otra.js`, // una segunda línea para GITHUB_ENV
+    ]) {
+      const refused = pull(image);
+      expect(refused.code, image).toBe(1);
+      expect(refused.out, image).toContain("::error::La imagen tiene que ser la de este repositorio, por su digest: ghcr.io/juanwimmin/raiz-relayer@sha256:<64 hex>");
+      expect(refused.calls, image).toEqual([]);
+      expect(refused.env, image).toBe("");
+    }
   });
 });

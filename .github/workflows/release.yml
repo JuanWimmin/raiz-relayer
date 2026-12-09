@@ -271,8 +271,10 @@ jobs:
           node-version-file: .nvmrc
 
       # Todo lo que se adjunta tiene que estar y tiene que hablar de lo mismo: el
-      # informe, de este commit y de ese JUnit; el canje, de esta imagen. Si no
-      # cuadra, no hay Release. Escribe SHA256SUMS y las notas.
+      # informe, de este commit, de ese JUnit y del modelo de amenazas de este
+      # árbol (docs/threat-model.claims.json); en el JUnit, ningún test que falle ni
+      # ninguno saltado; la imagen, la de este repositorio, y el canje, hecho con
+      # ella. Si no cuadra, no hay Release. Escribe SHA256SUMS y las notas.
       - name: Reunir y comprobar los adjuntos
         env:
           IMAGE: ${{ needs.image.outputs.image }}
