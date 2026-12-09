@@ -289,11 +289,20 @@ interface RelayDeps {
   ttlMs: number;
 }
 
-/** La tarea existe pero nadie la está corriendo y no tiene ningún sobre pendiente. No debería pasar. */
+/** El diario dice algo que no cuadra (una tarea cerrada sin su error, por ejemplo). No debería pasar. */
 function stillOpen(): RelayerError {
   return new RelayerError(
     "TX_TIMEOUT",
     "La operación sigue en curso. Reintenta en unos segundos con la misma idempotency-key.",
+    { txHash: null },
+  );
+}
+
+/** La tarea quedó abierta sin nadie que la corra y sin ningún sobre pendiente: de ella no salió nada. */
+function neverSent(): RelayerError {
+  return new RelayerError(
+    "TX_TIMEOUT",
+    "La operación no llegó a completarse y no dejó ninguna transacción en vuelo. Puedes reintentar con la misma idempotency-key.",
     { txHash: null },
   );
 }
@@ -387,7 +396,18 @@ async function relay<T>(deps: RelayDeps, req: FastifyRequest, opts: RelayOptions
         throw job.error === null ? stillOpen() : fromStoredError(job.error);
       default: {
         const pending = journal.pendingAttempt();
-        throw pending?.jobId === job.id ? inFlightError(pending.txHash) : stillOpen();
+        if (pending?.jobId === job.id) throw inFlightError(pending.txHash);
+        /* Abierta, sin sobre pendiente y sin nadie que la corra en este proceso
+         * (si alguien la corriera, esta petición estaría esperando su promesa):
+         * su petición terminó y no se pudo cerrar la tarea, por ejemplo porque
+         * otra conexión tenía la base ocupada. Nada suyo está en vuelo ni se
+         * aplicó —un sobre aplicado cierra su tarea en la misma transacción—
+         * y lo que quede corriendo de ella ya no puede firmar. Se cierra ahora
+         * y su llave queda libre: si no, quedaría tomada hasta el reinicio. */
+        const e = neverSent();
+        journal.fail(job.id, e);
+        req.log.warn({ jobId: job.id }, "la tarea había quedado abierta sin nada en vuelo: se cierra y su llave queda libre");
+        throw e;
       }
     }
   };

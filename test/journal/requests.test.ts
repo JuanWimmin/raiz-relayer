@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { Networks, Transaction } from "@stellar/stellar-sdk";
 import { describe, expect, it, vi } from "vitest";
 import { type CliIo, runCli } from "../../src/cli/run.js";
+import { openDatabase } from "../../src/db/open.js";
 import type { StoredError } from "../../src/journal/store.js";
 import { createLogger } from "../../src/logger.js";
 import { memoryState } from "../../src/state.js";
@@ -16,7 +17,7 @@ import { BARRIO, captureLogs, freshAddr, makeApp, testConfig } from "../helpers/
 import type { Behavior, FakeChain } from "../helpers/chain.js";
 import { CLIENT, type ErrorBody, type Relayer, advance, bootRelayer, drive, fakeNetwork, faucet, flush, mint } from "../helpers/relayer.js";
 import { realService } from "../helpers/stellar.js";
-import { tmpDir } from "../helpers/tmp.js";
+import { closing, tmpDir } from "../helpers/tmp.js";
 
 const DAY_MS = 86_400_000;
 
@@ -357,6 +358,73 @@ describe("sobre en vuelo", () => {
     expect(resA.statusCode).toBe(200);
     expect(resA.json<OkBody>().txHash).toBe(chain.applied()[0]?.hash);
     expect(chain.seen()).toHaveLength(2);
+  });
+
+  it("[TM-DUR-02] con la base ocupada por otra conexión no se registra la tarea: la petición falla sin consumir cupo y sin tocar la red, y al liberarse el reintento se ejecuta una vez", async () => {
+    const chain = fakeNetwork({ behavior: "ok" });
+    const file = join(tmpDir(), "relayer.db");
+    // Espera corta ante bloqueos: el test no tiene por qué tardar los 5 s por defecto.
+    const relayer = await bootRelayer(file, chain, { busyTimeoutMs: 50 });
+    const address = freshAddr();
+    const quotasBefore = relayer.state.quotas.size();
+
+    // Otra conexión a mitad de una escritura: tiene el bloqueo y no lo suelta.
+    const other = closing(openDatabase(file));
+    other.exec("BEGIN IMMEDIATE");
+    const blocked = await drive(mint(relayer, "k1", address));
+    expect(blocked.statusCode).toBe(500);
+    expect(blocked.json<ErrorBody>().error.code).toBe("INTERNAL");
+    expect(relayer.jobs()).toEqual([]);
+    expect(relayer.state.quotas.size()).toBe(quotasBefore);
+    expect(chain.accountReads).toBe(0);
+    expect(chain.sendAttempts).toEqual([]);
+
+    other.exec("ROLLBACK");
+    const retry = await drive(mint(relayer, "k1", address));
+    expect(retry.statusCode).toBe(200);
+    expect(chain.applied()).toHaveLength(1);
+    expect(relayer.jobs()).toMatchObject([{ state: "succeeded", idempotencyKey: "k1" }]);
+  });
+
+  it("[TM-DUR-03] si la base no dejó cerrar una tarea que terminó sin enviar nada, su llave no queda tomada hasta el reinicio: el reintento la cierra y el siguiente se ejecuta, una sola vez", async () => {
+    const logs = captureLogs();
+    const chain = fakeNetwork({ behavior: "ok" });
+    const file = join(tmpDir(), "relayer.db");
+    const relayer = await bootRelayer(file, chain, { busyTimeoutMs: 50, logger: logs.logger });
+    const address = freshAddr();
+
+    // La petición espera a la red con la tarea ya aceptada…
+    chain.freezeAt = "getAccount";
+    const first = mint(relayer, "k1", address);
+    await flush();
+    expect(relayer.jobs()).toMatchObject([{ state: "accepted", idempotencyKey: "k1" }]);
+    // …otra conexión toma la base y no la suelta, y la red se cae: la tarea
+    // termina con un error y no se puede anotar.
+    const other = closing(openDatabase(file));
+    other.exec("BEGIN IMMEDIATE");
+    chain.down = true;
+    chain.release();
+    const failed = await drive(first);
+    expect(failed.statusCode).toBe(500);
+    other.exec("ROLLBACK");
+    expect(relayer.jobs()).toMatchObject([{ state: "accepted", idempotencyKey: "k1" }]);
+    expect(chain.sendAttempts).toEqual([]);
+
+    // El reintento no ejecuta nada: cierra la tarea, que no dejó nada en vuelo, y lo dice.
+    const closingRetry = await drive(mint(relayer, "k1", address));
+    expect(closingRetry.statusCode).toBe(503);
+    expect(closingRetry.json<ErrorBody>().error).toMatchObject({ code: "TX_TIMEOUT", retryable: true, details: { txHash: null } });
+    expect(relayer.jobs()).toMatchObject([{ state: "failed", idempotencyKey: null }]);
+    expect(chain.sendAttempts).toEqual([]);
+    expect(logs.lines().some((line) => line["msg"] === "la tarea había quedado abierta sin nada en vuelo: se cierra y su llave queda libre")).toBe(true);
+
+    // Con la red de vuelta, el siguiente se ejecuta.
+    chain.down = false;
+    const done = await drive(mint(relayer, "k1", address));
+    expect(done.statusCode).toBe(200);
+    expect(chain.applied()).toHaveLength(1);
+    expect(chain.violations).toEqual([]);
+    expect(relayer.jobs()).toMatchObject([{ state: "failed" }, { state: "succeeded", idempotencyKey: "k1" }]);
   });
 
   it("[TM-DUR-05] una operación que no quedó registrada en el diario no se firma", async () => {

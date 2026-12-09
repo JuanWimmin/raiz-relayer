@@ -100,6 +100,8 @@ export function fakeNetwork(opts: FakeChainOptions = {}): FakeChain {
 export interface BootOptions {
   config?: Config;
   logger?: Logger;
+  /** Cuánto espera la base ante un bloqueo de otra conexión. Por defecto, lo que el servidor (5 s). */
+  busyTimeoutMs?: number;
 }
 
 const never = <T>(): Promise<T> => new Promise<T>(() => undefined);
@@ -138,7 +140,7 @@ function connect(chain: FakeChain): { rpc: object; horizon: object; cut(): void 
 export async function bootRelayer(file: string, chain: FakeChain, opts: BootOptions = {}): Promise<Relayer> {
   const config = opts.config ?? testConfig();
   const logger = opts.logger ?? createLogger("silent");
-  const db = openDatabase(file);
+  const db = openDatabase(file, opts.busyTimeoutMs === undefined ? {} : { busyTimeoutMs: opts.busyTimeoutMs });
   ensureSchemaReady(db, { migrateOnStart: true });
   const state = sqliteState(db);
   runMaintenance(state, Date.now());
