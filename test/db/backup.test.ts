@@ -188,6 +188,7 @@ describe("restauración", () => {
       fromVersion: 1,
       toVersion: MIGRATIONS.length,
       replaced: null,
+      setAside: null,
     });
 
     const db = closing(openDatabase(dest));
@@ -270,6 +271,25 @@ describe("restauración", () => {
     // Migrar la copia no saca instantánea previa: el respaldo es el archivo original, intacto.
     expect(listing(dir).filter((f) => f.includes("pre-migrate"))).toEqual([]);
     expect(sha256File(snapshot)).toBe(readChecksumFile(snapshot));
+  });
+
+  it("una base del relayer que SQLite ya no reconoce como base (el tamaño de página pisado) se aparta como cualquier base dañada", () => {
+    const dir = tmpDir();
+    const { snapshot } = sourceWithBackup(dir);
+    const dest = join(dir, "destino", "relayer.db");
+    const old = openDatabase(dest);
+    migrate(old, { now: () => T0 });
+    old.close();
+    // 3 no es un tamaño de página posible; la firma de SQLite y la marca del relayer siguen en su sitio.
+    const bytes = readFileSync(dest);
+    bytes.writeUInt16BE(3, 16);
+    writeFileSync(dest, bytes);
+    const before = sha256File(dest);
+
+    const result = restoreBackup(snapshot, dest, { now: () => T0 });
+    expect(result).toMatchObject({ replaced: null, setAside: `${dest}.damaged-${fileStamp(T0)}` });
+    expect(sha256File(result.setAside ?? "")).toBe(before);
+    expect(readFixtureTables(closing(openDatabase(dest)))).toEqual(FIXTURE_ROWS);
   });
 
   it("acepta un .sha256 con el hexadecimal solo y en mayúsculas", () => {
@@ -512,6 +532,10 @@ describe("restauración — lo que se rechaza, sin tocar el destino", () => {
     const server = closing(openDatabase(dest));
     migrate(server, { now: () => T0 });
     server.prepare("INSERT INTO quota_windows (bucket, key, window_start, window_end, count) VALUES ('vivo', 'k', 0, 1, 1)").run();
+    // Con lo confirmado ya en el archivo principal, su cabecera dice que es del
+    // relayer: lo que lo salva de que lo aparten como dañado es que el bloqueo
+    // no se tome por daño, no que la cabecera aún no lo diga.
+    server.checkpoint();
 
     const e = expectDbError(() => restoreBackup(snapshot, dest), "DB_BUSY");
     expect(e.message).toContain("detenlo antes de continuar");
@@ -528,7 +552,8 @@ describe("restauración — lo que se rechaza, sin tocar el destino", () => {
     const dir = tmpDir();
     const { snapshot } = sourceWithBackup(dir);
     const dest = join(dir, "destino", "relayer.db");
-    const holder = await startHolder(dest, 3);
+    // Con las filas ya en el archivo principal, como en el test anterior.
+    const holder = await startHolder(dest, 3, { checkpoint: true });
 
     expectDbError(() => restoreBackup(snapshot, dest), "DB_BUSY");
     expect(listing(dirname(dest))).toEqual(["relayer.db"]);
@@ -558,6 +583,68 @@ describe("restauración — lo que se rechaza, sin tocar el destino", () => {
     expectDbError(() => restoreBackup(snapshot, foreign), "DB_FOREIGN");
     expect(sha256File(foreign)).toBe(foreignBefore);
     expect(listing(dir).filter((f) => f.includes(".restore-"))).toEqual([]);
+  });
+
+  it("una base dañada que no se sabe si es del relayer no se aparta ni se toca", () => {
+    const dir = tmpDir();
+    const { snapshot } = sourceWithBackup(dir);
+    const relayerDatabase = (file: string): string => {
+      const db = openDatabase(file);
+      migrate(db, { now: () => T0 });
+      db.close();
+      return file;
+    };
+
+    // De otra aplicación, con la primera página pisada: SQLite no la lee y su cabecera no es la del relayer.
+    const foreign = join(dir, "ajena", "otra.db");
+    mkdirSync(dirname(foreign));
+    const raw = new DatabaseSync(foreign);
+    raw.exec("CREATE TABLE ajena (x INTEGER)");
+    raw.close();
+    const foreignBytes = readFileSync(foreign);
+    writeFileSync(foreign, foreignBytes.fill(0xff, 100, foreignBytes.readUInt16BE(16)));
+
+    // Del relayer, con la cabecera pisada: ya no dice ni que sea de SQLite.
+    const headless = relayerDatabase(join(dir, "sin-cabecera", "relayer.db"));
+    const headlessBytes = readFileSync(headless);
+    headlessBytes.write("XQLite", 0, "latin1");
+    writeFileSync(headless, headlessBytes);
+
+    // Del relayer, cortada antes del byte que dice de quién es.
+    const stub = relayerDatabase(join(dir, "corta", "relayer.db"));
+    writeFileSync(stub, readFileSync(stub).subarray(0, 50));
+
+    for (const [file, code] of [
+      [foreign, "DB_CORRUPT"],
+      [headless, "DB_NOT_A_DATABASE"],
+      [stub, "DB_CORRUPT"],
+    ] as const) {
+      const before = sha256File(file);
+      expectDbError(() => restoreBackup(snapshot, file, { now: () => T0 }), code);
+      expect(sha256File(file), file).toBe(before);
+      expect(readdirSync(dirname(file)), file).toEqual([basename(file)]);
+    }
+  });
+
+  it("si el nombre con el que se apartaría la base dañada ya existe, no se sobrescribe: la restauración se niega sin tocar nada", () => {
+    const dir = tmpDir();
+    const { snapshot } = sourceWithBackup(dir);
+    const dest = join(dir, "destino", "relayer.db");
+    const db = openDatabase(dest);
+    migrate(db, { now: () => T0 });
+    db.close();
+    const bytes = readFileSync(dest);
+    writeFileSync(dest, bytes.fill(0xff, 100, bytes.readUInt16BE(16)));
+    const before = sha256File(dest);
+    const taken = `${dest}.damaged-${fileStamp(T0)}`;
+    writeFileSync(taken, "otra cosa que ya estaba aquí");
+
+    const e = expectDbError(() => restoreBackup(snapshot, dest, { now: () => T0 }), "RESTORE_FAILED");
+    expect(e.message).toContain(`ya existe ${taken}`);
+    expect(e.message).toContain("no se sustituyó");
+    expect(readFileSync(taken, "utf8")).toBe("otra cosa que ya estaba aquí");
+    expect(sha256File(dest)).toBe(before);
+    expect(readdirSync(dirname(dest)).sort()).toEqual(["relayer.db", basename(taken)]);
   });
 
   it("un destino vacío (creado y nunca migrado) se sustituye sin guardar nada", () => {

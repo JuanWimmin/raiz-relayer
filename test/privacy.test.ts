@@ -190,7 +190,7 @@ describe("lo que se escribe en los logs", () => {
           headers: { ...fromIp(CLIENT_IP), "x-forwarded-for": "198.51.100.77", "user-agent": `raiz/${MERCHANT_NAME}`, referer: "https://example.test/Aurelio", cookie: "sesion=Aurelio" },
         })
       ).statusCode,
-      // Cupo agotado: el 429 tampoco escribe la clave en claro.
+      // Un faucet atendido: tampoco escribe la clave en claro.
       (await post(app, "/v1/faucet", { address: freshAddr() }, fromIp(CLIENT_IP))).statusCode,
     ];
     expect(statuses).toEqual([400, 400, 400, 413, 404, 200, 200]);

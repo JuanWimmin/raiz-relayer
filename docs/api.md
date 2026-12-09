@@ -31,7 +31,10 @@ Las únicas rutas con credenciales son las del operador, `/v1/operator/*`: van
 [firmadas](#rutas-del-operador-firmadas) y sin una firma válida responden `401`.
 Todas las rutas —también `GET /v1/live`, `GET /v1/health`, `GET /v1/events`, las del operador y las inexistentes: un
 404 cuenta— están bajo el limitador por IP y minuto, y cada `POST` de la app tiene además sus
-[cupos](#límites-y-cupos).
+[cupos](#límites-y-cupos). Queda fuera lo que no llega a ser una petición: lo que el servidor HTTP
+de Node corta por no ser HTTP válido (línea de petición o cabeceras mal formadas, más de 16 KiB de
+cabeceras, HTTP/1.1 sin `Host`, un `CONNECT`) y lo que llega mientras el proceso se cierra. Eso no
+cuenta en el cupo, sale sin el sobre de error y sin línea de log, y la conexión se cierra.
 
 **Idempotencia (opcional, durable):** header `idempotency-key` (≤ 64 chars). Cada operación que
 pasa la validación y los preflights queda registrada como una tarea en la base de datos
@@ -276,11 +279,22 @@ el relayer no la guarda ni la sirve ([qué guarda](operations.md#qué-guarda)).
 
 **Para leerlo todo y seguir al día:** pedir sin `after`; mientras `nextAfter` no sea `null`, repetir
 con `after=<nextAfter>`; y más tarde, para ver lo nuevo, repetir con `after` igual al `id` del
-último evento recibido. Así no se pierde ni se repite ninguno, porque solo se sirven eventos de
-ledgers hasta `throughLedger`, que es hasta donde están leídas **todas** las fuentes de la consulta.
-Lo que una fuente ya tenga de ledgers posteriores no sale hasta que las demás lleguen ahí, de modo
-que nunca aparece más tarde un evento con un `id` anterior a uno ya servido. `throughLedger` es
-`null` —y `events` viene vacío— mientras alguna fuente no haya leído nada.
+último evento recibido. Solo se sirven eventos de ledgers hasta `throughLedger`, que es hasta donde
+están leídas **todas** las fuentes de la consulta: lo que una fuente ya tenga de ledgers posteriores
+no sale hasta que las demás lleguen ahí. Así, **mientras las fuentes activas de la consulta sean
+las mismas**, no se pierde ni se repite ninguno: nunca aparece más tarde un evento con un `id` anterior
+a uno ya servido. `throughLedger` es `null` —y `events` viene vacío— mientras alguna fuente no haya
+leído nada.
+
+**Si cambian las fuentes activas, eso deja de valer.** Pasa cuando el relayer arranca con otro
+archivo de despliegue (otros contratos), y también cuando vuelve a uno anterior. La fuente que
+entra empieza en su `startLedger`, en general una semana atrás; la que vuelve retoma la lectura
+donde la dejó. En los dos casos sus eventos de esos ledgers entran con `id` anteriores a los ya
+servidos. Quien siga con `after` no los recibe nunca, y la respuesta no lo marca como hueco. Se nota
+con lo que ya trae cada respuesta: si cambia el conjunto de fuentes con `active: true` en `sources`
+—aparece una (`kind` y `contractId`) que no estaba, o una que estaba con `active: false` pasa a
+`true`—, hay que volver a leer desde el principio, sin `after`; lo que ya se tenía llega otra vez
+con el mismo `id`.
 
 **¿Está todo?** `sources` dice desde qué ledger responde cada fuente (`startLedger`) y hasta cuál
 lleva leído (`lastLedger`). De antes de `startLedger` el índice no tiene nada, y no dice tenerlo.

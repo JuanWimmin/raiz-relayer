@@ -105,6 +105,9 @@ anterior dejó tareas abiertas`, con cuántas abortó (`aborted`), el hash del s
 - **`jobs settle` confía en quien lo ejecuta.** Deja un evento en la [auditoría](#auditoría)
   (`job.settled`, con la tarea, el hash y lo que se decidió), pero el evento no dice qué persona
   fue: lo escribe quien tenga acceso a la máquina y al archivo de la base.
+- **`jobs settle` solo cierra tareas en `needs_review`**: una tarea que se queda en `in_flight`
+  porque la consulta por su sobre falla siempre no tiene cierre manual, y mientras tanto el relayer
+  no firma ningún sobre más.
 - **La regla 3 supone que el reloj de la máquina no va más de una hora por delante del de la red**
   en el momento de firmar: compara la historia del RPC (reloj de la red) con el momento en que se
   firmó el sobre (reloj de la máquina). Con un reloj más adelantado que eso **y** el relayer caído
@@ -384,11 +387,12 @@ sigue— y de la página no se escribe nada:
 
 | `code` en el log | Qué pasó |
 |---|---|
-| `EVENT_CONFLICT` | El RPC devolvió un evento con un `id` que ya está guardado, y con otro contenido |
-| `CURSOR_REGRESSED` | El cursor que devolvió queda por detrás de lo que ya estaba leído |
+| `EVENT_CONFLICT` | El RPC devolvió un evento con un `id` que ya está guardado, y con otro contenido; o un evento ya guardado (la misma transacción y la misma posición) con otro `id` |
+| `CURSOR_REGRESSED` | El cursor que devolvió queda por detrás de lo que ya estaba leído, también dentro de un mismo ledger |
+| `CURSOR_AHEAD` | El cursor que devolvió queda por delante del último ledger que esa misma respuesta dice tener |
 | `CURSOR_FORMAT` | Un cursor, el que devolvió el RPC o el guardado, no tiene la forma esperada |
 | `EVENT_MALFORMED` | Un evento llegó sin su `id`, su ledger, su hora o su transacción, o no cuadran entre sí |
-| `RANGE_UNKNOWN` | `getHealth` no dijo qué rango de ledgers conserva el RPC |
+| `RANGE_UNKNOWN` | `getHealth` no dijo qué rango de ledgers conserva el RPC, o `getEvents` no dijo cuál es su último ledger |
 
 El relayer lo vuelve a intentar en cada pasada —si la causa era pasajera, sigue solo— y lo escribe
 en el log con nivel `error`: `índice de eventos: la fuente no avanza hasta que alguien lo revise`.
@@ -405,8 +409,9 @@ indexador contra la red sin tocar la base. Si el RPC cambió de formato, toca ac
 
 - **No trae historia.** Empieza donde el RPC todavía conserva datos. Lo anterior al `startLedger`
   de una fuente no está, y un hueco no se rellena.
-- **Confía en el RPC.** Da por leído un ledger que el RPC dice haber recorrido: si el RPC omitiera
-  un evento, el índice no lo sabría. Lo que sí detecta está en la tabla de arriba. Para comprobar un
+- **Confía en el RPC.** Da por leído un ledger que el RPC dice haber recorrido, si no pasa del
+  último que esa misma respuesta dice tener: si el RPC omitiera un evento, el índice no lo sabría.
+  Lo que sí detecta está en la tabla de arriba. Para comprobar un
   dato, cada evento lleva el `txHash` con el que buscarlo en la cadena.
 - **Solo dos tipos de evento, y de los contratos v1:** `payment` y `execution`. Lo demás que emiten
   los contratos no se indexa. Los eventos de los contratos v2 entran con la 0.5.0.

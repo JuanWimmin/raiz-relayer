@@ -46,8 +46,11 @@
  * atascado en un evento. En los dos casos la API responde `complete: false`.
  *
  * Lo que detiene a una fuente (y solo a ella) hasta que alguien mire: que el
- * RPC devuelva un evento ya guardado con otro contenido, un cursor que
- * retrocede o un cursor con otra forma. Nada de eso se arregla adivinando.
+ * RPC devuelva un evento ya guardado con otro contenido (o el mismo evento con
+ * otro id), un cursor que retrocede —de un ledger a otro o dentro del mismo—,
+ * un cursor con otra forma, o un cursor por delante del último ledger que esa
+ * misma respuesta dice tener (o una respuesta que no lo dice). Nada de eso se
+ * arregla adivinando.
  */
 import type { rpc as sdkRpc } from "@stellar/stellar-sdk";
 import { xdr } from "@stellar/stellar-sdk";
@@ -324,6 +327,20 @@ export class EventIndexer {
     if (position === undefined) {
       throw new EventIndexError("CURSOR_FORMAT", "El cursor que devolvió getEvents no tiene la forma esperada.");
     }
+    /* El RPC no puede haber recorrido más allá del último ledger que él mismo dice tener. Guardar un
+     * cursor así dejaría a la fuente parada sin que nada lo diga: cada petición con él cae fuera de
+     * rango, y eso se lee como «la cadena todavía no llegó» (el `waiting` de arriba) hasta que llegue.
+     * Y sin `latestLedger` no hay con qué compararlo: tampoco se acepta. */
+    const latest = page.latestLedger;
+    if (!isLedger(latest)) {
+      throw new EventIndexError("RANGE_UNKNOWN", "getEvents no dijo cuál es su último ledger: no se puede comprobar que el cursor que devolvió no lo pasa.");
+    }
+    if (position.ledger > latest) {
+      throw new EventIndexError(
+        "CURSOR_AHEAD",
+        `getEvents devolvió un cursor en el ledger ${position.ledger}, por delante del último que esa misma respuesta dice tener (${latest}).`,
+      );
+    }
 
     const events: NewEvent[] = [];
     for (const raw of page.events ?? []) {
@@ -356,8 +373,7 @@ export class EventIndexer {
 
     const lastLedger = scannedThrough(position);
     const result = this.store.commit(source.id, { expectedCursor: source.cursor, cursor: page.cursor, lastLedger, events, gaps });
-    const caughtUp = !isLedger(page.latestLedger) || position.ledger >= page.latestLedger;
-    return { result: caughtUp ? "caught-up" : "more", ...result, lastLedger };
+    return { result: position.ledger >= latest ? "caught-up" : "more", ...result, lastLedger };
   }
 }
 

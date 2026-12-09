@@ -112,28 +112,28 @@ falla.
 | TM-DUR-01 | Migración: de vacío a la última versión; repetirla no cambia nada; un checksum alterado se detecta; una base de versión anterior migra con sus filas | `test/db/migrate.test.ts` |
 | TM-DUR-02 | Cupos, idempotencia, diario, invitaciones y cursor sobreviven a un reinicio, incluido un `SIGKILL` real del proceso | `test/durability.test.ts`, `test/events/durability.test.ts`, `test/events/indexer.test.ts`, `test/events/store.test.ts`, `test/invites/redeem.test.ts`, `test/journal/requests.test.ts`, `test/journal/sigkill.test.ts`, `test/journal/store.test.ts` |
 | TM-DUR-03 | Matriz de puntos de caída: como mucho una aplicación en cadena por tarea, y el reintento con la misma llave devuelve lo que pasó en la cadena | `test/journal/crashMatrix.test.ts`, `test/journal/requests.test.ts`, `test/journal/sigkill.test.ts`, `test/journal/startup.test.ts`, `test/journal/store.test.ts`, `test/maintenance.test.ts` |
-| TM-DUR-04 | Respaldo y restauración: la instantánea conocida verifica su checksum y deja las filas exactas esperadas | `test/db/backup.test.ts` |
+| TM-DUR-04 | Respaldo y restauración: la instantánea conocida verifica su checksum y deja las filas exactas esperadas | `test/adversarial/durabilidad.test.ts`, `test/db/backup.test.ts` |
 | TM-DUR-05 | Nunca se construye un segundo envelope mientras el primero pueda aplicarse; "no aplicado" solo se declara con prueba | `test/adversarial/envio.test.ts`, `test/db/migrate.test.ts`, `test/journal/requests.test.ts`, `test/journal/resolve.test.ts`, `test/journal/startup.test.ts`, `test/journal/store.test.ts`, `test/reads.test.ts`, `test/routes.test.ts`, `test/submit.test.ts` |
 
 ### Cupos
 
 | ID | Afirmación | Dónde se prueba |
 |---|---|---|
-| TM-LIM-01 | El cliente no elige su clave de IP: en modo socket las cabeceras se ignoran; en modo cabecera solo valen desde un proxy confiable | `test/clientIp.test.ts`, `test/clientKey.test.ts` |
+| TM-LIM-01 | El cliente no elige su clave de IP: en modo socket las cabeceras se ignoran; en modo cabecera solo valen desde un proxy confiable | `test/adversarial/privacidad-eventos.test.ts`, `test/clientIp.test.ts`, `test/clientKey.test.ts` |
 
 ### Privacidad
 
 | ID | Afirmación | Dónde se prueba |
 |---|---|---|
-| TM-LOG-01 | Los logs no contienen IP en claro, nombres, coordenadas ni códigos | `test/invites/redeem.test.ts`, `test/privacy.test.ts` |
+| TM-LOG-01 | Los logs no contienen IP en claro, nombres, coordenadas ni códigos | `test/adversarial/privacidad-eventos.test.ts`, `test/invites/redeem.test.ts`, `test/privacy.test.ts` |
 | TM-DB-01 | La base no guarda IP en claro; sales y ventanas vencidas se purgan | `test/maintenance.test.ts` |
 
 ### Índice de eventos
 
 | ID | Afirmación | Dónde se prueba |
 |---|---|---|
-| TM-EVT-01 | Cada evento del índice se guarda una sola vez, también tras un reinicio, un `SIGKILL` o una página repetida | `test/db/migrate.test.ts`, `test/events/durability.test.ts`, `test/events/indexer.test.ts`, `test/events/routes.test.ts`, `test/events/store.test.ts`, `test/maintenance.test.ts` |
-| TM-EVT-02 | Lo que el índice no pudo leer consta como hueco, y la API no presenta como completo un tramo que lo tiene | `test/db/migrate.test.ts`, `test/events/indexer.test.ts`, `test/events/routes.test.ts`, `test/events/store.test.ts`, `test/maintenance.test.ts` |
+| TM-EVT-01 | Cada evento del índice se guarda una sola vez, también tras un reinicio, un `SIGKILL` o una página repetida | `test/adversarial/privacidad-eventos.test.ts`, `test/db/migrate.test.ts`, `test/events/durability.test.ts`, `test/events/indexer.test.ts`, `test/events/routes.test.ts`, `test/events/store.test.ts`, `test/maintenance.test.ts` |
+| TM-EVT-02 | Lo que el índice no pudo leer consta como hueco, y la API no presenta como completo un tramo que lo tiene | `test/adversarial/privacidad-eventos.test.ts`, `test/db/migrate.test.ts`, `test/events/indexer.test.ts`, `test/events/routes.test.ts`, `test/events/store.test.ts`, `test/maintenance.test.ts` |
 | TM-EVT-03 | Los decodificadores solo aceptan la forma exacta de los eventos de v1; lo que no cuadra no se guarda y queda anotado | `test/events/decode.test.ts`, `test/events/indexer.test.ts`, `test/events/routes.test.ts` |
 
 Las tres últimas (`TM-EVT-…`) no vienen del plan del SOW 2: se añadieron con el índice de eventos.
@@ -173,7 +173,9 @@ dinero.
 ### Qué lo acota
 
 - **Cupos del lado del servidor** ([tabla](api.md#límites-y-cupos)):
-  - por IP y minuto: 60, en cualquier ruta (los 404 también cuentan);
+  - por IP y minuto: 60, en cualquier ruta (los 404 también cuentan). Queda fuera lo que el
+    servidor HTTP de Node corta antes de que haya una petición (HTTP mal formado, cabeceras de más
+    de 16 KiB, un `CONNECT`): no cuenta, sale sin el sobre de error y no deja línea de log;
   - por IP y día: faucet 10, registro 10, vault 20. Una sola IP ya no puede agotar el cupo global
     de faucet ni de registro;
   - por IP y hora: 10 canjes de invitación rechazados; la cuenta empieza de cero a las 00:00 UTC

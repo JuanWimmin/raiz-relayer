@@ -1,7 +1,8 @@
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { type CliIo, USAGE, runCli } from "../src/cli/run.js";
+import { fileStamp } from "../src/db/backup.js";
 import { type Migration, inspectSchema, migrate } from "../src/db/migrate.js";
 import { MIGRATIONS } from "../src/db/migrations/index.js";
 import { openDatabase } from "../src/db/open.js";
@@ -124,6 +125,21 @@ describe("raiz-relayer (CLI)", () => {
     const over = cli(["restore", snapshot, "--db", target]);
     expect(over.code).toBe(0);
     expect(over.out[3]).toMatch(/la base anterior quedó guardada en .*relayer\.db\.pre-restore-/);
+  });
+
+  it("restore encima de una base dañada la aparta y dice dónde quedó", () => {
+    const dir = tmpDir();
+    const file = join(dir, "relayer.db");
+    expect(cli(["migrate"], { DATABASE_PATH: file }).code).toBe(0);
+    const snapshot = join(dir, "lunes.snapshot");
+    expect(cli(["backup", snapshot], { DATABASE_PATH: file }).code).toBe(0);
+    const bytes = readFileSync(file);
+    writeFileSync(file, bytes.fill(0xff, 100, bytes.readUInt16BE(16)));
+
+    const restore = cli(["restore", snapshot, "--db", file]);
+    expect(restore.code).toBe(0);
+    expect(restore.out[3]).toBe(`  la base anterior estaba dañada: quedó apartada en ${file}.damaged-${fileStamp(T0)}`);
+    expect(restore.out).toHaveLength(4);
   });
 
   it("backup no crea una base que no existe", () => {

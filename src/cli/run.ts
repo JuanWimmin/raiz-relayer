@@ -144,6 +144,7 @@ function cmdRestore(dbPath: string, snapshot: string, io: CliIo): number {
       : `  esquema migrado de la versión ${r.fromVersion} a la ${r.toVersion}`,
   );
   if (r.replaced !== null) io.out(`  la base anterior quedó guardada en ${r.replaced.path}`);
+  if (r.setAside !== null) io.out(`  la base anterior estaba dañada: quedó apartada en ${r.setAside}`);
   return 0;
 }
 

@@ -4,8 +4,19 @@
  * La capa HTTP solo conoce `StellarService` (src/types.ts); en tests se
  * inyecta un servicio falso. Todo error sale con el envelope
  * `{ ok:false, error:{ code, message, retryable, details? } }` — también los
- * que genera el propio Fastify (404, 413, JSON malformado) y el plugin de
- * rate-limit por IP.
+ * que genera el propio Fastify (404, 413, JSON malformado, una URL que no se
+ * puede decodificar) y el plugin de rate-limit por IP.
+ *
+ * El cupo por IP y minuto se cuenta una vez por petición y antes de que nada
+ * pueda rechazarla (ver `countPerIp`): cuenta igual la que llega a una ruta
+ * que la que se rechaza por su URL, su método o su cuerpo. Queda fuera lo que
+ * no llega a esta app como una petición: lo que el servidor HTTP de Node
+ * corta por no ser HTTP válido (la línea de petición o las cabeceras mal
+ * formadas, más de 16 KiB de cabeceras, HTTP/1.1 sin `Host`, un `CONNECT`) y
+ * lo que llega mientras el proceso se cierra (el 503 de Fastify). Eso no
+ * lleva el envelope ni cuenta en el cupo, y la conexión se cierra. Si lo mal
+ * formado es el cuerpo (un `chunked` roto), la petición ya contó, pero la
+ * respuesta es ese mismo 400 sin envelope.
  *
  * Las rutas públicas no llevan autenticación: desde la 0.3.0 el relayer es un
  * servicio público de testnet y los POST no piden API key (la cabecera
@@ -49,6 +60,7 @@
  */
 import Fastify, {
   type FastifyBaseLogger,
+  type FastifyError,
   type FastifyInstance,
   type FastifyReply,
   type FastifyRequest,
@@ -165,6 +177,14 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
      * operación firmada más que nadie documentó: se apagan. Un HEAD responde
      * 404, como cualquier ruta que no existe. */
     exposeHeadRoutes: false,
+    /* Lo que el router rechaza sin llegar a una ruta (una URL que no se puede
+     * decodificar) no pasa por ningún hook ni por el setErrorHandler. Sin esto
+     * lo contesta Fastify por su cuenta: con otro cuerpo, sin línea de log y
+     * sin contar en el cupo por IP. */
+    frameworkErrors: (error, req, reply) => {
+      // Último recurso: una promesa rechazada sin dueño tumbaría el proceso.
+      rejectUnrouted(error, req as unknown as FastifyRequest, reply as unknown as FastifyReply).catch(() => reply.raw.destroy());
+    },
     /* Sin `trustProxy`: Fastify no interpreta `X-Forwarded-*`. La IP del
      * cliente la resuelve `createClientIpResolver` con la configuración
      * explícita de `config.clientIp`, y nada más lee `req.ip`. */
@@ -185,25 +205,36 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   });
   const pseudonyms = new ClientPseudonyms(state.salts, now);
   const clientKeys = new WeakMap<object, string>();
+  /* Aparte del decorador porque `rejectUnrouted` recibe la petición básica de
+   * Fastify, que no lleva `clientKey`. */
+  const clientKeyOf = (req: FastifyRequest): string => {
+    let key = clientKeys.get(req.raw);
+    if (key === undefined) {
+      key = pseudonyms.of(resolveIp(req));
+      clientKeys.set(req.raw, key);
+    }
+    return key;
+  };
   app.decorateRequest("clientKey", {
     getter(this: FastifyRequest): string {
-      let key = clientKeys.get(this.raw);
-      if (key === undefined) {
-        key = pseudonyms.of(resolveIp(this));
-        clientKeys.set(this.raw, key);
-      }
-      return key;
+      return clientKeyOf(this);
     },
   });
 
   /* Capa por IP y minuto, con la misma clave. Se queda en memoria: su ventana
    * dura menos que un reinicio. El plugin LANZA lo que devuelva
    * errorResponseBuilder, así que devolvemos un RelayerError y el
-   * setErrorHandler lo serializa como cualquier otro. */
+   * setErrorHandler lo serializa como cualquier otro.
+   *
+   * `global: false`: el plugin no engancha nada por su cuenta. En modo global
+   * pone el limitador en cada ruta, pero no en el handler del 404, y colgarlo
+   * ahí como `preHandler` deja sin contar todo lo que Fastify rechaza antes de
+   * llegar a él. Se cuenta en un solo sitio, `countPerIp`, aquí abajo. */
   await app.register(rateLimit, {
+    global: false,
     max: config.rates.perIpPerMinute,
     timeWindow: "1 minute",
-    keyGenerator: (req) => req.clientKey,
+    keyGenerator: clientKeyOf,
     addHeaders: {
       "x-ratelimit-limit": true,
       "x-ratelimit-remaining": true,
@@ -215,6 +246,62 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         retryAfterSeconds: Math.max(1, Math.ceil(ctx.ttl / 1000)),
       }),
   });
+
+  /* El cupo por IP y minuto se cuenta UNA vez por petición y antes de que nada
+   * pueda rechazarla: en `onRequest` y a nivel de la instancia. Por ahí pasa
+   * todo lo que el router despacha, tenga ruta o no (el contexto del 404
+   * hereda los hooks de la instancia), y pasa antes de mirar el método y de
+   * leer el cuerpo. Un JSON roto, un cuerpo demasiado grande o un `QUERY` sin
+   * Content-Type hacia una ruta que no existe se rechazan con la petición ya
+   * contada. Lo que ni siquiera se despacha lo cuenta `rejectUnrouted`. */
+  const countPerIp = app.rateLimit();
+  app.addHook("onRequest", countPerIp);
+
+  /* Un `Expect` que no es `100-continue`: sin esto, Node lo contesta él solo
+   * con un 417 vacío y no le entrega la petición a la app, así que no contaría
+   * en el cupo ni dejaría línea de log, y por una misma conexión se podría
+   * repetir sin límite. Se atiende como cualquier otra petición, sin esa
+   * expectativa: el 417 es opcional (RFC 9110, 10.1.1). */
+  app.server.on("checkExpectation", (req, res) => app.routing(req, res));
+
+  /* Lo que el router rechaza sin llegar a una ruta: una URL que no se puede
+   * decodificar (`FST_ERR_BAD_URL`). Fastify manda aquí también un parámetro
+   * de ruta demasiado largo y una restricción asíncrona que falla, pero
+   * ninguna ruta de esta app tiene parámetros ni restricciones (si alguna los
+   * tuviera, lo primero saldría como VALIDATION_ERROR y lo segundo como
+   * INTERNAL). La petición que llega aquí es la
+   * básica de Fastify, sin hooks y sin `clientKey`, y su "incoming request"
+   * sale sin seudónimo. Se hace a mano lo que en las demás hace el ciclo de
+   * vida: contar en el cupo por IP, responder con el envelope y dejar una
+   * línea con el seudónimo y el resultado (con la misma forma de `req` y de
+   * `res` que las demás líneas). Del error solo se escribe el código: su
+   * mensaje repite la URL que mandó el cliente. */
+  async function rejectUnrouted(error: FastifyError, req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    let client: string | undefined;
+    let failure: RelayerError;
+    try {
+      client = clientKeyOf(req);
+      await countPerIp.call(app, req, reply);
+      const status = error.statusCode ?? 500;
+      if (status < 400 || status > 499) throw new Error(`el router falló sin que la petición tenga la culpa (${error.code})`);
+      const message = error.code === "FST_ERR_BAD_URL" ? "URL inválida: no se puede decodificar." : "URL inválida.";
+      failure = new RelayerError("VALIDATION_ERROR", message, { fastifyCode: error.code });
+    } catch (e) {
+      if (isRelayerError(e)) {
+        failure = e;
+      } else {
+        req.log.error({ err: e, fastifyCode: error.code }, "error no controlado en la request");
+        failure = new RelayerError("INTERNAL", "Error interno del relayer.");
+      }
+    }
+    sendRelayerError(reply, failure);
+    /* `req` va como lo espera el serializador (src/logger.ts): el método y el
+     * seudónimo; sin ruta, porque ninguna la atendió. */
+    req.log.info(
+      { req: { method: req.method, clientKey: client }, res: reply, fastifyCode: error.code },
+      "petición rechazada sin llegar a una ruta",
+    );
+  }
 
   const limits = makeLimits(config, new RateLimiter({ store: state.quotas, now }));
   const relayDeps: RelayDeps = { state, service, inFlight: new InFlightRequests(), ttlMs: config.idempotencyTtlMs };
@@ -271,11 +358,9 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     return sendRelayerError(reply, new RelayerError("INTERNAL", "Error interno del relayer."));
   });
 
-  /* El handler 404 NO pasa por el limitador global del plugin (documentado en
-   * @fastify/rate-limit): hay que engancharlo a mano como preHandler, si no
-   * cualquier ruta inexistente es tráfico ilimitado. Cada 404 cuenta en el
-   * mismo cubo por IP que el resto de rutas. */
-  app.setNotFoundHandler({ preHandler: app.rateLimit() }, (req, reply) =>
+  /* Cada 404 cuenta en el mismo cubo por IP que el resto de rutas: el hook
+   * `onRequest` de la instancia (`countPerIp`) corre también en este handler. */
+  app.setNotFoundHandler((req, reply) =>
     sendRelayerError(reply, new RelayerError("NOT_FOUND", "Ruta no encontrada.", { method: req.method })),
   );
 

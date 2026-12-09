@@ -14,10 +14,11 @@ export interface Holder {
 
 /**
  * Lanza otro proceso de Node que abre la base y la mantiene abierta. Resuelve
- * cuando ese proceso ya la tiene abierta (y, si `rows` > 0, con sus filas confirmadas).
+ * cuando ese proceso ya la tiene abierta (y, si `rows` > 0, con sus filas
+ * confirmadas; con `checkpoint`, ya pasadas al archivo principal).
  */
-export function startHolder(dbPath: string, rows = 0): Promise<Holder> {
-  const child = fork(HOLDER, [dbPath, String(rows)], {
+export function startHolder(dbPath: string, rows = 0, options: { checkpoint?: boolean } = {}): Promise<Holder> {
+  const child = fork(HOLDER, [dbPath, String(rows), ...(options.checkpoint === true ? ["checkpoint"] : [])], {
     execArgv: ["--import", "tsx"],
     stdio: ["ignore", "inherit", "inherit", "ipc"],
   });
