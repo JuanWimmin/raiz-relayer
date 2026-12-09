@@ -956,8 +956,10 @@ Responde a lo que los tests unitarios no pueden ver —¿esta versión, con el S
 entiende la red de hoy?— ejecutando los caminos del servicio: `getHealth` y `getNetwork`,
 `networkInfo()`, `getLatestLedger()` decodificando el ledger (el canario del XDR), `GET /v1/health`
 con la app real en memoria y un firmante desechable (por eso ahí sale `signerAuthorized: false`),
-`Pool.get_merchant` por simulación, y las lecturas con las que el [diario](#cómo-se-decide-qué-pasó-con-un-sobre)
-decide qué pasó con un sobre: `getTransaction` de un hash que la red no conoce (con la hora del
+`Pool.get_merchant` por simulación, la lectura previa del canje de una invitación
+(`Governance.mint_resident` simulada para una dirección nueva y para un territorio que no existe;
+con `SONDA_RESIDENTE=<dirección>`, también para una que ya es residente), y las lecturas con las
+que el [diario](#cómo-se-decide-qué-pasó-con-un-sobre) decide qué pasó con un sobre: `getTransaction` de un hash que la red no conoce (con la hora del
 último ledger y la del más antiguo que conserva el RPC), la secuencia de la cuenta admin y la
 búsqueda por hash en Horizon. Al final mide —no calcula— el TTL de la instancia y del
 código de cada contrato de `deployments`, con la cadencia real de la red. Sale con código 1 si
