@@ -255,6 +255,47 @@ describe("canje de una invitación", () => {
     expect(chain.minted).toHaveLength(1);
   });
 
+  it("[TM-INV-06] la carrera de verdad: las dos direcciones ven el código libre antes de que ninguna lo reserve, y aun así se emite una sola credencial", async () => {
+    // En los otros tests la segunda petición ya encuentra el código reservado cuando lo mira. Aquí no:
+    // las dos pasan esa comprobación, y lo único que separa a la segunda de una doble emisión es la reserva.
+    const { chain, relayer } = await scene();
+    const {
+      codes: [code],
+      ids: [id],
+    } = issueCodes(relayer.state, 1);
+    const slow = freshAddr();
+    const fast = freshAddr();
+
+    // La primera ve el código libre y su lectura previa se queda esperando al RPC.
+    chain.freezeAt = "getAccount";
+    const slowRes = redeem(relayer, code, slow);
+    await flush();
+    expect(chain.frozen).toBe(true);
+    expect(relayer.state.invites.get(id)).toMatchObject({ status: "issued", residentAddress: null });
+
+    // La segunda también lo ve libre, lo reserva y firma; su sobre se queda sin salir.
+    chain.freezeAt = "send:before";
+    const fastRes = redeem(relayer, code, fast);
+    await flush();
+    expect(relayer.state.invites.get(id)).toMatchObject({ status: "reserved", residentAddress: fast });
+    expect(relayer.jobs()).toHaveLength(1);
+
+    // El RPC contesta a las dos. La primera sigue donde estaba: después de haber visto el código libre.
+    chain.release();
+    const [late, won] = await drive(Promise.all([slowRes, fastRes]));
+    expect(won.statusCode).toBe(200);
+    expect(late.statusCode).toBe(409);
+    expect(errorOf(late)).toMatchObject({ code: "INVITE_IN_USE", retryable: true });
+
+    expect(chain.minted.map((mint) => mint.address)).toEqual([fast]);
+    expect(relayer.state.invites.get(id)).toMatchObject({ status: "redeemed", residentAddress: fast });
+    // De la que llegó tarde no quedó tarea ni cupo de credenciales: su unidad se deshizo entera.
+    expect(relayer.jobs()).toMatchObject([{ state: "succeeded" }]);
+    expect(mintQuotaUsed(relayer)).toBe(1);
+    expect(failuresCounted(relayer)).toBe(1);
+    expect(chain.violations).toEqual([]);
+  });
+
   it("[TM-INV-06] diez peticiones a la vez con el mismo código, de cinco direcciones: una emisión", async () => {
     const { chain, relayer } = await scene({ REDEEM_FAILURES_PER_IP_PER_HOUR: "100" });
     const {
