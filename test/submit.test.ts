@@ -23,7 +23,7 @@ import { APP_KEY_UNUSED_WARNING, loadConfig, redactConfig, type Config } from ".
 import { RelayerError } from "../src/errors.js";
 import { createLogger } from "../src/logger.js";
 import { SerialQueue } from "../src/queue.js";
-import type { ContractRpcLike, HorizonLike } from "../src/stellar/reads.js";
+import { VERIFIED_PROTOCOL, type ContractRpcLike, type HorizonLike, type NetworkRpcLike } from "../src/stellar/reads.js";
 import { createStellarService } from "../src/stellar/service.js";
 import type { SignerAccountLike } from "../src/stellar/signer.js";
 import { submitTransaction, type RpcLike, type SubmitDeps, type SubmitSpec } from "../src/stellar/submit.js";
@@ -133,8 +133,14 @@ const simError = (error: string): sdkRpc.Api.SimulateTransactionResponse =>
  * `latencyMs` + `tick`: cada llamada "tarda" avanzando el reloj falso, para
  * probar el presupuesto de tiempo (ensureBudget) sin dormir.
  */
-class FakeRpc implements RpcLike, ContractRpcLike {
+class FakeRpc implements RpcLike, ContractRpcLike, NetworkRpcLike {
   getAccountCalls = 0;
+  /** Veces que se llamó a getLatestLedger (el health NO debe usarlo: decodifica XDR). */
+  latestLedgerCalls = 0;
+  /** Si se define, getLatestLedger lanza esto (un SDK que no entiende la cabecera del ledger). */
+  latestLedgerError: Error | undefined;
+  /** Protocolo que anuncia la red en getNetwork. */
+  protocolVersion = "28";
   simulated: Transaction[] = [];
   sentXdrs: string[] = [];
   getCalls = 0;
@@ -177,10 +183,15 @@ class FakeRpc implements RpcLike, ContractRpcLike {
   }
   async getLatestLedger(): Promise<sdkRpc.Api.GetLatestLedgerResponse> {
     this.tick(this.latencyMs);
+    this.latestLedgerCalls += 1;
+    if (this.latestLedgerError) throw this.latestLedgerError;
     return { id: "x", sequence: 100, protocolVersion: "28", closeTime: "1" } as unknown as sdkRpc.Api.GetLatestLedgerResponse;
   }
   async getNetwork(): Promise<{ passphrase: string; protocolVersion: string }> {
-    return { passphrase: Networks.TESTNET, protocolVersion: "28" };
+    return { passphrase: Networks.TESTNET, protocolVersion: this.protocolVersion };
+  }
+  async getHealth(): Promise<{ status: string; latestLedger: number }> {
+    return { status: "healthy", latestLedger: 100 };
   }
   async getContractInstance(contractId: string): Promise<unknown> {
     this.tick(this.latencyMs);
@@ -1130,5 +1141,45 @@ describe("createStellarService — preflights del faucet y orden assertCapacity 
     // Al volver Horizon, el estado verificado sigue ahí.
     horizon.failWith = undefined;
     expect((await service.health()).signerAuthorized).toBe(true);
+  });
+
+  it("(14d) health(): no llama a getLatestLedger — un SDK que no sabe decodificar la cabecera del ledger no tumba el health", async () => {
+    // Regresión del Protocolo 30: con el SDK 17.0.1, getLatestLedger lanzaba
+    // este error en cada ledger de testnet y /v1/health respondía 503.
+    const rpc = new FakeRpc();
+    rpc.latestLedgerError = new Error("StellarValue.ext.v: unknown enum value 3");
+    rpc.protocolVersion = "30";
+    const service = makeService(rpc, fundedHorizon());
+
+    expect(await service.health()).toMatchObject({ protocolVersion: 30, latestLedger: 100 });
+    expect(rpc.latestLedgerCalls).toBe(0);
+  });
+
+  it("(14e) health(): si la red va por delante del protocolo verificado, sigue respondiendo y avisa UNA vez por protocolo", async () => {
+    const warn = vi.fn();
+    const spy = { ...logger, warn, info: vi.fn(), error: vi.fn() } as unknown as typeof logger;
+    const rpc = new FakeRpc();
+    const service = createStellarService({
+      config,
+      signerKeypair,
+      logger: spy,
+      clients: { rpc: rpc as unknown as sdkRpc.Server, horizon: fundedHorizon() as unknown as Horizon.Server },
+    });
+    const protocolWarnings = () => warn.mock.calls.filter(([fields]) => (fields as { verifiedProtocol?: number }).verifiedProtocol !== undefined);
+
+    rpc.protocolVersion = String(VERIFIED_PROTOCOL);
+    await service.health();
+    expect(protocolWarnings()).toHaveLength(0);
+
+    rpc.protocolVersion = String(VERIFIED_PROTOCOL + 1);
+    expect((await service.health()).protocolVersion).toBe(VERIFIED_PROTOCOL + 1);
+    await service.health();
+    expect(protocolWarnings()).toHaveLength(1);
+    expect(protocolWarnings()[0]?.[0]).toMatchObject({ protocolVersion: VERIFIED_PROTOCOL + 1, verifiedProtocol: VERIFIED_PROTOCOL });
+
+    // Otro upgrade: otro aviso.
+    rpc.protocolVersion = String(VERIFIED_PROTOCOL + 2);
+    await service.health();
+    expect(protocolWarnings()).toHaveLength(2);
   });
 });

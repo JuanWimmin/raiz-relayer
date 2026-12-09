@@ -1,0 +1,416 @@
+/**
+ * sonda.ts — ¿esta versión del relayer entiende la red REAL? Sin secretos.
+ *
+ *   npm run sonda                      # testnet (RPC_URL / HORIZON_URL opcionales)
+ *   SONDA_OUT=sonda.json npm run sonda # además escribe el resultado en JSON
+ *
+ * Por qué existe: los tests unitarios corren contra un RPC falso, así que no
+ * pueden ver que la red cambió de protocolo y el SDK del lockfile ya no
+ * decodifica sus ledgers. Eso pasó con el Protocolo 30 y `/v1/health` estuvo
+ * semanas en 503 sin que nada en CI se enterara. La sonda ejecuta contra la
+ * red los mismos caminos que usa el servicio:
+ *
+ *   1. getHealth + getNetwork (JSON plano)         → lo que lee /v1/health
+ *   2. networkInfo() del propio relayer            → la función de producción
+ *   3. getLatestLedger() DECODIFICANDO el ledger   → canario de XDR del SDK
+ *   4. GET /v1/health por HTTP (app real, en memoria, firmante desechable)
+ *   5. get_merchant por simulación                 → canario del camino de simulación
+ *   6. TTL de las instancias y del código de los contratos de deployments,
+ *      y qué tendría que restaurar (y cuánto costaría) una llamada real
+ *
+ * No firma ni envía nada. `loadConfig` exige una clave: se usa una ALEATORIA
+ * generada aquí, aunque el entorno traiga RELAYER_ADMIN_SECRET; por eso el
+ * health de la sonda dice `signerAuthorized: false` (esperado).
+ *
+ * Código de salida: 1 si falla cualquier comprobación (el relayer no podría
+ * operar, o no se pudo leer el estado). El TTL del punto 6 se informa y, si a
+ * alguna entrada le quedan menos de 14 días, se marca como aviso sin fallar;
+ * con SONDA_TTL_MIN_DIAS > 0 sí falla por debajo de esos días (así el job
+ * programado avisa ANTES de que el estado se archive).
+ */
+import { readFileSync, writeFileSync } from "node:fs";
+import { BASE_FEE, Contract, Keypair, TransactionBuilder, rpc as sdkRpc, scValToNative, xdr } from "@stellar/stellar-sdk";
+import { buildApp } from "../src/app.js";
+import { loadConfig, type Config } from "../src/config.js";
+import { createLogger } from "../src/logger.js";
+import { createClients } from "../src/stellar/client.js";
+import { VERIFIED_PROTOCOL, merchantExists, networkInfo } from "../src/stellar/reads.js";
+import { createStellarService } from "../src/stellar/service.js";
+
+/** Versión INSTALADA del SDK (el paquete no exporta su package.json: se lee del disco). */
+const sdkVersion = (
+  JSON.parse(readFileSync(new URL("../node_modules/@stellar/stellar-sdk/package.json", import.meta.url), "utf8")) as { version: string }
+).version;
+
+type Status = "ok" | "aviso" | "fallo";
+interface Check {
+  id: string;
+  title: string;
+  status: Status;
+  detail: string;
+  data?: Record<string, unknown>;
+}
+
+const checks: Check[] = [];
+const inActions = process.env.GITHUB_ACTIONS === "true";
+const ttlMinDays = Number(process.env.SONDA_TTL_MIN_DIAS ?? "0");
+
+function describe(e: unknown): string {
+  if (e instanceof Error) {
+    // fetch dice solo "fetch failed"; el motivo (ECONNREFUSED, ENOTFOUND…) va en `cause`.
+    const cause = (e as { cause?: { code?: unknown; message?: unknown } }).cause;
+    const why = typeof cause?.code === "string" ? cause.code : typeof cause?.message === "string" ? cause.message : undefined;
+    return `${e.name}: ${e.message}${why ? ` (${why})` : ""}`;
+  }
+  if (typeof e === "object" && e !== null) {
+    try {
+      return JSON.stringify(e).slice(0, 400);
+    } catch {
+      return Object.prototype.toString.call(e);
+    }
+  }
+  return String(e);
+}
+
+/** Tres intentos con espera: un parpadeo de la red pública no debe poner el job en rojo. */
+async function retrying<T>(fn: () => Promise<T>, attempts = 3, waitMs = 2_500): Promise<T> {
+  let last: unknown;
+  for (let i = 1; i <= attempts; i += 1) {
+    try {
+      return await fn();
+    } catch (e) {
+      last = e;
+      if (i < attempts) await new Promise((resolve) => setTimeout(resolve, waitMs * i));
+    }
+  }
+  throw last;
+}
+
+async function check(
+  id: string,
+  title: string,
+  run: () => Promise<{ status?: Status; detail: string; data?: Record<string, unknown> }>,
+): Promise<void> {
+  let result: Check;
+  try {
+    const r = await run();
+    result = { id, title, status: r.status ?? "ok", detail: r.detail, ...(r.data ? { data: r.data } : {}) };
+  } catch (e) {
+    result = { id, title, status: "fallo", detail: describe(e) };
+  }
+  checks.push(result);
+  const mark = result.status === "ok" ? "✔" : result.status === "aviso" ? "▲" : "✘";
+  console.log(`${mark} [${id}] ${title}\n    ${result.detail.replace(/\n/g, "\n    ")}`);
+  if (inActions && result.status !== "ok") {
+    const level = result.status === "fallo" ? "error" : "warning";
+    console.log(`::${level} title=sonda ${id}::${title} — ${result.detail.replace(/\n/g, " · ")}`);
+  }
+}
+
+function days(ledgers: number, secondsPerLedger: number): number {
+  return Math.round(((ledgers * secondsPerLedger) / 86_400) * 10) / 10;
+}
+
+/** "180 d", o en horas si no llega a un día ("1 h"). */
+function duration(ledgers: number, secondsPerLedger: number): string {
+  const seconds = ledgers * secondsPerLedger;
+  return seconds >= 86_400 ? `${days(ledgers, secondsPerLedger)} d` : `${Math.round((seconds / 3_600) * 10) / 10} h`;
+}
+
+async function main(): Promise<void> {
+  // Clave desechable: nunca la del entorno. La sonda no firma nada.
+  const { config } = loadConfig({
+    ...process.env,
+    NETWORK: process.env.NETWORK ?? "testnet",
+    RELAYER_ADMIN_SECRET: Keypair.random().secret(),
+    LOG_LEVEL: "silent",
+  });
+  const logger = createLogger("silent");
+  const clients = createClients(config);
+  const server = clients.rpc;
+
+  console.log(
+    `sonda raiz-relayer ${config.version} · @stellar/stellar-sdk ${sdkVersion} · Node ${process.version}\n` +
+      `red: ${config.network} · RPC: ${config.rpcUrl} · protocolo verificado: ${VERIFIED_PROTOCOL}\n`,
+  );
+
+  let protocolVersion = 0;
+  let latestLedger = 0;
+  let secondsPerLedger = 5; // se sustituye por el valor medido en cuanto se conoce
+
+  await check("rpc.getHealth", "el RPC se declara healthy (JSON plano, sin XDR)", async () => {
+    const h = await retrying(() => server.getHealth());
+    latestLedger = h.latestLedger;
+    return {
+      detail: `status=${h.status} latestLedger=${h.latestLedger} oldestLedger=${h.oldestLedger} retención=${h.ledgerRetentionWindow} ledgers`,
+      data: { ...h },
+    };
+  });
+
+  await check("rpc.getNetwork", "el RPC es de la red configurada", async () => {
+    const n = await retrying(() => server.getNetwork());
+    protocolVersion = Number(n.protocolVersion);
+    if (n.passphrase !== config.networkPassphrase) {
+      return { status: "fallo", detail: `passphrase "${n.passphrase}" ≠ "${config.networkPassphrase}"` };
+    }
+    const ahead = protocolVersion > VERIFIED_PROTOCOL;
+    return {
+      status: ahead ? "aviso" : "ok",
+      detail:
+        `protocolVersion=${protocolVersion}` +
+        (ahead ? ` — la red va por delante del protocolo verificado (${VERIFIED_PROTOCOL}): si el resto de la sonda pasa, sube VERIFIED_PROTOCOL` : ""),
+      data: { protocolVersion, passphrase: n.passphrase },
+    };
+  });
+
+  await check("rpc.getVersionInfo", "versión del nodo RPC (informativo)", async () => {
+    const v = await retrying(() => server.getVersionInfo());
+    return { detail: `rpc=${v.version} core=${v.captiveCoreVersion} protocolo=${v.protocolVersion}`, data: { ...v } };
+  });
+
+  await check("relayer.networkInfo", "networkInfo() — la lectura de red de /v1/health", async () => {
+    const info = await retrying(() => networkInfo(server, config.networkPassphrase, logger));
+    return { detail: `protocolVersion=${info.protocolVersion} latestLedger=${info.latestLedger}`, data: { ...info } };
+  });
+
+  await check("sdk.getLatestLedger", "el SDK instalado decodifica el último ledger (cabecera + metadatos del cierre)", async () => {
+    const l = await retrying(() => server.getLatestLedger());
+    const header = l.headerXdr;
+    return {
+      detail:
+        `sequence=${l.sequence} ledgerVersion=${header.ledgerVersion} closeTime=${String(l.closeTime)} ` +
+        `scpValue.ext=${header.scpValue.ext.type} metadatos=${l.metadataXdr.type}`,
+      data: { sequence: l.sequence, ledgerVersion: header.ledgerVersion, scpValueExt: header.scpValue.ext.type, closeMeta: l.metadataXdr.type },
+    };
+  });
+
+  await check("relayer.health", "GET /v1/health responde 200 ok:true contra la red real", async () => {
+    const service = createStellarService({ config, signerKeypair: Keypair.random(), logger, clients });
+    const app = await buildApp({ config, service, logger });
+    try {
+      const res = await retrying(async () => {
+        const r = await app.inject({ method: "GET", url: "/v1/health" });
+        if (r.statusCode !== 200) throw new Error(`HTTP ${r.statusCode}: ${r.body.slice(0, 300)}`);
+        return r;
+      });
+      const body = res.json() as {
+        ok: boolean;
+        protocolVersion: number;
+        protocolVerified: boolean;
+        signerAuthorized: boolean | null;
+        faucet: { enabled: boolean; adminUsdcStroops: string };
+        version: string;
+      };
+      if (body.ok !== true) return { status: "fallo", detail: `ok=${String(body.ok)}` };
+      return {
+        detail:
+          `ok=true version=${body.version} protocolVersion=${body.protocolVersion} protocolVerified=${String(body.protocolVerified)} ` +
+          `faucet.enabled=${String(body.faucet.enabled)} adminUsdcStroops=${body.faucet.adminUsdcStroops} ` +
+          `signerAuthorized=${String(body.signerAuthorized)} (false es lo esperado: la sonda usa una clave desechable)`,
+        data: { ...body },
+      };
+    } finally {
+      await app.close();
+    }
+  });
+
+  await check("relayer.simulacion", "lectura por simulación: Pool.get_merchant de una dirección nueva → no existe", async () => {
+    const exists = await retrying(() => merchantExists(server, config, Keypair.random().publicKey(), logger));
+    return exists
+      ? { status: "aviso", detail: "la simulación pide restaurar entradas del Pool (estado archivado): revisa el TTL" }
+      : { detail: "simulate + eventos de diagnóstico decodificados; Pool responde MerchantNotFound (#4)" };
+  });
+
+  await ttlReport(server, config, () => ({ latestLedger, secondsPerLedger }), (s) => (secondsPerLedger = s));
+
+  const failed = checks.filter((c) => c.status === "fallo");
+  const warned = checks.filter((c) => c.status === "aviso");
+  console.log(
+    `\nresultado: ${checks.length - failed.length - warned.length} ok · ${warned.length} avisos · ${failed.length} fallos` +
+      (protocolVersion ? ` · red en protocolo ${protocolVersion}` : ""),
+  );
+  if (process.env.SONDA_OUT) {
+    writeFileSync(
+      process.env.SONDA_OUT,
+      JSON.stringify(
+        { ranAt: new Date().toISOString(), relayer: config.version, stellarSdk: sdkVersion, node: process.version, network: config.network, rpcUrl: config.rpcUrl, verifiedProtocol: VERIFIED_PROTOCOL, checks },
+        (_k, v: unknown) => (typeof v === "bigint" ? v.toString() : v),
+        2,
+      ),
+    );
+    console.log(`resultado escrito en ${process.env.SONDA_OUT}`);
+  }
+  process.exitCode = failed.length > 0 ? 1 : 0;
+}
+
+/**
+ * TTL real (medido, no calculado) de la instancia y del código de cada contrato.
+ * Desde el Protocolo 23 una entrada archivada se restaura sola dentro de la
+ * transacción que la toca, pero la restauración la paga quien firma esa
+ * transacción y la entrada vuelve con el TTL mínimo: conviene extender antes.
+ * Extender no requiere ser admin: cualquiera puede enviar ExtendFootprintTTL.
+ */
+async function ttlReport(
+  server: sdkRpc.Server,
+  config: Config,
+  ctx: () => { latestLedger: number; secondsPerLedger: number },
+  setCadence: (secondsPerLedger: number) => void,
+): Promise<void> {
+  await check("red.cadencia", "cadencia y límites de archivado de la red (para convertir ledgers en días)", async () => {
+    const setting = (id: xdr.ConfigSettingId) => xdr.LedgerKey.configSetting(new xdr.LedgerKeyConfigSetting({ configSettingId: id }));
+    const res = await retrying(() =>
+      server.getLedgerEntries(setting(xdr.ConfigSettingId.configSettingStateArchival), setting(xdr.ConfigSettingId.configSettingScpTiming)),
+    );
+    let archival: xdr.StateArchivalSettings | undefined;
+    let targetMs: number | undefined;
+    for (const entry of res.entries) {
+      if (entry.val.type !== "configSetting") continue;
+      const cs = entry.val.configSetting;
+      if (cs.type === "configSettingStateArchival") archival = cs.stateArchivalSettings;
+      if (cs.type === "configSettingScpTiming") targetMs = cs.contractScpTiming.ledgerTargetCloseTimeMilliseconds;
+    }
+    // Cadencia MEDIDA sobre la ventana de retención del RPC; el objetivo de la red es solo referencia.
+    const { latestLedger } = ctx();
+    const page = await retrying(() => server.getLedgers({ startLedger: latestLedger, pagination: { limit: 1 } }));
+    const span = Number(page.latestLedger) - Number(page.oldestLedger);
+    const measured = span > 0 ? (Number(page.latestLedgerCloseTime) - Number(page.oldestLedgerCloseTime)) / span : NaN;
+    if (Number.isFinite(measured) && measured > 0) setCadence(measured);
+    else if (targetMs) setCadence(targetMs / 1000);
+    const s = ctx().secondsPerLedger;
+    return {
+      detail:
+        `cadencia medida=${Number.isFinite(measured) ? measured.toFixed(3) : "n/d"} s/ledger sobre ${span} ledgers` +
+        ` · objetivo de la red=${targetMs ?? "n/d"} ms` +
+        (archival
+          ? ` · maxEntryTtl=${archival.maxEntryTtl} (${duration(archival.maxEntryTtl, s)}) · minPersistentTtl=${archival.minPersistentTtl} (${duration(archival.minPersistentTtl, s)}) · minTemporaryTtl=${archival.minTemporaryTtl} (${duration(archival.minTemporaryTtl, s)})`
+          : " · configuración de archivado no disponible"),
+      data: {
+        measuredSecondsPerLedger: Number.isFinite(measured) ? measured : null,
+        targetCloseTimeMs: targetMs ?? null,
+        maxEntryTtl: archival?.maxEntryTtl ?? null,
+        minPersistentTtl: archival?.minPersistentTtl ?? null,
+        minTemporaryTtl: archival?.minTemporaryTtl ?? null,
+      },
+    };
+  });
+
+  const roles = ["pool", "governance", "treasury", "rewards", "yield_adapter"] as const;
+  await check("ttl.contratos", "TTL de la instancia y del código de cada contrato de deployments", async () => {
+    const instanceKeys = roles.map((role) => new Contract(config.contracts[role]).getFootprint());
+    const instances = await retrying(() => server.getLedgerEntries(...instanceKeys));
+    const latest = instances.latestLedger;
+    const s = ctx().secondsPerLedger;
+    const b64 = (k: xdr.LedgerKey) => k.toXdr("base64");
+    const found = new Map(instances.entries.map((e) => [b64(e.key), e]));
+
+    // El código (Wasm) es otra entrada, con su propio TTL: se localiza por el hash que guarda la instancia.
+    const codeKeyByRole = new Map<string, xdr.LedgerKey>();
+    roles.forEach((role, i) => {
+      const key = instanceKeys[i];
+      const entry = key ? found.get(b64(key)) : undefined;
+      if (entry?.val.type !== "contractData") return;
+      const val = entry.val.contractData.val;
+      if (val.type !== "scvContractInstance" || val.instance.executable.type !== "contractExecutableWasm") return;
+      codeKeyByRole.set(role, xdr.LedgerKey.contractCode(new xdr.LedgerKeyContractCode({ hash: val.instance.executable.wasmHash })));
+    });
+    const codeKeys = [...new Map([...codeKeyByRole.values()].map((k) => [b64(k), k])).values()];
+    const codes = codeKeys.length > 0 ? await retrying(() => server.getLedgerEntries(...codeKeys)) : { entries: [] };
+    const foundCode = new Map(codes.entries.map((e) => [b64(e.key), e]));
+
+    const rows: Array<Record<string, unknown>> = [];
+    const lines: string[] = [];
+    let minDays = Number.POSITIVE_INFINITY;
+    const row = (role: string, kind: "instancia" | "código", entry: sdkRpc.Api.LedgerEntryResult | undefined) => {
+      if (!entry || entry.liveUntilLedgerSeq === undefined) {
+        // El RPC no la devuelve: no existe (o el nodo no sirve entradas archivadas).
+        minDays = Math.min(minDays, 0);
+        rows.push({ role, kind, live: false, found: false });
+        lines.push(`${role.padEnd(14)} ${kind.padEnd(9)} el RPC no la devuelve (inexistente)`);
+        return;
+      }
+      if (entry.liveUntilLedgerSeq === 0) {
+        // Así devuelve el RPC una entrada ARCHIVADA: con su contenido y liveUntil = 0.
+        minDays = Math.min(minDays, 0);
+        rows.push({ role, kind, live: false, found: true, archived: true, liveUntilLedgerSeq: 0 });
+        lines.push(`${role.padEnd(14)} ${kind.padEnd(9)} ARCHIVADA (liveUntil=0): la restaura, pagando, la primera transacción que la toque`);
+        return;
+      }
+      const remaining = entry.liveUntilLedgerSeq - latest;
+      const d = days(Math.max(remaining, 0), s);
+      minDays = Math.min(minDays, remaining > 0 ? d : 0);
+      rows.push({ role, kind, live: remaining > 0, liveUntilLedgerSeq: entry.liveUntilLedgerSeq, remainingLedgers: remaining, remainingDays: d });
+      lines.push(
+        `${role.padEnd(14)} ${kind.padEnd(9)} liveUntil=${entry.liveUntilLedgerSeq} ` +
+          (remaining > 0 ? `quedan ${remaining} ledgers ≈ ${d} días` : `VENCIDO hace ${-remaining} ledgers (archivada)`),
+      );
+    };
+    roles.forEach((role, i) => {
+      const key = instanceKeys[i];
+      row(role, "instancia", key ? found.get(b64(key)) : undefined);
+      const codeKey = codeKeyByRole.get(role);
+      if (codeKey) row(role, "código", foundCode.get(b64(codeKey)));
+    });
+
+    const below = ttlMinDays > 0 && minDays < ttlMinDays;
+    const status: Status = below ? "fallo" : minDays < 14 ? "aviso" : "ok";
+    return {
+      status,
+      detail:
+        `ledger ${latest} · ${s.toFixed(3)} s/ledger\n${lines.join("\n")}` +
+        (status !== "ok" ? `\nmínimo: ${minDays} días${below ? ` (< SONDA_TTL_MIN_DIAS=${ttlMinDays})` : " (< 14)"}: restaura y extiende el TTL (RestoreFootprint / ExtendFootprintTTL; los puede enviar cualquiera)` : ""),
+      data: { latestLedger: latest, secondsPerLedger: s, entries: rows },
+    };
+  });
+
+  await check("ttl.restauracion", "qué restauraría una llamada real: simulación de Pool.list_barrios()", async () => {
+    // list_barrios no tiene argumentos y siempre resuelve: la simulación devuelve la
+    // huella real y, desde el Protocolo 23, la lista de entradas archivadas que la
+    // propia transacción restauraría (archivedSorobanEntries), con su coste.
+    const account = await retrying(() => server.getAccount(config.adminPublicKey));
+    const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: config.networkPassphrase })
+      .addOperation(new Contract(config.contracts.pool).call("list_barrios"))
+      .setTimeout(config.txTimeoutSeconds)
+      .build();
+    const sim = await retrying(() => server.simulateTransaction(tx));
+    if (sdkRpc.Api.isSimulationError(sim)) return { status: "fallo", detail: `la simulación falla: ${sim.error.slice(0, 300)}` };
+    if (sdkRpc.Api.isSimulationRestore(sim)) {
+      return {
+        status: "aviso",
+        detail:
+          `la simulación devuelve restorePreamble: la restauración no cabe en la misma transacción y hay que enviar antes un ` +
+          `RestoreFootprint aparte (minResourceFee=${sim.restorePreamble.minResourceFee} stroops)`,
+        data: { restorePreamble: true, restoreMinResourceFee: sim.restorePreamble.minResourceFee },
+      };
+    }
+    const data = sim.transactionData.build();
+    const archived = data.ext.type === "resourceExt" ? data.ext.resourceExt.archivedSorobanEntries : [];
+    const { readOnly, readWrite } = data.resources.footprint;
+    const fee = BigInt(sim.minResourceFee);
+    const barrios = (scValToNative(sim.result?.retval ?? xdr.ScVal.scvVoid()) as unknown[] | null) ?? [];
+    const ids = barrios.map((b) => (b instanceof Uint8Array ? Buffer.from(b).toString("hex") : String(b)));
+    return {
+      status: archived.length > 0 ? "aviso" : "ok",
+      detail:
+        `huella: ${readOnly.length} de lectura + ${readWrite.length} de escritura · a restaurar: ${archived.length} · ` +
+        `minResourceFee=${fee} stroops (${Number(fee) / 1e7} XLM) · instrucciones=${data.resources.instructions} ` +
+        `lecturaDisco=${data.resources.diskReadBytes} B escritura=${data.resources.writeBytes} B\n` +
+        `barrios registrados: ${ids.length}${ids.length ? ` → ${ids.join(", ")}` : ""}` +
+        (archived.length > 0 ? `\nla primera transacción real pagará esa restauración y las entradas volverán con el TTL mínimo de la red` : ""),
+      data: {
+        readOnly: readOnly.length,
+        readWrite: readWrite.length,
+        archivedToRestore: archived.length,
+        minResourceFee: fee.toString(),
+        instructions: data.resources.instructions,
+        diskReadBytes: data.resources.diskReadBytes,
+        writeBytes: data.resources.writeBytes,
+        barrios: ids,
+      },
+    };
+  });
+}
+
+main().catch((e: unknown) => {
+  console.error(`sonda: error no controlado — ${describe(e)}`);
+  process.exitCode = 1;
+});

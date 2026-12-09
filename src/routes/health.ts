@@ -9,7 +9,8 @@
  * `/v1/health` = feature-flag de la app (`ok` + `faucet.enabled` +
  * `vaultEndpoints`) con estado real de Stellar, y diagnóstico para quien opera
  * (`admin` = la cuenta, `signer` + `signerAuthorized` = con qué clave firma el
- * relayer y si esa clave puede firmar por la cuenta). La parte cara
+ * relayer y si esa clave puede firmar por la cuenta; `protocolVerified` = si
+ * esta versión está verificada contra el protocolo de la red). La parte cara
  * (`service.health()`: RPC + Horizon) se cachea `healthCacheMs`; los campos
  * baratos (cupo restante, cola, uptime) se calculan en cada llamada. Un fallo
  * del servicio NO se cachea: el siguiente GET vuelve a probar. La ida al
@@ -19,6 +20,7 @@
 import type { FastifyInstance } from "fastify";
 import type { RouteContext } from "../app.js";
 import { RelayerError, isRelayerError } from "../errors.js";
+import { VERIFIED_PROTOCOL } from "../stellar/reads.js";
 import type { HealthSnapshot } from "../types.js";
 
 /**
@@ -93,6 +95,10 @@ export function registerHealthRoute(app: FastifyInstance, ctx: RouteContext): vo
       ok: true,
       network: config.network,
       protocolVersion: snap.protocolVersion,
+      /* ¿Esta versión está verificada contra el protocolo de la red? `false`
+       * no apaga nada (`ok` sigue en true): avisa a quien opera de que toca
+       * correr la sonda y, si falla, actualizar el SDK de Stellar. */
+      protocolVerified: snap.protocolVersion <= VERIFIED_PROTOCOL,
       /* `admin` es la CUENTA (deployments.admin); `signer`, la clave pública
        * con la que firma el relayer (la maestra o un firmante de esa cuenta).
        * `signerAuthorized`: true/false según el ledger, null = sin verificar. */
