@@ -76,3 +76,14 @@ export const SQLITE_BUSY = 5;
 export const SQLITE_LOCKED = 6;
 export const SQLITE_CORRUPT = 11;
 export const SQLITE_NOTADB = 26;
+
+/**
+ * ¿El error dice que otra conexión tiene la base ocupada? Vale para un `DbError`
+ * (`DB_BUSY`) y para el error crudo de SQLite que lanza una sentencia cuando se
+ * le acaba el tiempo de espera. Es una condición pasajera: se puede reintentar.
+ */
+export function isBusyError(e: unknown): boolean {
+  if (isDbError(e)) return e.code === "DB_BUSY";
+  const code = sqlitePrimaryCode(e);
+  return code === SQLITE_BUSY || code === SQLITE_LOCKED;
+}

@@ -2,9 +2,9 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Keypair } from "@stellar/stellar-sdk";
-import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildApp, clientIpKey } from "../src/app.js";
+import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { RelayerError } from "../src/errors.js";
 import { createLogger } from "../src/logger.js";
@@ -29,12 +29,19 @@ const tmpDir = mkdtempSync(join(tmpdir(), "raiz-relayer-test-"));
 const deploymentsFile = join(tmpDir, "deployments.json");
 writeFileSync(deploymentsFile, JSON.stringify({ ...baseDeployments, admin: admin.publicKey() }));
 
+/* El origen de la IP es configuración explícita y por defecto es la conexión
+ * (ver src/clientIp.ts). Estos tests reproducen el despliegue en Fly: un proxy
+ * de confianza —aquí loopback, que es de donde llegan las peticiones de
+ * `inject`— escribe la IP del cliente en `Fly-Client-IP`. */
 function testEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   return {
     NETWORK: "testnet",
     RELAYER_ADMIN_SECRET: signer.secret(),
     DEPLOYMENTS_FILE: deploymentsFile,
     RATE_PER_IP_PER_MINUTE: "100000",
+    CLIENT_IP_SOURCE: "header",
+    CLIENT_IP_HEADER: "fly-client-ip",
+    TRUSTED_PROXY_CIDRS: "127.0.0.1/32",
     ...extra,
   };
 }
@@ -390,28 +397,27 @@ describe("limitador por IP", () => {
     expect((await app.inject({ method: "GET", url: "/v1/live" })).statusCode).toBe(200);
   });
 
-  it("trustProxy solo confía en loopback/Fly: req.ip no se envenena con X-Forwarded-For", async () => {
+  it("Fastify ya no interpreta X-Forwarded-For: req.ip es siempre la dirección de la conexión", async () => {
     const { app } = await makeApp(fakeService());
     const seen: string[] = [];
     app.addHook("onRequest", async (req) => {
       seen.push(req.ip);
     });
-    /* Socket de un cliente directo (no es proxy): XFF se ignora por completo. */
+    /* Un cliente directo y el proxy: en los dos casos XFF se ignora por
+     * completo. La IP del cliente sale de `config.clientIp`, no de `req.ip`. */
     await app.inject({
       method: "GET",
       url: "/v1/live",
       remoteAddress: "203.0.113.5",
       headers: { "x-forwarded-for": "10.0.0.1" },
     });
-    /* Socket del proxy (loopback ≈ fdaa: de Fly): req.ip = ÚLTIMA entrada de
-     * XFF (la que añade Fly), nunca la primera (que escribe el cliente). */
     await app.inject({
       method: "GET",
       url: "/v1/live",
       remoteAddress: "127.0.0.1",
       headers: { "x-forwarded-for": "10.0.0.1, 198.51.100.7" },
     });
-    expect(seen).toEqual(["203.0.113.5", "198.51.100.7"]);
+    expect(seen).toEqual(["203.0.113.5", "127.0.0.1"]);
   });
 
   it("las rutas inexistentes también cuentan: la 4ª petición a un 404 → 429", async () => {
@@ -945,18 +951,32 @@ describe("cupos diarios por IP (0.3.0)", () => {
     expect((await mint(fromIp(IP_B))).statusCode).toBe(200);
   });
 
-  it("clientIpKey: sin IP resoluble la clave es fija ('unknown'); Fly-Client-IP manda sobre el socket; IPv6 se agrupa por /64", () => {
-    const req = (headers: Record<string, string>, remoteAddress?: string) =>
-      ({ headers, socket: { remoteAddress } }) as unknown as FastifyRequest;
+  it("req.clientKey: un seudónimo estable por cliente; la cabecera del proxy manda sobre el socket; IPv6 se agrupa por /64", async () => {
+    const { app } = await makeApp(fakeService());
+    const keys: string[] = [];
+    app.addHook("onRequest", async (req) => {
+      keys.push(req.clientKey);
+    });
+    const hit = (headers: Record<string, string> = {}) => app.inject({ method: "GET", url: "/v1/live", headers });
+    await hit(fromIp(" 203.0.113.10 "));
+    await hit(fromIp("203.0.113.10"));
+    await hit(fromIp("203.0.113.11"));
+    await hit(); // sin cabecera: la dirección de la conexión (127.0.0.1 en inject)
+    await hit(fromIp("   ")); // cabecera vacía: lo mismo, no estrena clave
+    await hit(fromIp("2001:db8:1:2:aaaa::1"));
+    await hit(fromIp("2001:db8:1:2:bbbb::2"));
+    await hit(fromIp("2001:db8:1:3::1"));
+    const [a1, a2, b, local, blank, v6a, v6b, v6c] = keys;
 
-    expect(clientIpKey(req({}))).toBe("unknown");
-    expect(clientIpKey(req({ "fly-client-ip": "   " }))).toBe("unknown");
-    expect(clientIpKey(req({}, "10.0.0.1"))).toBe("10.0.0.1");
-    expect(clientIpKey(req({ "fly-client-ip": " 203.0.113.10 " }, "10.0.0.1"))).toBe("203.0.113.10");
+    for (const key of keys) expect(key).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(a2).toBe(a1);
+    expect(b).not.toBe(a1);
+    expect(local).not.toBe(a1);
+    expect(blank).toBe(local);
     // Un cliente IPv6 no tiene 2^64 cubos: dos direcciones del mismo /64 son la misma clave.
-    const v6 = (ip: string) => clientIpKey(req({ "fly-client-ip": ip }));
-    expect(v6("2001:db8:1:2:aaaa::1")).toBe(v6("2001:db8:1:2:bbbb::2"));
-    expect(v6("2001:db8:1:3::1")).not.toBe(v6("2001:db8:1:2::1"));
+    expect(v6b).toBe(v6a);
+    expect(v6c).not.toBe(v6a);
+    expect(new Set(keys).size).toBe(5);
   });
 
   it("repetir con la misma idempotency-key no gasta otra unidad del cupo de la IP", async () => {

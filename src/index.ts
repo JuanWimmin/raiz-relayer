@@ -3,7 +3,8 @@
  *
  * Orden: config (falla rápido y sin stack si está mal) → logger → base de datos
  * (se abre y se comprueba el esquema; si no está al día el proceso sale con 1 y
- * dice qué comando correr, salvo con MIGRATE_ON_START=true) → verificación
+ * dice qué comando correr, salvo con MIGRATE_ON_START=true; después se purga lo
+ * vencido, y se repite cada hora) → verificación
  * on-chain del firmante (¿la clave configurada puede firmar por la cuenta
  * admin?; si no, el proceso se niega a arrancar) → servicio Stellar → app HTTP
  * → listen. Apagado ordenado en SIGTERM/SIGINT: deja de
@@ -19,6 +20,8 @@ import { isDbError } from "./db/errors.js";
 import { ensureSchemaReady } from "./db/migrate.js";
 import { type Db, openDatabase } from "./db/open.js";
 import { createLogger, type Logger } from "./logger.js";
+import { runMaintenance, scheduleMaintenance } from "./maintenance.js";
+import { type RelayerState, sqliteState } from "./state.js";
 import { createClients } from "./stellar/client.js";
 import { createStellarService } from "./stellar/service.js";
 import { verifySignerAuthority } from "./stellar/signer.js";
@@ -85,6 +88,7 @@ async function main(): Promise<void> {
    * por su cuenta: un cambio de esquema es un paso deliberado de quien opera
    * (`raiz-relayer migrate`), salvo que MIGRATE_ON_START=true lo pida aquí. */
   let db: Db;
+  let state: RelayerState;
   try {
     db = openDatabase(config.databasePath);
     try {
@@ -95,7 +99,12 @@ async function main(): Promise<void> {
           "MIGRATE_ON_START: esquema de la base migrado al arrancar",
         );
       }
-      logger.info({ databasePath: db.path, schemaVersion: status.current }, "base de datos lista");
+      /* Primera pasada de mantenimiento antes de atender a nadie: borra las
+       * ventanas y las sales que vencieron mientras el relayer estuvo apagado
+       * y deja lista la sal de hoy. */
+      state = sqliteState(db);
+      const purged = runMaintenance(state, Date.now());
+      logger.info({ databasePath: db.path, schemaVersion: status.current, ...purged }, "base de datos lista");
     } catch (e) {
       db.close();
       throw e;
@@ -145,7 +154,10 @@ async function main(): Promise<void> {
     clients,
     signerAuthorized: authority.status === "authorized" ? true : null,
   });
-  const app = await buildApp({ config, service, logger });
+  const app = await buildApp({ config, service, logger, state });
+
+  /* Purga de lo vencido cada hora, haya tráfico o no (ver src/maintenance.ts). */
+  const maintenance = scheduleMaintenance(state, logger);
 
   await app.listen({ port: config.port, host: config.host });
   logger.info({ config: redactConfig(config) }, `raiz-relayer ${config.version} escuchando en ${config.host}:${config.port}`);
@@ -155,6 +167,7 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info({ signal }, "apagado ordenado: dejando de aceptar conexiones");
+    maintenance.stop();
 
     /* El deadline se fija ANTES de app.close(): Fastify 5 espera a que
      * terminen las respuestas en vuelo, y esas respuestas esperan a la cola

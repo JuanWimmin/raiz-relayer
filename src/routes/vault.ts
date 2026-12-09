@@ -33,7 +33,7 @@ export function registerVaultRoutes(app: FastifyInstance, ctx: RouteContext): vo
     const input = parseBody(vaultDepositBody, req.body);
     const result = await ctx.relay(req, {
       scope: "vault-deposit",
-      limits: [ctx.limits.vaultDaily(), ctx.limits.vaultPerIpDaily(ctx.clientIp(req))],
+      limits: [ctx.limits.vaultDaily(), ctx.limits.vaultPerIpDaily(req.clientKey)],
       run: (hooks) => ctx.service.vaultDeposit(input, hooks),
     });
     return { ok: true, txHash: result.txHash, ledger: result.ledger };
@@ -43,7 +43,7 @@ export function registerVaultRoutes(app: FastifyInstance, ctx: RouteContext): vo
     const input = parseBody(vaultRedeemBody, req.body);
     const result = await ctx.relay(req, {
       scope: "vault-redeem",
-      limits: [ctx.limits.vaultDaily(), ctx.limits.vaultPerIpDaily(ctx.clientIp(req))],
+      limits: [ctx.limits.vaultDaily(), ctx.limits.vaultPerIpDaily(req.clientKey)],
       run: (hooks) => ctx.service.vaultRedeem(input, hooks),
     });
     return { ok: true, txHash: result.txHash, ledger: result.ledger };

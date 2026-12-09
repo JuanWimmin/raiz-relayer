@@ -1,0 +1,273 @@
+/**
+ * Qué guarda la base de la IP de un cliente (nada en claro) y cuánto dura lo
+ * que guarda: purga de ventanas y de sales (src/maintenance.ts).
+ */
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createBackup } from "../src/db/backup.js";
+import { DbError, isBusyError } from "../src/db/errors.js";
+import { migrate } from "../src/db/migrate.js";
+import { openDatabase } from "../src/db/open.js";
+import { MAINTENANCE_INTERVAL_MS, runMaintenance, scheduleMaintenance } from "../src/maintenance.js";
+import { ClientPseudonyms, utcDay } from "../src/pseudonym.js";
+import { DAY_MS, RateLimiter } from "../src/rateLimit.js";
+import { memoryState, sqliteState } from "../src/state.js";
+import { BARRIO, captureLogs, freshAddr, fromIp, makeApp, merchantBody, post } from "./helpers/app.js";
+import { fakeClock, freshDatabase } from "./helpers/db.js";
+import { closing, tmpDir } from "./helpers/tmp.js";
+
+const TEN_MIN = 10 * 60_000;
+// Día D = 2026-12-01, a mediodía UTC.
+const D_NOON = Date.UTC(2026, 11, 1, 12, 0, 0);
+const D = utcDay(D_NOON);
+
+/** El archivo principal y el WAL, tal como están en disco en este momento. */
+function onDisk(file: string): Buffer {
+  const wal = `${file}-wal`;
+  return Buffer.concat([readFileSync(file), existsSync(wal) ? readFileSync(wal) : Buffer.alloc(0)]);
+}
+
+describe("la IP en reposo", () => {
+  it("[TM-DB-01] la base no guarda la IP en claro: ni en las tablas, ni en el archivo, ni en el WAL, ni en un respaldo", async () => {
+    const dir = tmpDir();
+    const db = freshDatabase(dir);
+    const app = await makeApp({ state: sqliteState(db) });
+    const faucetAddress = freshAddr();
+
+    // Cuatro clientes: IPv4 e IPv6 detrás del proxy, uno que llega directo y una IPv4 escrita como IPv6.
+    const responses = [
+      await post(app, "/v1/faucet", { address: faucetAddress }, fromIp("203.0.113.10")),
+      await post(app, "/v1/mint-resident", { address: freshAddr(), barrioId: BARRIO }, fromIp("2001:db8:1:2:aaaa::1")),
+      await post(app, "/v1/register-merchant", merchantBody(), {}, "198.51.100.77"),
+      await post(app, "/v1/vault/deposit", { barrioId: BARRIO, amountStroops: "20000000" }, fromIp("::ffff:203.0.113.44")),
+    ];
+    expect(responses.map((r) => r.statusCode)).toEqual([200, 200, 200, 200]);
+
+    // Lo que SÍ hay: una fila por cliente y cupo, con un seudónimo por clave.
+    const perIp = db.prepare<{ bucket: string; key: string }>("SELECT bucket, key FROM quota_windows WHERE bucket LIKE '%:ip-day' ORDER BY bucket").all();
+    expect(perIp.map((row) => row.bucket)).toEqual(["faucet:ip-day", "mint:ip-day", "register:ip-day", "vault:ip-day"]);
+    for (const row of perIp) expect(row.key).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(new Set(perIp.map((row) => row.key)).size).toBe(4);
+
+    const fragments = ["203.0.113", "198.51.100", "2001:db8", "2001:0db8", "db8:1:2", "aaaa::1", "::ffff"];
+
+    // 1) Todas las filas de todas las tablas.
+    const tables = db.prepare<{ name: string }>("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all();
+    expect(tables.map((t) => t.name)).toContain("quota_windows");
+    const dump = tables
+      .map((t) => `${t.name}: ${JSON.stringify(db.prepare(`SELECT * FROM "${t.name}"`).all(), (_k, v: unknown) => (v instanceof Uint8Array ? Buffer.from(v).toString("latin1") : v))}`)
+      .join("\n");
+    expect(dump).toContain(faucetAddress); // control: el volcado sí trae lo que hay
+    for (const fragment of fragments) expect(dump, fragment).not.toContain(fragment);
+
+    // 2) Los bytes en disco: archivo principal, WAL y un respaldo.
+    const snapshot = join(dir, "copia.snapshot");
+    createBackup(db, snapshot);
+    expect(statSync(`${db.path}-wal`).size).toBeGreaterThan(0);
+    const bytes = Buffer.concat([onDisk(db.path), readFileSync(snapshot)]).toString("latin1");
+    expect(bytes).toContain(faucetAddress); // control: el escaneo encuentra lo que sí se guarda
+    expect(bytes).toContain(perIp[0]!.key);
+    for (const fragment of fragments) expect(bytes, fragment).not.toContain(fragment);
+  });
+});
+
+describe("purga de lo vencido", () => {
+  it("[TM-DB-01] las ventanas vencidas se purgan en la siguiente pasada, y la sal de un día a los dos días", () => {
+    const state = sqliteState(freshDatabase());
+    const clock = fakeClock(D_NOON);
+    const limiter = new RateLimiter({ store: state.quotas, now: clock.now });
+    const pseudonyms = new ClientPseudonyms(state.salts, clock.now);
+
+    const key = pseudonyms.of("203.0.113.10");
+    limiter.consume("faucet:ip-day", key, 10, DAY_MS);
+    limiter.consume("faucet:addr", "GADDR", 1, TEN_MIN);
+
+    // Nada ha vencido. Quedan creadas la sal de hoy y la de mañana.
+    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 0, saltsPurged: 0, walTruncated: true });
+    expect(state.salts.days()).toEqual([D, D + 1]);
+    expect(state.quotas.size()).toBe(2);
+
+    // Diez minutos después venció la ventana por dirección.
+    clock.advance(TEN_MIN);
+    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 1, saltsPurged: 0, walTruncated: true });
+    expect(state.quotas.get("faucet:addr", "GADDR")).toBeUndefined();
+    expect(state.quotas.get("faucet:ip-day", key)?.count).toBe(1);
+
+    // Día D+1, 00:00:00.000: venció la ventana diaria. La sal de D sigue: es la de ayer.
+    clock.set(Date.UTC(2026, 11, 2));
+    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 1, saltsPurged: 0, walTruncated: true });
+    expect(state.quotas.size()).toBe(0);
+    expect(state.salts.days()).toEqual([D, D + 1, D + 2]);
+
+    // Último instante del día D+1: todavía está.
+    clock.set(Date.UTC(2026, 11, 3) - 1);
+    expect(runMaintenance(state, clock.now()).saltsPurged).toBe(0);
+    expect(state.salts.days()).toContain(D);
+
+    // Día D+2: la sal de D se borra. Desde aquí nadie puede ligar aquel seudónimo a una IP.
+    clock.advance(1);
+    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 0, saltsPurged: 1, walTruncated: true });
+    expect(state.salts.days()).toEqual([D + 1, D + 2, D + 3]);
+    // Repetirla no hace nada más.
+    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 0, saltsPurged: 0, walTruncated: true });
+  });
+
+  it("[TM-DB-01] lo purgado tampoco queda en los bytes del archivo ni del WAL", () => {
+    const db = freshDatabase();
+    const state = sqliteState(db);
+    const clock = fakeClock(D_NOON);
+    const limiter = new RateLimiter({ store: state.quotas, now: clock.now });
+    const key = new ClientPseudonyms(state.salts, clock.now).of("203.0.113.10");
+    const salt = Buffer.from(state.salts.saltFor(D));
+    limiter.consume("faucet:ip-day", key, 10, DAY_MS);
+
+    // Control: antes de purgar, la sal y el seudónimo están en disco y el escaneo los encuentra.
+    expect(onDisk(db.path).includes(salt)).toBe(true);
+    expect(onDisk(db.path).includes(Buffer.from(key))).toBe(true);
+    // También después de pasar el WAL al archivo principal.
+    runMaintenance(state, clock.now());
+    expect(onDisk(db.path).includes(salt)).toBe(true);
+    expect(onDisk(db.path).includes(Buffer.from(key))).toBe(true);
+
+    clock.set(Date.UTC(2026, 11, 3));
+    expect(runMaintenance(state, clock.now())).toEqual({ windowsPurged: 1, saltsPurged: 1, walTruncated: true });
+    expect(statSync(`${db.path}-wal`).size).toBe(0);
+    expect(onDisk(db.path).includes(salt)).toBe(false);
+    expect(onDisk(db.path).includes(Buffer.from(key))).toBe(false);
+    // Las sales que siguen vigentes no se tocaron.
+    expect(onDisk(db.path).includes(Buffer.from(state.salts.saltFor(D + 2)))).toBe(true);
+  });
+
+  it("si otra conexión está leyendo, el WAL no se puede vaciar: la purga se hace igual y se reintenta en la siguiente pasada", () => {
+    const dir = tmpDir();
+    const file = join(dir, "relayer.db");
+    // Espera corta ante bloqueos: el test no tiene por qué tardar los 5 s por defecto.
+    const db = closing(openDatabase(file, { busyTimeoutMs: 50 }));
+    migrate(db);
+    const state = sqliteState(db);
+    state.quotas.put("b", "vencida", { count: 1, windowStart: 0, windowEnd: 1 });
+
+    // Un respaldo en curso, por ejemplo: una lectura abierta sobre el estado de este momento.
+    const reader = closing(openDatabase(file, { readOnly: true }));
+    reader.exec("BEGIN");
+    expect(reader.prepare("SELECT count(*) AS n FROM quota_windows").get()).toEqual({ n: 1 });
+
+    expect(runMaintenance(state, D_NOON)).toEqual({ windowsPurged: 1, saltsPurged: 0, walTruncated: false });
+    expect(state.quotas.size()).toBe(0);
+
+    reader.exec("COMMIT");
+    expect(runMaintenance(state, D_NOON)).toEqual({ windowsPurged: 0, saltsPurged: 0, walTruncated: true });
+  });
+
+  it("con el estado en memoria purga igual; no hay WAL que vaciar", () => {
+    const state = memoryState();
+    state.quotas.put("b", "vencida", { count: 1, windowStart: 0, windowEnd: 1 });
+    state.salts.saltFor(D - 5);
+    expect(runMaintenance(state, D_NOON)).toEqual({ windowsPurged: 1, saltsPurged: 1, walTruncated: null });
+    expect(state.salts.days()).toEqual([D, D + 1]);
+  });
+
+});
+
+describe("pasada periódica", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("[TM-DB-01] corre cada hora aunque no llegue ninguna petición, y se detiene con stop()", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(D_NOON);
+    const logs = captureLogs();
+    const state = memoryState();
+    state.quotas.put("b", "vence-pronto", { count: 1, windowStart: D_NOON, windowEnd: D_NOON + TEN_MIN });
+    state.salts.saltFor(D);
+
+    const loop = scheduleMaintenance(state, logs.logger);
+    expect(MAINTENANCE_INTERVAL_MS).toBe(3_600_000);
+    // Antes de la primera hora no ha corrido nada.
+    vi.advanceTimersByTime(MAINTENANCE_INTERVAL_MS - 1);
+    expect(state.quotas.size()).toBe(1);
+    vi.advanceTimersByTime(1);
+    expect(state.quotas.size()).toBe(0);
+    expect(state.salts.days()).toEqual([D, D + 1]);
+
+    // Dos días después, sin una sola petición, la sal del día D ya no está.
+    vi.advanceTimersByTime(2 * 86_400_000);
+    expect(state.salts.days()).not.toContain(D);
+    expect(state.salts.days()).toEqual([D + 1, D + 2, D + 3]);
+
+    // Solo se escribe en el log cuando se purgó algo.
+    const purges = logs.lines().filter((line) => line["msg"] === "mantenimiento: purga de cupos y sales vencidos");
+    expect(purges.map((line) => [line["windowsPurged"], line["saltsPurged"]])).toEqual([
+      [1, 0],
+      [0, 1],
+    ]);
+
+    loop.stop();
+    state.quotas.put("b", "nadie-la-purga", { count: 1, windowStart: 0, windowEnd: 1 });
+    vi.advanceTimersByTime(10 * MAINTENANCE_INTERVAL_MS);
+    expect(state.quotas.size()).toBe(1);
+  });
+
+  it("si otra conexión tiene la base ocupada, la pasada se salta con un aviso y la siguiente lo vuelve a intentar", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(D_NOON);
+    const logs = captureLogs();
+    const file = join(tmpDir(), "relayer.db");
+    // Espera corta ante bloqueos: el test no tiene por qué tardar los 5 s por defecto.
+    const db = closing(openDatabase(file, { busyTimeoutMs: 50 }));
+    migrate(db);
+    const state = sqliteState(db);
+    state.quotas.put("b", "vencida", { count: 1, windowStart: 0, windowEnd: 1 });
+
+    // Otra conexión a mitad de una escritura: tiene el bloqueo y no lo suelta.
+    const other = closing(openDatabase(file));
+    other.exec("BEGIN IMMEDIATE");
+    // Así falla una sentencia cuando se le acaba la espera: un error crudo de SQLite, no un DbError.
+    let raw: unknown;
+    try {
+      runMaintenance(state, D_NOON);
+    } catch (e) {
+      raw = e;
+    }
+    expect(raw).toMatchObject({ code: "ERR_SQLITE_ERROR", errcode: 5 });
+    expect(isBusyError(raw)).toBe(true);
+
+    const loop = scheduleMaintenance(state, logs.logger);
+    vi.advanceTimersByTime(MAINTENANCE_INTERVAL_MS);
+    expect(state.quotas.size()).toBe(1);
+    expect(logs.lines().map((line) => [line["level"], line["msg"]])).toEqual([
+      [40, "mantenimiento: la base está ocupada; la purga se reintenta en la próxima pasada"],
+    ]);
+
+    other.exec("ROLLBACK");
+    vi.advanceTimersByTime(MAINTENANCE_INTERVAL_MS);
+    expect(state.quotas.size()).toBe(0);
+    expect(logs.lines().at(-1)).toMatchObject({ msg: "mantenimiento: purga de cupos y sales vencidos", windowsPurged: 1, walTruncated: true });
+    loop.stop();
+  });
+
+  it("isBusyError: reconoce el DB_BUSY del adaptador y el error crudo de SQLite, y nada más", () => {
+    expect(isBusyError(new DbError("DB_BUSY", "ocupada"))).toBe(true);
+    expect(isBusyError(new DbError("DB_CORRUPT", "dañada"))).toBe(false);
+    expect(isBusyError(Object.assign(new Error("database is locked"), { errcode: 5 }))).toBe(true);
+    // Código extendido: SQLITE_BUSY_SNAPSHOT (517) sigue siendo BUSY; SQLITE_LOCKED (6) también cuenta.
+    expect(isBusyError(Object.assign(new Error("database is locked"), { errcode: 517 }))).toBe(true);
+    expect(isBusyError(Object.assign(new Error("database table is locked"), { errcode: 6 }))).toBe(true);
+    expect(isBusyError(Object.assign(new Error("database disk image is malformed"), { errcode: 11 }))).toBe(false);
+    expect(isBusyError(new Error("otra cosa"))).toBe(false);
+    expect(isBusyError(undefined)).toBe(false);
+  });
+
+  it("cualquier otro fallo de la base no se traga: sube, y el proceso se reinicia", () => {
+    vi.useFakeTimers();
+    const state = memoryState();
+    state.quotas.purgeExpired = () => {
+      throw new DbError("DB_CORRUPT", "la base está dañada");
+    };
+    const loop = scheduleMaintenance(state, captureLogs().logger);
+    expect(() => vi.advanceTimersByTime(MAINTENANCE_INTERVAL_MS)).toThrow("la base está dañada");
+    loop.stop();
+  });
+});

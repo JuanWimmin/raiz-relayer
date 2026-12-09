@@ -43,13 +43,13 @@ firmante (`GB42NCO6…`): la maestra —la que viajó en el APK 0.1.0— tiene p
 1. **Node 24 + TypeScript ESM**, **Fastify 5**, **`@stellar/stellar-sdk` 17** (≥ 17.3 para el Protocolo 30; RPC + Horizon), zod, pino.
 2. **Sin autenticación**: `GET /v1/live`, `GET /v1/health` y los `POST` son públicos (desde la 0.3.0 no hay API key). El abuso se acota con los cupos del punto 4, no con credenciales.
 3. Validación zod estricta de bodies (≤ 8 KB) → **preflights** (existencia de cuenta/contrato, trustline, `get_merchant`, balance del admin).
-4. **Rate-limits en memoria**: por IP y minuto (60/min, clave `Fly-Client-IP`), por IP y día en cada `POST`, por address (faucet 1/10 min) y cupos diarios UTC globales por endpoint.
+4. **Cupos durables** (tabla `quota_windows` de SQLite): por IP y día en cada `POST`, por address (faucet 1/10 min) y diarios UTC globales por endpoint; sobreviven a un reinicio. El limitador por IP y minuto (60/min) sigue en memoria. La IP [no se guarda ni se escribe en un log](#la-ip-del-cliente): la clave es su seudónimo del día.
 5. **Cola serializada** (`SerialQueue`): una transacción a la vez porque hay **una** cuenta admin = **un** sequence number.
 6. Pipeline único `submit()`: simulate → assemble → sign → send → poll, con deadline de 70 s (y 15 s por request al RPC), reintentos ante propagación RPC y **política anti doble gasto** (máx. 1 rebuild, solo si la tx anterior es `NOT_FOUND` y su `maxTime` venció).
 7. **Allowlist de 6 contratos** (`pool, governance, treasury, rewards, yield_adapter, usdc_sac` de `config/deployments.testnet.json`); cualquier otro `contractId` se rechaza.
 8. Errores de contrato **atribuidos al contrato que falló** (eventos de diagnóstico), porque los códigos numéricos colisionan entre Pool, Governance, adapter y SAC.
 9. `idempotency-key` opcional → misma respuesta durante 10 min; peticiones concurrentes comparten la promesa. Un `TX_TIMEOUT` con `txHash` también se cachea (reintentar con la misma key devuelve el mismo hash y **no re-firma**).
-10. Logs pino con `redact` (secret, `authorization` y la cabecera `x-raiz-app-key` que aún envían los APK antiguos); `sim.error` crudo solo en `debug`.
+10. Logs pino [sin datos de quien llama](#qué-se-escribe-en-los-logs): de una petición, el método, la ruta registrada y el seudónimo de la IP; nunca la IP, la URL, las cabeceras ni el cuerpo. Con `redact` para cualquier campo que huela a secreto.
 
 ---
 
@@ -283,7 +283,7 @@ Opcionales (default entre paréntesis):
 | `RATE_REGISTER_DAILY` | `20` | Cupo diario de `register-merchant` |
 | `RATE_MINT_DAILY` | `20` | Cupo diario de `mint-resident` |
 | `RATE_VAULT_DAILY` | `20` | Cupo diario conjunto de `vault/*` |
-| `RATE_PER_IP_PER_MINUTE` | `60` | Limitador por IP. Clave = header `Fly-Client-IP` (lo escribe fly-proxy; **no** `X-Forwarded-For`, que el cliente puede rellenar), o la IP del socket si no viene. Cubre también los 404 |
+| `RATE_PER_IP_PER_MINUTE` | `60` | Limitador por IP y minuto, en memoria. Cubre también los 404. La clave es el seudónimo de [la IP del cliente](#la-ip-del-cliente) |
 | `FAUCET_PER_IP_DAILY` | `10` | Cupo diario **por IP** del faucet (misma clave de IP que el limitador por minuto) |
 | `REGISTER_PER_IP_DAILY` | `10` | Cupo diario por IP de `register-merchant` |
 | `MINT_PER_IP_DAILY` | `10` | Cupo diario por IP de `mint-resident` |
@@ -302,6 +302,9 @@ Opcionales (default entre paréntesis):
 | `HEALTH_CACHE_MS` | `10000` | Caché de `/v1/health` (la ida a RPC/Horizon se corta a los 8 s, fijo) |
 | `DATABASE_PATH` | `./data/relayer.db` | Archivo de la [base de datos](#base-de-datos-sqlite). En la imagen de contenedor, `/data/relayer.db`. Debe estar en un sistema de archivos local |
 | `MIGRATE_ON_START` | `false` | `true` → si faltan migraciones, el servidor las aplica al arrancar en vez de negarse. Para plataformas donde no se puede correr un paso previo con el volumen montado |
+| `CLIENT_IP_SOURCE` | `socket` | De dónde sale [la IP del cliente](#la-ip-del-cliente): `socket` (la dirección de la conexión; las cabeceras se ignoran) o `header` (una cabecera que escribe tu proxy). **Detrás de un proxy hay que poner `header`**: con `socket` todos los clientes comparten cupo |
+| `CLIENT_IP_HEADER` | — | Con `header`: la cabecera que escribe el proxy (en Fly, `fly-client-ip`). Obligatoria en ese modo |
+| `TRUSTED_PROXY_CIDRS` | — | Con `header`: bloques CIDR, separados por comas, desde los que se acepta la cabecera (en Fly, `172.16.0.0/12`). Obligatoria en ese modo. Desde cualquier otra dirección la cabecera se ignora |
 
 Consecuencia para el cliente (sesión B): el **timeout HTTP de la app debe ser ≥ 95 s**
 (`JOB_DEADLINE_MS` 70 s + `RPC_REQUEST_TIMEOUT_MS` 15 s + margen), porque una respuesta válida
@@ -331,9 +334,10 @@ reintentable.
 
 ## Base de datos (SQLite)
 
-> **Estado en `main`:** la base ya se crea, se migra, se respalda y se restaura, y el servidor
-> la exige al arrancar. Todavía **no guarda nada**: los cupos, la idempotencia y el diario de tareas
-> siguen en memoria y pasan a ella en los cambios siguientes de la 0.4.0.
+> **Estado en `main`:** la base se crea, se migra, se respalda y se restaura, y el servidor la exige
+> al arrancar. Ya guarda los **cupos** (`quota_windows`) y las sales del seudónimo de IP
+> (`daily_salts`). La idempotencia y el diario de tareas siguen en memoria y pasan a ella en los
+> cambios siguientes de la 0.4.0.
 
 El relayer guarda su estado en un archivo de SQLite, con el módulo `node:sqlite` que trae Node 24:
 no hay addon nativo ni binario que se descargue al instalar. Ese módulo está en "release
@@ -430,7 +434,7 @@ global: 1 de mint, 1 de registro y 2 de vault (se rechazan al simular; ver
 
 ```bash
 npm run typecheck   # tsc sobre src/ y test/
-npm test            # vitest: rate-limit, cola, idempotencia, encode ScVal, errores, firmante (Horizon falso), submit (RPC falso), rutas (fastify.inject), base de datos y CLI
+npm test            # vitest: cupos (memoria y SQLite), seudónimo y origen de la IP, logs, cola, idempotencia, encode ScVal, errores, firmante (Horizon falso), submit (RPC falso), rutas (fastify.inject), base de datos y CLI
 npm run test:ci     # lo mismo con cobertura (umbral del 90 % en src/db) y reporte JUnit en reports/junit.xml; es lo que corre CI
 ```
 
@@ -525,7 +529,7 @@ red (30 en testnet desde noviembre de 2026).
 1. Despliega la 0.3.0 (`fly deploy --ha=false`) **sin tocar el secret** y comprueba `version: "0.3.0"`
    en `/v1/health`. Mientras siga definido, el relayer lo ignora y escribe un `warn` en cada arranque.
 2. Solo cuando des la 0.3.0 por buena, bórralo: `fly secrets unset RELAYER_APP_KEY` (Fly reinicia la
-   máquina y los contadores en memoria vuelven a cero).
+   máquina; en la 0.3.x los contadores viven en memoria y vuelven a cero).
 
 Al revés no: la 0.2.0 exige ese secret y no arranca sin él, así que borrarlo con ella en marcha —o
 volver a ella después de borrarlo— deja la máquina en crash-loop. Para una vuelta atrás hay que
@@ -537,7 +541,7 @@ Los cupos por IP se cambian sin tocar código, como cualquier otra variable (`[e
 **Por qué una sola máquina:** el relayer mantiene **una cola serializada por cuenta admin**. Hay una
 única cuenta admin y, por tanto, un único sequence number en la red. Con dos máquinas cada una
 lleva su propia cola y se pisan la secuencia: `txBadSeq` intermitentes, reintentos que no arreglan
-nada y cupos diarios duplicados (los contadores son por proceso). `fly deploy` sin `--ha=false`
+nada y cupos diarios duplicados (cada máquina lleva los suyos, en su propia base). `fly deploy` sin `--ha=false`
 crea dos máquinas por defecto. `fly.toml` fija `min_machines_running = 1`,
 `auto_stop_machines = "off"` y `kill_timeout = 120` para que el `SIGTERM` pueda drenar la cola.
 
@@ -558,7 +562,7 @@ flujo admin. El `HEALTHCHECK` del Dockerfile sigue el mismo criterio.
 
 | Recurso | Límite | Ámbito |
 |---|---|---|
-| Cualquier ruta (incluidos 404 y `/v1/live`) | 60 req/min | por IP (`Fly-Client-IP`; nunca `X-Forwarded-For`) |
+| Cualquier ruta (incluidos 404 y `/v1/live`) | 60 req/min | por IP ([de dónde sale](#la-ip-del-cliente)) |
 | `POST /v1/faucet` | 1 cada 10 min | por `address` |
 | `POST /v1/faucet` | 10/día (UTC) | por IP |
 | `POST /v1/faucet` | 50/día (UTC) | global |
@@ -578,8 +582,9 @@ Aclaraciones:
 
 - **Cupos por IP (desde la 0.3.0).** Como ya no hay API key, cualquiera puede llamar; sin ellos una
   sola IP podría agotar el cupo global del día y dejar sin servicio a los demás. Usan la misma clave
-  que el limitador por minuto (`Fly-Client-IP`, IPv6 agrupado por /64) y la misma ventana que los
-  globales (día UTC). El `429` dice cuál se agotó: `Cupo agotado (faucet diario de esta red/IP)…`
+  que el limitador por minuto ([el seudónimo del día de la IP](#la-ip-del-cliente), IPv6 agrupado
+  por /64) y la misma ventana que los globales (día UTC). El `429` dice cuál se agotó:
+  `Cupo agotado (faucet diario de esta red/IP)…`
   frente a `Cupo agotado (faucet diario global)…` (el nombre va también en `details.limit`). Con
   los dos agotados se nombra el global: cambiar de red ya no serviría.
 - **Eventos y redes compartidas.** Todos los teléfonos que salen por la misma IP pública —el wifi
@@ -591,15 +596,116 @@ Aclaraciones:
   demás.
 - El SOW dice "20/día global" para register/mint; se implementa como **20 por endpoint**
   (contadores independientes), que es la lectura más útil operativamente.
-- Los contadores viven **en memoria**: se reinician con cada redeploy/reinicio (y el día cambia a
-  las 00:00 UTC). No hay persistencia a propósito (testnet, una máquina).
+- Los cupos se guardan **en la base de datos**: un reinicio o un redeploy no los devuelve. La
+  ventana de 10 minutos de una dirección sigue contando desde su primer uso y los diarios, hasta las
+  00:00 UTC. Hasta la 0.3.1 vivían en memoria y un reinicio los ponía a cero. El limitador de 60
+  por minuto sí sigue en memoria: su ventana dura menos que un reinicio.
 - Los cupos de una petición (por address, por IP y global) se **consumen juntos, después de la
-  validación y los preflights y justo antes de entrar en la cola de envío**. Lo que se detecta antes
+  validación y los preflights y justo antes de entrar en la cola de envío**, en una sola transacción:
+  o quedan consumidos todos o ninguno, también si el proceso muere en ese momento. Lo que se detecta antes
   no quema cupo: un `400` y los errores de preflight (`ACCOUNT_NOT_FOUND`, `NO_TRUSTLINE`,
   `TRUSTLINE_DEAUTHORIZED` y `FAUCET_EMPTY` en el faucet; `MERCHANT_EXISTS` en el registro). Lo que
   solo aparece al simular la transacción —ya dentro del envío— **sí** lo consume: `ALREADY_RESIDENT`
   y `BARRIO_ADMIN_NOT_SET` (mint), `BARRIO_NOT_FOUND`, los `CONTRACT_ERROR` del vault; y también un
   `TX_TIMEOUT` (la tx puede aplicarse después y no debe poder repetirse gratis).
+
+---
+
+## La IP del cliente
+
+El relayer usa la IP de quien llama para una sola cosa: repartir los cupos entre redes. No la guarda
+y no la escribe en ningún log.
+
+### De dónde sale
+
+Es configuración explícita: el cliente no elige su clave de IP.
+
+| `CLIENT_IP_SOURCE` | La IP del cliente es… | Para |
+|---|---|---|
+| `socket` (por defecto) | la dirección de la conexión. Las cabeceras se ignoran todas | un relayer que recibe a los clientes directamente |
+| `header` | el valor de la cabecera `CLIENT_IP_HEADER`, **solo** si la conexión viene de un proxy de `TRUSTED_PROXY_CIDRS`. Desde cualquier otra dirección la cabecera se ignora y vale la de la conexión | un relayer detrás de un proxy inverso |
+
+Con `header` hacen falta las otras dos variables, o el proceso no arranca. Si la cabecera trae
+varios valores vale el último, que es el que añadió el proxy; los anteriores los pudo escribir el
+cliente. Se admite un solo salto: con varios proxies encadenados, el más cercano al relayer tiene
+que escribir una cabecera de un solo valor con la IP del cliente.
+
+**Detrás de un proxy, el valor por defecto no sirve:** con `socket` todas las peticiones llegan con
+la dirección del proxy y comparten un único cupo. Pasa lo mismo si publicas el puerto de un
+contenedor a través de un NAT que no conserva el origen. El error contrario se avisa: si en modo `header`
+llega la cabecera desde una conexión que no está en `TRUSTED_PROXY_CIDRS`, el relayer la ignora y
+escribe un `warn` (una vez por proceso), porque lo más probable es que la lista esté mal.
+
+En Fly.io, `fly.toml` declara lo que se midió el 2026-12-08 en la app desplegada: fly-proxy llega a
+la máquina desde `172.16.0.0/12` y escribe `Fly-Client-IP`, pisando lo que mande el cliente.
+
+```toml
+CLIENT_IP_SOURCE = "header"
+CLIENT_IP_HEADER = "fly-client-ip"
+TRUSTED_PROXY_CIDRS = "172.16.0.0/12"
+```
+
+Antes de calcular nada la IP se normaliza: una IPv6 se agrupa por su /64 (si no, un solo cliente
+tendría 2^64 claves) y una IPv4 escrita como IPv6 (`::ffff:a.b.c.d`) es la misma clave que la IPv4.
+Una petición sin dirección reconocible cae siempre en la misma clave; nunca estrena una.
+
+### Qué se guarda
+
+La clave de los cupos por IP, y lo que aparece en los logs en lugar de la IP, es un **seudónimo
+del día**:
+
+```
+HMAC-SHA-256(sal del día, IP normalizada), recortado a 22 caracteres (base64url)
+```
+
+La sal son 32 bytes aleatorios, una por día UTC, guardada en la base (`daily_salts`). Por eso el
+seudónimo de una IP no cambia con un reinicio, y sí cambia cada día.
+
+| Dato | Dónde está | Cuánto dura |
+|---|---|---|
+| IP en claro | en memoria | lo que tarda en calcularse el seudónimo de la petición |
+| Seudónimo | `quota_windows`, como clave del cupo por IP | hasta que vence su ventana: el día UTC, más la hora que puede tardar la purga |
+| Seudónimo | logs (`req.client`) | lo que conserve los logs quien opera el relayer |
+| Sal del día | `daily_salts` | dos días: se conservan la de hoy y la de ayer |
+
+Una pasada de mantenimiento borra lo vencido al arrancar y después cada hora, haya tráfico o no.
+Borrada la sal de un día, nadie —tampoco quien opera el relayer— puede comprobar a qué IP
+correspondía un seudónimo de ese día. La base corre con `secure_delete`, así que lo borrado se
+sobrescribe con ceros, y la misma pasada vacía el WAL; hay un test que busca los bytes de la sal en
+el archivo y en el WAL después de purgarla.
+
+### Qué se escribe en los logs
+
+| De… | Se escribe | Nunca |
+|---|---|---|
+| una petición (`req`) | método, **ruta registrada** (`/v1/faucet`; `null` en un 404) y seudónimo (`client`) | la IP, el puerto, `host`, la URL que mandó el cliente (ruta, parámetros y query), las cabeceras, el cuerpo |
+| una respuesta | código de estado y duración | el cuerpo |
+| un error (`err`) | tipo, mensaje, pila, código y causa | sus demás propiedades: el error de un cliente HTTP suele llevar colgada la petición entera |
+| una simulación fallida (`simError`, nivel `debug`) | el error del host (`HostError: Error(Auth, InvalidAction)`) y cuántos caracteres se omitieron | el resto del texto: trae el registro de eventos, y con él los argumentos de la llamada (el nombre y las coordenadas de un comercio, por ejemplo) |
+
+Las líneas del envío (`submit`, `send`, `poll`) llevan el nombre de la operación, el hash y el
+resultado, no sus argumentos. Un test registra un comercio de punta a punta con el log en `trace` y
+falla si en lo escrito aparece la IP, el nombre o una coordenada.
+
+### Lo que esto no es
+
+- **Es seudonimización, no anonimato.** Mientras existe la sal de un día —dos días— quien tenga la
+  base puede probar las 2^32 direcciones IPv4 y dar con la que produce un seudónimo. Lo que se gana
+  es otra cosa: un log o un respaldo filtrados no traen direcciones, y pasados dos días el vínculo
+  ya no se puede reconstruir.
+- **Los respaldos conservan lo que había.** Una instantánea (`backup`, y las automáticas
+  `pre-migrate` y `pre-restore`) guarda las sales y los seudónimos del momento en que se sacó, y
+  nadie las purga. Quien quiera mantener el plazo de dos días tiene que borrar las suyas.
+- **Con el relayer apagado no se purga nada.** Lo primero que hace al arrancar es ponerse al día.
+- **Borrar no es triturar.** Lo borrado se sobrescribe dentro del archivo de la base; los bloques
+  que el sistema de archivos ya había liberado (un WAL truncado, por ejemplo) quedan fuera de su
+  alcance.
+- **El proxy que está delante ve las IP.** Lo que registre la plataforma (Fly, un balanceador) no
+  lo decide el relayer.
+- **El mensaje de un error inesperado se escribe tal cual.** Si una librería mete en su mensaje un
+  dato de la petición, ese dato sale en el log. Los errores que el relayer conoce no lo hacen.
+- **Las direcciones Stellar no son un dato oculto:** aparecen en algunas líneas (y son públicas en
+  la red).
 
 ---
 
@@ -639,10 +745,12 @@ datos basura on-chain, no dinero.
     (`ALREADY_RESIDENT`, nunca se re-mintea) y un comercio por dirección (`MERCHANT_EXISTS`);
   - globales por día: faucet 50, registro 20, mint 20, vault 20. Son el techo de lo que el relayer
     firma en un día, lo pida quien lo pida: 1 000 USDC de faucet, 20 comercios, 20 residentes.
-- **La clave de IP no la elige el cliente.** Es el header `Fly-Client-IP`, que escribe fly-proxy en
-  cada request y el cliente no puede fijar desde fuera; `trustProxy` es una función que solo confía
-  en el proxy de Fly (`fdaa::/16`) y loopback, así que `req.ip` (y el `remoteAddress` de los logs)
-  tampoco se envenena rellenando `X-Forwarded-For`. IPv6 se agrupa por /64.
+- **La clave de IP no la elige el cliente.** De dónde sale es [configuración explícita](#la-ip-del-cliente):
+  la dirección de la conexión o, detrás de un proxy, una cabecera que solo se acepta si la conexión
+  viene de ese proxy. Ninguna otra cabecera cuenta (`X-Forwarded-For` tampoco) y Fastify corre sin
+  `trustProxy`. IPv6 se agrupa por /64.
+- **Los cupos sobreviven a un reinicio.** Están en la base de datos y se consumen en una
+  transacción: reiniciar el relayer —o tumbarlo— no devuelve cupo a nadie.
 - **El faucet exige que el destino exista en la red.** Una `G…` tiene que estar creada (friendbot)
   y con trustline; una `C…` tiene que estar **desplegada** (`404 ACCOUNT_NOT_FOUND` si no). Derivar
   direcciones de contrato es gratis; desplegarlas cuesta XLM y una transacción por dirección, así
@@ -659,7 +767,8 @@ datos basura on-chain, no dinero.
   reconstruye con secuencia nueva si la tx anterior es `NOT_FOUND` y su `maxTime` venció.
 - **La clave que firma solo está en env** (`RELAYER_ADMIN_SECRET`); al arrancar el proceso
   verifica on-chain que esa clave puede firmar por la cuenta admin (`deployments.admin`) y se niega
-  a arrancar si no; pino redacta secret y headers; el `sim.error` crudo solo en `debug`.
+  a arrancar si no; los logs no llevan secretos, cabeceras ni cuerpos
+  ([qué se escribe](#qué-se-escribe-en-los-logs)).
 - **La clave maestra del admin estuvo expuesta, y se rotó.** La clave maestra de la cuenta admin
   estuvo embebida en el APK 0.1.0 de la app (`DEMO_ADMIN_SECRET`): quien tuviera ese APK podía
   extraerla y firmar como admin del protocolo. El **2026-10-04 se rotó**: la cuenta admin conserva
@@ -690,7 +799,11 @@ datos basura on-chain, no dinero.
   del día.
 - **Redes compartidas.** El cupo por IP es por red, no por persona: tras una NAT grande, un usuario
   honesto puede encontrarse el cupo gastado por sus vecinos (y los 60/min, compartidos).
-- **Reinicios.** Los contadores viven en memoria: un redeploy los pone a cero.
+- **Lo que sigue en memoria.** El limitador de 60 por minuto y la caché de `idempotency-key` se
+  pierden con un reinicio (la idempotencia pasa a la base en el siguiente cambio de la 0.4.0).
+- **Relacionar las peticiones de un mismo día.** El seudónimo de una IP es estable durante el día
+  UTC: quien lea los logs sabe que dos peticiones vinieron de la misma red, aunque no de cuál. Y
+  mientras la sal existe, quien tenga la base puede [deshacer el seudónimo](#lo-que-esto-no-es).
 
 ### Por qué se quitó la API key
 
@@ -950,6 +1063,12 @@ Y en este repo: `git grep -E "S[A-Z0-9]{55}"` → 0 resultados.
   `backup` y `restore`. El servidor exige una base migrada al arrancar (`DATABASE_PATH`,
   `MIGRATE_ON_START`). Ver [Base de datos](#base-de-datos-sqlite). También: Node 24, licencia
   Apache-2.0 y acciones de CI fijadas por SHA.
+  **Cupos durables y privacidad de la IP:** los cupos por address, por IP y globales se guardan en
+  la base y sobreviven a un reinicio; la IP no se guarda ni se escribe en un log (va su seudónimo
+  del día); el origen de la IP es configuración explícita (`CLIENT_IP_SOURCE`, `CLIENT_IP_HEADER`,
+  `TRUSTED_PROXY_CIDRS`) y **por defecto es la conexión**: detrás de un proxy hay que declararlo.
+  En los logs, `req` ya no trae `url`, `host`, `remoteAddress` ni `remotePort`: trae `method`,
+  `route` y `client`. Ver [La IP del cliente](#la-ip-del-cliente).
 - **0.3.1 — Protocolo 30: `/v1/health` vuelve a responder.** Desde que testnet pasó al Protocolo 30,
   `/v1/health` devolvía `503 RPC_UNREACHABLE` con el RPC sano: llamaba a `getLatestLedger`, y el SDK
   17.0.1 no sabe decodificar la cabecera de un ledger de Protocolo 30
