@@ -154,4 +154,54 @@ describe("[TM-INV-04] forma y símbolo de control", () => {
   it("espacios, tabuladores y saltos de línea alrededor o en medio no cuentan", () => {
     expect(normalizeInviteCode("\t04HMA SW9NF\n6YY09 38NKM\r\n")).toBe("04HMASW9NF6YY0938NKM");
   });
+
+  /**
+   * Normalizar sin mirar antes que todo sea ASCII: pasar a mayúsculas y quitar lo que `\s` llame espacio.
+   * Los caracteres de fuera de ASCII van escritos con su código (`\u…`): varios no se ven en un editor.
+   */
+  const naive = (typed: string): string => typed.toUpperCase().replace(/[\s-]/g, "").replace(/[IL]/g, "1").replace(/O/g, "0");
+  const withCheck = (data: string): string => data + inviteCheckSymbol(data);
+  const VECTOR = "04HMASW9NF6YY0938NKM";
+  const DOUBLE_S = withCheck(`SS${"0".repeat(17)}`);
+  const WITH_ONE = withCheck(`1${"0".repeat(18)}`);
+  const WITH_F1 = withCheck(`F1${"0".repeat(17)}`);
+
+  it.each([
+    ["una ese larga, que en mayúsculas es una S", "04HMA-\u017FW9NF-6YY09-38NKM", VECTOR],
+    ["una eszett, que en mayúsculas son dos eses", `\u00DF${DOUBLE_S.slice(2)}`, DOUBLE_S],
+    ["una i sin punto, que en mayúsculas es una I", `\u0131${WITH_ONE.slice(1)}`, WITH_ONE],
+    ["una ligadura fi, que en mayúsculas es FI", `\uFB01${WITH_F1.slice(2)}`, WITH_F1],
+    ["espacios de no separación entre los grupos", "04HMA\u00A0SW9NF\u00A06YY09\u00A038NKM", VECTOR],
+    ["una marca de orden de bytes delante", "\uFEFF04HMA-SW9NF-6YY09-38NKM", VECTOR],
+    ["un separador de línea Unicode al final", "04HMA-SW9NF-6YY09-38NKM\u2028", VECTOR],
+    ["un espacio ideográfico", "04HMA\u3000SW9NF-6YY09-38NKM", VECTOR],
+    ["un tabulador vertical", "04HMA\vSW9NF-6YY09-38NKM", VECTOR],
+    ["un salto de página", "04HMA\fSW9NF-6YY09-38NKM", VECTOR],
+  ])("solo ASCII: con %s está mal formado, aunque normalizado sin más daría un código válido", (_name, typed, code) => {
+    // Control: el código es válido, y es justo el que saldría de lo tecleado sin la regla.
+    expect(normalizeInviteCode(code)).toBe(code);
+    expect(naive(typed)).toBe(code);
+    expect(normalizeInviteCode(typed)).toBeUndefined();
+  });
+
+  it("solo ASCII: ninguna letra, dígito, espacio o guion de fuera de ASCII se acepta en lugar del suyo", () => {
+    const typed = "04HMA-SW9NF-6YY09-38NKM";
+    const lookalikes: Array<[string, string]> = [
+      ["0", "\uFF10"], // dígito de ancho completo
+      ["4", "\u0664"], // dígito arábigo-índico
+      ["H", "\u041D"], // ene cirílica, que se ve como una H
+      ["M", "\u039C"], // mi griega, que se ve como una M
+      ["A", "\uFF21"], // A de ancho completo
+      ["K", "\u212A"], // signo kelvin
+      ["-", "\u2010"], // guion tipográfico
+      ["-", "\u2013"], // raya corta
+      ["-", "\u2212"], // signo menos
+    ];
+    for (const [ascii, other] of lookalikes) {
+      expect(typed).toContain(ascii);
+      expect(normalizeInviteCode(typed.replace(ascii, other)), `U+${other.codePointAt(0)?.toString(16)}`).toBeUndefined();
+    }
+    // Y un carácter de fuera del plano básico (dos unidades UTF-16) tampoco: un cero matemático de doble trazo.
+    expect(normalizeInviteCode(typed.replace("0", "\u{1d7d8}"))).toBeUndefined();
+  });
 });

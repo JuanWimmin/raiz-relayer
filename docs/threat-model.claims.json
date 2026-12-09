@@ -5,7 +5,7 @@
     { "id": "TM-INV-01", "group": "invitaciones", "claim": "Un código ya canjeado se rechaza y hubo una sola emisión" },
     { "id": "TM-INV-02", "group": "invitaciones", "claim": "Un código revocado se rechaza" },
     { "id": "TM-INV-03", "group": "invitaciones", "claim": "Un código vencido se rechaza" },
-    { "id": "TM-INV-04", "group": "invitaciones", "claim": "Un código mal formado se rechaza sin consultar la base" },
+    { "id": "TM-INV-04", "group": "invitaciones", "claim": "Un código mal formado se rechaza sin buscarlo en la base" },
     { "id": "TM-INV-05", "group": "invitaciones", "claim": "Un código bien formado pero inexistente se rechaza" },
     { "id": "TM-INV-06", "group": "invitaciones", "claim": "Canjes concurrentes del mismo código: exactamente una emisión" },
     { "id": "TM-INV-07", "group": "invitaciones", "claim": "Tras N fallos desde una IP en una ventana de una hora responde 429 con `Retry-After` hasta que la ventana termina o dan las 00:00 UTC; los canjes exitosos no gastan ese cupo" },

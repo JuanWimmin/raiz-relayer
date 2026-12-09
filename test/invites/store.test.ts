@@ -709,7 +709,7 @@ describe("revocación", () => {
     expect(invites.revoke({ all: true }, { keyId: KEY_ID })).toEqual({ revoked: [], inFlight: [], unchanged: [] });
   });
 
-  it("revocar una invitación con su canje en curso no lo detiene: queda marcada, y termina canjeada si el canje se aplica o revocada si no", () => {
+  it("revocar una invitación con su canje en curso la deja marcada: termina canjeada si el canje se aplica, y revocada si no", () => {
     for (const applies of [true, false]) {
       const { invites, journal, issued, reserve, events, clock } = fixture();
       const [id, libre] = issued(2) as [number, number];
@@ -733,6 +733,63 @@ describe("revocación", () => {
         expect(thrown(() => reserve(id, freshAddr())).code).toBe("INVITE_REVOKED");
       }
     }
+  });
+
+  it("[TM-INV-02] `haltReason`: el canje de una tarea ya no debe seguir si revocaron su invitación o se retiró la llave que la emitió", () => {
+    const { state, invites, journal, issued, reserve, sign } = fixture();
+    const [revoked, both, fine] = issued(3) as [number, number, number];
+    const [retired] = issued(1, { issuerKeyId: OTHER_KEY.id }) as [number];
+    const jobs = {
+      revoked: reserve(revoked, freshAddr()),
+      retired: reserve(retired, freshAddr()),
+      both: reserve(both, freshAddr()),
+      fine: reserve(fine, freshAddr()),
+    };
+    // Recién reservadas, los cuatro canjes pueden seguir.
+    for (const jobId of Object.values(jobs)) expect(invites.haltReason(jobId)).toBeUndefined();
+
+    expect(invites.revoke({ ids: [revoked] }, { keyId: KEY_ID })).toEqual({ revoked: [], inFlight: [revoked], unchanged: [] });
+    state.operatorKeys.sync([operatorKey(), { ...OTHER_KEY, status: "retired" }]);
+    expect(invites.haltReason(jobs.revoked)).toBeInstanceOf(InviteRejected);
+    expect(invites.haltReason(jobs.revoked)).toMatchObject({ code: "INVITE_REVOKED", inviteId: revoked });
+    expect(invites.haltReason(jobs.retired)).toMatchObject({ code: "INVITE_ISSUER_RETIRED", inviteId: retired });
+    expect(invites.haltReason(jobs.fine)).toBeUndefined();
+    // Revocada y, además, de una llave que se retira después: manda la revocación.
+    invites.revoke({ ids: [both] }, { keyId: KEY_ID });
+    state.operatorKeys.sync([{ ...operatorKey(), status: "retired" }, { ...OTHER_KEY, status: "retired" }]);
+    expect(invites.haltReason(jobs.both)).toMatchObject({ code: "INVITE_REVOKED", inviteId: both });
+    expect(invites.haltReason(jobs.fine)).toMatchObject({ code: "INVITE_ISSUER_RETIRED", inviteId: fine });
+
+    // Es lo mismo que veta el reenvío de su sobre en la recuperación.
+    sign(jobs.revoked, "a1".repeat(32));
+    const [attempt] = journal.attempts(jobs.revoked);
+    if (attempt === undefined) throw new Error("la tarea debería tener su sobre");
+    expect(journal.mayResend(attempt)).toBe(false);
+    expect(journal.mayResend({ ...attempt, jobId: 9_999 })).toBe(true);
+
+    // Cerrada la tarea, de ella ya no depende ninguna invitación.
+    journal.resolve(attempt.txHash, { state: "expired" });
+    expect(invites.get(revoked)).toMatchObject({ status: "revoked", jobId: null });
+    expect(invites.haltReason(jobs.revoked)).toBeUndefined();
+    expect(invites.haltReason(9_999)).toBeUndefined();
+  });
+
+  it("`haltReason`: una invitación que vence con su canje en curso no lo detiene, y el sobre de ese canje se sigue reenviando", () => {
+    const { invites, journal, issued, reserve, sign, clock } = fixture();
+    const [id] = issued(1, { expiresAt: T0 + HOUR }) as [number];
+    const jobId = reserve(id, freshAddr());
+    sign(jobId, "b2".repeat(32));
+    clock.advance(2 * HOUR);
+
+    expect(invites.haltReason(jobId)).toBeUndefined();
+    const [attempt] = journal.attempts(jobId);
+    if (attempt === undefined) throw new Error("la tarea debería tener su sobre");
+    expect(journal.mayResend(attempt)).toBe(true);
+    // Una tarea que no es un canje tampoco tiene quien la vete.
+    journal.resolve(attempt.txHash, { state: "expired" });
+    const other = journal.accept({ kind: "faucet", scope: "faucet", requestHash: "h", payload: encodePayload({}), ttlMs: HOUR });
+    sign(other, "c3".repeat(32));
+    expect(journal.mayResend(journal.attempts(other)[0] ?? attempt)).toBe(true);
   });
 
   it("si la lista de ids no cabe en el evento, no se copia: queda en cada invitación quién la revocó y cuándo", () => {

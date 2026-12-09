@@ -386,9 +386,11 @@ Lo normal es no llamarlas a mano: las usa [`raiz-relayer invites`](operations.md
 - **La consulta devuelve metadatos**: nunca un código, que el relayer no tiene, ni su hash.
   `counts` cuenta todo lo que cumple el filtro de lote y de llave, no solo la página; `expired`,
   cuántas de las `issued` ya vencieron.
-- **Revocar** afecta a lo que no esté canjeado. `inFlight` son las que tenían un canje en curso:
-  quedan revocadas si ese canje no llega a aplicarse. `unchanged` (solo con `ids`) son las que no
-  cambiaron: no existen, ya estaban canjeadas o ya estaban revocadas.
+- **Revocar** afecta a lo que no esté canjeado. `inFlight` son las que tenían un canje en curso.
+  Si ese canje todavía no firmó su sobre, se detiene y responde `410 INVITE_REVOKED`. Una vez
+  firmado el sobre, el canje no se puede cortar: la invitación queda canjeada si el sobre se aplica
+  y revocada si no. `unchanged` (solo con `ids`) son las que no cambiaron: no existen, ya estaban
+  canjeadas o ya estaban revocadas.
 - Las fechas de estas rutas van en **segundos Unix**.
 
 **La firma.** Cada petición lleva cuatro cabeceras:
@@ -516,7 +518,9 @@ Aclaraciones:
   no quema cupo: un `400` y los errores de preflight (`ACCOUNT_NOT_FOUND`, `NO_TRUSTLINE`,
   `TRUSTLINE_DEAUTHORIZED` y `FAUCET_EMPTY` en el faucet; `MERCHANT_EXISTS` en el registro;
   `ALREADY_RESIDENT` y `BARRIO_ADMIN_NOT_SET` en el canje). Un código rechazado tampoco gasta el
-  cupo de credenciales; lo que gasta es uno de los rechazos por hora de esa IP. Lo que solo aparece
+  cupo de credenciales; lo que gasta es uno de los rechazos por hora de esa IP. La excepción es el
+  canje que se detiene porque revocaron su código mientras esperaba turno: gasta las dos cosas,
+  porque ya había consumido su unidad del cupo de credenciales al aceptarse. Lo que solo aparece
   al simular la transacción —ya dentro del envío— **sí** consume cupo: `BARRIO_NOT_FOUND`, los
   `CONTRACT_ERROR` del vault; y también un `TX_TIMEOUT` (la tx puede aplicarse después y no debe
   poder repetirse gratis).

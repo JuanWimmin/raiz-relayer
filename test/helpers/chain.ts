@@ -32,6 +32,11 @@
  * Vigila la regla de oro vista desde fuera: si alguien le manda un sobre NUEVO
  * mientras otro anterior todavía podía aplicarse (en espera, o perdido por el
  * camino sin que el remitente pueda saberlo), lo apunta en `violations`.
+ * "Nuevo" es que la red no lo había visto, y eso no dice cuándo se firmó: una
+ * llamada colgada puede entregar tarde un sobre viejo. Si llega ya caducado no
+ * puede aplicarse, y que haya otro en espera no rompe nada… salvo que ese otro
+ * sea posterior y saliera cuando el viejo todavía podía aplicarse: entonces sí
+ * hubo dos sobres vivos a la vez, y también lo apunta.
  *
  * De los contratos solo conoce una regla, la de `Governance.mint_resident`: una
  * dirección recibe su credencial una sola vez. Recuerda a quién se la emitió
@@ -130,6 +135,8 @@ export class FakeChain {
   private closeTime: number;
   /** Todo sobre que alguien intentó enviar, llegara o no. */
   private readonly txs = new Map<string, ChainTx>();
+  /** Hora del último ledger cerrado cuando la red vio por primera vez cada sobre. */
+  private readonly firstSeenAt = new Map<string, number>();
   /** Hash de cada intento de envío, en orden (reenvíos incluidos). */
   readonly sendAttempts: string[] = [];
   /** Veces que se pidió la cuenta para construir un sobre. Sin eso no se construye ninguno. */
@@ -268,21 +275,32 @@ export class FakeChain {
 
     let known = this.txs.get(hash);
     if (known === undefined) {
+      const maxTime = Number(tx.timeBounds?.maxTime ?? 0);
+      const short = hash.slice(0, 8);
       for (const prev of this.txs.values()) {
-        if ((prev.state === "waiting" || prev.state === "lost") && this.closeTime <= prev.maxTime) {
-          this.violations.push(`llegó ${hash.slice(0, 8)} mientras ${prev.hash.slice(0, 8)} (${prev.state}) todavía podía aplicarse`);
+        const other = prev.hash.slice(0, 8);
+        if (this.closeTime <= maxTime) {
+          // Llega pudiendo aplicarse: no debe haber otro que también pueda.
+          if ((prev.state === "waiting" || prev.state === "lost") && this.closeTime <= prev.maxTime) {
+            this.violations.push(`llegó ${short} mientras ${other} (${prev.state}) todavía podía aplicarse`);
+          }
+        } else if (prev.maxTime > maxTime && (this.firstSeenAt.get(prev.hash) ?? 0) <= maxTime) {
+          // Llega ya caducado (lo entrega tarde una llamada que estaba colgada) y no puede aplicarse.
+          // Solo cuenta si `prev`, que es posterior, ya había salido cuando este todavía podía.
+          this.violations.push(`llegó ${short} ya caducado, y ${other} había salido cuando ${short} todavía podía aplicarse`);
         }
       }
       known = {
         hash,
         sequence: BigInt(tx.sequence),
-        maxTime: Number(tx.timeBounds?.maxTime ?? 0),
+        maxTime,
         state: "lost",
         ledger: undefined,
         closedAt: undefined,
         mint: mintOf(tx),
       };
       this.txs.set(hash, known);
+      this.firstSeenAt.set(hash, this.closeTime);
     }
 
     const base = { hash, latestLedger: this.ledger, latestLedgerCloseTime: this.closeTime };

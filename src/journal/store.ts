@@ -39,6 +39,10 @@
  * tarea termina o pasa a revisión, DENTRO de la transacción que lo anota: lo que
  * escriba queda o no queda junto con ese cambio.
  *
+ * Y quien sabe que una tarea ya no debe aplicarse puede vetar que la
+ * recuperación reenvíe su sobre (`guardResend`). El diario no decide nada con
+ * eso: solo le pasa la pregunta.
+ *
  * Todo el acceso es síncrono y con sentencias preparadas. Los métodos que
  * escriben más de una fila lo hacen en una transacción, o se unen a la que ya
  * tenga abierta quien los llama.
@@ -149,6 +153,13 @@ export interface JobCounts {
  * lanza, ese cambio se deshace.
  */
 export type JobListener = (job: Job) => void;
+
+/**
+ * Decide si un sobre que quedó sin resultado se puede volver a enviar. `false`:
+ * lo que su tarea iba a hacer ya no debe hacerse (ver `Journal.guardResend`).
+ * Solo lee.
+ */
+export type ResendGuard = (attempt: Attempt) => boolean;
 
 interface JobRow {
   id: number;
@@ -300,6 +311,7 @@ export class Journal {
   private readonly db: Db;
   private readonly now: () => number;
   private readonly listeners: JobListener[] = [];
+  private readonly resendGuards: ResendGuard[] = [];
 
   private readonly qInsertJob: Statement;
   private readonly qReleaseExpiredKey: Statement;
@@ -394,6 +406,23 @@ export class Journal {
   /** Suscribe a quien quiere enterarse de cada tarea que termina o pasa a revisión (ver `JobListener`). */
   subscribe(listener: JobListener): void {
     this.listeners.push(listener);
+  }
+
+  /**
+   * Registra a quien puede vetar el REENVÍO de un sobre que quedó sin resultado
+   * (la regla 2 de src/journal/resolve.ts). Es para cuando lo que la tarea iba
+   * a hacer ya no debe hacerse: el canje de una invitación que revocaron con el
+   * sobre ya firmado, por ejemplo. Un veto no asienta nada. El sobre pudo salir
+   * a la red antes, así que sigue pendiente, y sin firmarse ningún otro, hasta
+   * que haya prueba de qué pasó con él.
+   */
+  guardResend(guard: ResendGuard): void {
+    this.resendGuards.push(guard);
+  }
+
+  /** ¿Puede la recuperación volver a enviar ese sobre? No, si alguno de los registrados lo veta. */
+  mayResend(attempt: Attempt): boolean {
+    return this.resendGuards.every((guard) => guard(attempt));
   }
 
   /** Avisa de que la tarea cambió de estado. Solo si la sentencia cambió de verdad una fila. */

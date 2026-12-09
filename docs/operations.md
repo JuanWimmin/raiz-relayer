@@ -61,6 +61,8 @@ prueba**:
 1. La red dice que se aplicó, bien o con fallo: es definitivo.
 2. No lo conoce y el último ledger cerró **antes** del `maxTime` del sobre: todavía puede aplicarse.
    Se reenvía **el mismo sobre** —la red lo aplica como mucho una vez— y se sigue preguntando.
+   La excepción es el sobre de un canje cuya invitación ya no se puede canjear (la revocaron, o se
+   retiró la llave que la emitió): ese no se reenvía, solo se pregunta por él.
 3. No lo conoce, el último ledger cerró **después** de `maxTime` y la historia que conserva ese RPC
    cubre toda la vida del sobre, con una hora de margen: caducó sin aplicarse (`TX_EXPIRED`).
 4. No lo conoce pero su historia no llega tan atrás (el relayer estuvo caído más que la retención
@@ -205,8 +207,12 @@ node dist/cli.js invites revoke --batch <id del lote>    # o --ids 12,13 · --is
 - **`list`** filtra por `--batch`, `--issuer` y `--status` (`issued`, `reserved`, `redeemed`,
   `revoked`) y pagina con `--limit` (100) y `--after`. De cada invitación dice su estado, su lote,
   cuándo vence y, si se canjeó, la dirección y la transacción.
-- **`revoke`** pide un solo selector. Una invitación con un canje en curso no se puede cortar —el
-  sobre puede estar ya en la red—: queda revocada si ese canje no llega a aplicarse.
+- **`revoke`** pide un solo selector. Con un canje en curso, depende de hasta dónde llegó ese
+  canje. Si todavía no firmó su sobre, se detiene ahí: responde `410 INVITE_REVOKED` y la invitación
+  queda revocada. Una vez firmado el sobre, el canje no se puede cortar —el sobre puede estar ya en
+  la red—: la invitación queda canjeada si se aplica y revocada si no. Lo que el relayer deja de
+  hacer es reenviar ese sobre por su cuenta cuando [recupera](#diario-de-tareas) una tarea que
+  quedó a medias: solo comprueba si se aplicó y, si no, espera a que caduque.
 - Ante un `401`, el CLI compara lo que sí es público —la audiencia que anuncia el relayer y su
   reloj— y dice qué revisar. La firma solo vale con menos de 120 segundos de desfase.
 
@@ -227,7 +233,10 @@ Las invitaciones no se borran nunca.
 1. Crea una llave nueva (`invites keygen`) y cambia `OPERATOR_KEYS`: añade la nueva y deja la vieja
    con `"status": "retired"` (o quítala). Reinicia el relayer.
    Desde ese momento la llave vieja no firma nada y **sus códigos pendientes ya no se canjean**
-   (`410 INVITE_ISSUER_RETIRED`).
+   (`410 INVITE_ISSUER_RETIRED`). Tampoco el que tenía un canje a medias: si ese canje no había
+   firmado nada, el reinicio lo aborta; si dejó un sobre firmado, el relayer ya no lo reenvía, solo
+   comprueba si se aplicó y espera a que caduque. Queda un caso: una vez firmado el sobre, el canje
+   no se puede cortar, y si ese sobre ya había salido a la red antes del reinicio puede aplicarse.
 2. Con la llave nueva, revoca lo que dejó la vieja: `invites revoke --issuer <id de la vieja>`.
 3. Revisa qué se hizo con ella: `invites list --issuer <id de la vieja>` y `audit tail`.
 

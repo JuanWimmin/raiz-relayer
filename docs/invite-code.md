@@ -54,10 +54,21 @@ sustitución de un símbolo y casi todas las transposiciones de dos símbolos ve
 
 ## Normalizar lo tecleado
 
-Antes de validar:
+Solo se acepta ASCII. Lo tecleado puede traer letras (`A`–`Z`, `a`–`z`), dígitos (`0`–`9`), el
+guion (`-`) y espacio en blanco: espacio, tabulador, salto de línea y retorno de carro. Con
+cualquier otro carácter el código está mal formado, y eso se comprueba **antes** de normalizar:
+una letra acentuada o de otro alfabeto, un dígito de ancho completo, un guion largo o un espacio
+de no separación no se convierten en nada.
+
+El orden importa. Pasar a mayúsculas convierte letras que no son ASCII en letras que sí lo son
+(`ß` → `SS`, `ı` → `I`, `ſ` → `S`), y lo que muchos lenguajes llaman «espacio» incluye caracteres
+que una persona no ve (U+00A0, U+FEFF, U+2028). Normalizando primero, lo tecleado con ellos
+acabaría siendo un código válido.
+
+Después:
 
 1. Pasar a mayúsculas.
-2. Quitar guiones y espacios.
+2. Quitar guiones y espacio en blanco.
 3. `I` y `L` pasan a `1`; `O` pasa a `0`.
 
 Lo que queda tiene que ser exactamente veinte símbolos del alfabeto con su símbolo de control

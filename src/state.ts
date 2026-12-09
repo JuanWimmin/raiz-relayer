@@ -58,6 +58,8 @@ function onDatabase(db: Db, opts: StateOptions): Pick<RelayerState, "journal" | 
   const operatorKeys = new OperatorKeys(db, { audit, now: opts.now });
   const invites = new InviteStore(db, { audit, now: opts.now });
   journal.subscribe((job) => invites.onJobClosed(job));
+  // El sobre de un canje cuya invitación ya no se puede canjear no se reenvía.
+  journal.guardResend((attempt) => invites.haltReason(attempt.jobId) === undefined);
   return { journal, audit, operatorKeys, invites, events: new EventStore(db, { now: opts.now }) };
 }
 

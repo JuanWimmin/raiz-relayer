@@ -441,6 +441,32 @@ describe("lo que decide la recuperación", () => {
     expect(journal.attempts(id)[0]?.state).toBe("success");
     expect(journal.resolve(HASH_C, { state: "expired" })).toBeUndefined();
   });
+
+  it("el reenvío de un sobre pendiente se puede vetar: sin nadie registrado se reenvía, y basta con que lo vete uno", () => {
+    const { journal, id } = inFlight();
+    const [attempt] = journal.attempts(id);
+    if (attempt === undefined) throw new Error("la tarea debería tener su sobre");
+    expect(journal.mayResend(attempt)).toBe(true);
+
+    const asked: Array<[number, string]> = [];
+    let veto = false;
+    journal.guardResend((a) => {
+      asked.push([a.jobId, a.txHash]);
+      return true;
+    });
+    journal.guardResend((a) => !(veto && a.jobId === id));
+    expect(journal.mayResend(attempt)).toBe(true);
+    veto = true;
+    expect(journal.mayResend(attempt)).toBe(false);
+    expect(asked).toEqual([
+      [id, HASH_A],
+      [id, HASH_A],
+    ]);
+
+    // Vetar no asienta nada: el sobre sigue pendiente y nadie más puede firmar.
+    expect(journal.pendingAttempt()).toMatchObject({ txHash: HASH_A, state: "pending" });
+    expect(journal.get(id)?.state).toBe("in_flight");
+  });
 });
 
 describe("llave de idempotencia", () => {

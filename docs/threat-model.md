@@ -46,6 +46,10 @@ Valen para todo lo que sigue.
 - **El código de invitación es al portador y no prueba control de la dirección.** Quien tenga el
   código lo canjea para la dirección que quiera, y nadie comprueba que esa persona viva en el
   barrio.
+- **Una vez firmado el sobre, el canje no se puede cortar.** Revocar un código, o retirar la llave
+  que lo emitió, detiene el canje que todavía no ha firmado su sobre. El que ya lo firmó sigue su
+  curso: si la red aplica ese sobre, la credencial queda emitida y el código, canjeado
+  ([revocar](operations.md#emitir-consultar-y-revocar)).
 - **La IP se seudonimiza, no se anonimiza.** Mientras existe la sal del día —dos días—, quien
   tenga la base puede deshacer el seudónimo ([lo que esto no es](data-inventory.md#lo-que-esto-no-es)).
 - **El índice de eventos puede tener huecos si el relayer estuvo caído más que la retención del RPC; se reportan.**
@@ -80,15 +84,15 @@ falla.
 | ID | Afirmación | Dónde se prueba |
 |---|---|---|
 | TM-INV-01 | Un código ya canjeado se rechaza y hubo una sola emisión | `test/invites/redeem.test.ts`, `test/invites/store.test.ts` |
-| TM-INV-02 | Un código revocado se rechaza | `test/cli/invites.test.ts`, `test/invites/redeem.test.ts`, `test/invites/store.test.ts`, `test/operator/routes.test.ts` |
+| TM-INV-02 | Un código revocado se rechaza | `test/adversarial/canje.test.ts`, `test/cli/invites.test.ts`, `test/invites/redeem.test.ts`, `test/invites/store.test.ts`, `test/operator/routes.test.ts` |
 | TM-INV-03 | Un código vencido se rechaza | `test/invites/redeem.test.ts` |
-| TM-INV-04 | Un código mal formado se rechaza sin consultar la base | `test/invites/code.test.ts`, `test/invites/redeem.test.ts` |
+| TM-INV-04 | Un código mal formado se rechaza sin buscarlo en la base | `test/adversarial/canje.test.ts`, `test/invites/code.test.ts`, `test/invites/redeem.test.ts` |
 | TM-INV-05 | Un código bien formado pero inexistente se rechaza | `test/invites/redeem.test.ts` |
 | TM-INV-06 | Canjes concurrentes del mismo código: exactamente una emisión | `test/invites/redeem.test.ts`, `test/invites/store.test.ts` |
 | TM-INV-07 | Tras N fallos desde una IP en una ventana de una hora responde 429 con `Retry-After` hasta que la ventana termina o dan las 00:00 UTC; los canjes exitosos no gastan ese cupo | `test/adversarial/operador.test.ts`, `test/invites/redeem.test.ts`, `test/rateLimit.test.ts`, `test/submit.test.ts` |
 | TM-INV-08 | Emisión, revocación, canje, liberación y rechazo de un código existente dejan un evento encadenado; alterar una fila rompe la verificación; la tabla no admite `UPDATE` ni `DELETE` | `test/adversarial/operador.test.ts`, `test/audit/log.test.ts`, `test/cli/audit.test.ts`, `test/db/migrate.test.ts`, `test/invites/redeem.test.ts`, `test/invites/store.test.ts`, `test/operator/routes.test.ts` |
 | TM-INV-09 | Ningún código en texto plano en reposo: base, WAL, respaldo y logs | `test/db/migrate.test.ts`, `test/invites/redeem.test.ts`, `test/invites/store.test.ts` |
-| TM-INV-10 | Los códigos emitidos con una llave retirada se rechazan | `test/invites/redeem.test.ts` |
+| TM-INV-10 | Los códigos emitidos con una llave retirada se rechazan | `test/adversarial/canje.test.ts`, `test/invites/redeem.test.ts` |
 | TM-INV-11 | El endpoint anónimo ya no emite credenciales, con o sin llaves de operador configuradas | `test/invites/redeem.test.ts`, `test/routes.test.ts` |
 | TM-INV-12 | La API de emisión no recibe ni devuelve códigos, solo hashes | `test/cli/invites.test.ts`, `test/cli/invitesHttp.test.ts`, `test/operator/routes.test.ts` |
 

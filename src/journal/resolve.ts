@@ -11,7 +11,11 @@
  *  1. `getTransaction` dice SUCCESS o FAILED: es definitivo.
  *  2. Dice NOT_FOUND y el último ledger cerró antes del `maxTime` del sobre:
  *     todavía puede aplicarse. Se reenvía EL MISMO sobre (la red lo aplica como
- *     mucho una vez) y se sigue preguntando.
+ *     mucho una vez) y se sigue preguntando. No se reenvía si quien depende de
+ *     la tarea lo veta (`Journal.guardResend`): es el sobre de un canje cuya
+ *     invitación ya no se puede canjear, porque la revocaron o se retiró su
+ *     llave. Entonces solo se pregunta, hasta que la regla 3 pruebe que caducó.
+ *     Que no se reenvíe no dice que no se aplique: pudo salir a la red antes.
  *  3. Dice NOT_FOUND, el último ledger cerró después de `maxTime` y la historia
  *     de ese RPC empieza antes de que el sobre existiera: caducó sin aplicarse.
  *  4. Dice NOT_FOUND pero su historia no llega tan atrás (el relayer estuvo
@@ -250,6 +254,26 @@ export function createResolver(deps: ResolverDeps): Resolver {
     }
   }
 
+  /** Sobre del que ya se dijo en el log que no se reenvía: se avisa una vez, no en cada consulta. */
+  let vetoedHash: string | undefined;
+
+  /**
+   * ¿Se puede reenviar? No, si quien depende de la tarea lo veta: lo que iba a
+   * hacer ya no debe hacerse. El sobre sigue pendiente y se sigue preguntando
+   * por él.
+   */
+  function mayResend(a: Attempt): boolean {
+    if (journal.mayResend(a)) return true;
+    if (vetoedHash !== a.txHash) {
+      vetoedHash = a.txHash;
+      logger.warn(
+        { jobId: a.jobId, txHash: a.txHash },
+        "recuperación: el sobre pendiente no se reenvía, porque su tarea ya no debe aplicarse; se sigue comprobando si se aplicó hasta que caduque",
+      );
+    }
+    return false;
+  }
+
   /**
    * Reglas 4 y 5. `expiredAt` es el ledger que probó que `maxTime` ya pasó.
    * `undefined`: no se pudo decidir ahora; se reintenta más tarde.
@@ -364,7 +388,7 @@ export function createResolver(deps: ResolverDeps): Resolver {
 
         if (latest.closeTime <= a.maxTime) {
           // Regla 2: todavía puede aplicarse.
-          if (deliveredHash !== a.txHash && hasBudget() && (await resend(a))) deliveredHash = a.txHash;
+          if (deliveredHash !== a.txHash && hasBudget() && mayResend(a) && (await resend(a))) deliveredHash = a.txHash;
           const remaining = deadlineAt - now();
           if (remaining <= 0) return { pending: true };
           await sleep(Math.min(POLL_INTERVAL_MS, remaining));
