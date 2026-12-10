@@ -3,8 +3,8 @@
 > **Solo testnet, sin auditoría de seguridad, no apto para dinero real.**
 
 Lo que necesita quien lleva el relayer día a día: cómo decide qué pasó con cada transacción, cómo
-se emiten y se auditan las invitaciones, cómo se lee el índice de eventos y qué hacer cuando algo
-se tuerce. Ponerlo en marcha, respaldarlo y actualizarlo está en
+se emiten y se auditan las invitaciones, qué llave firma qué, cómo se da de alta un territorio en
+v2, cómo se lee el índice de eventos y qué hacer cuando algo se tuerce. Ponerlo en marcha, respaldarlo y actualizarlo está en
 [`docs/deployment.md`](deployment.md).
 
 Qué mirar a diario, sin entrar en la máquina (`GET /v1/health`):
@@ -302,13 +302,14 @@ o reemplazo de una fila— y cada fila encadena la anterior:
 | Revocación | la llave que firmó, el selector y qué invitaciones cambió. Con `--ids`, siempre; con los otros selectores, si esa lista no cabe (más de 2 000 caracteres, ya resumida en rangos), solo cuántas fueron: cada invitación guarda quién la revocó y cuándo |
 | Reserva, canje y liberación de una invitación | la invitación y su tarea; en el canje, la dirección y la transacción |
 | Rechazo de un código que existe (revocado, vencido, ya canjeado…) | la invitación y el motivo; **no** la dirección que lo intentó |
-| Petición de operador rechazada | solo si nombra una llave que consta, y hasta 20 por llave y hora |
+| Petición de operador rechazada | solo si nombra una llave que consta, y hasta 20 por llave y hora; también con una llave de otro propósito |
+| Alta de un territorio aceptada (`territory.registration_accepted`, v2) | la llave que firmó, la petición, el territorio y su tarea; **no** el nombre, que queda en la tarea y en la cadena |
 | Cierre manual de una tarea (`jobs settle`) | la tarea, su hash y lo que se decidió |
 
 Los intentos con códigos mal formados o que nadie emitió **no** dejan evento: solo se cuentan
 (`invites.rejected` en `/v1/health`), para que desde fuera no se pueda inflar la tabla. El sujeto
-de un evento es el id de una invitación, de un lote, de una llave o de una tarea; nunca un código
-ni su hash.
+de un evento es el id de una invitación, de un lote, de una llave, de una tarea o de un territorio;
+nunca un código ni su hash.
 
 ```bash
 node dist/cli.js audit verify                          # recorre la cadena
@@ -339,6 +340,108 @@ publica `audit.count` y `audit.head`. Guárdalos de vez en cuando en otro sitio.
   canjes rechazados en una hora desde esa red —códigos vencidos, revocados o ya usados; un error de
   tecleo no cuenta— sí la dejan sin poder canjear hasta que pase la hora o den las 00:00 UTC
   ([Límites y cupos](api.md#límites-y-cupos)).
+
+## Llaves del operador y sus propósitos
+
+Cada petición del operador va firmada con una llave de `OPERATOR_KEYS`, y cada llave tiene un
+**propósito**: el grupo de rutas en el que sirve. Una llave no sirve en las rutas de otro
+propósito: responden `401`, como sin firma, y el motivo (`wrong_purpose`) queda en el log y en la
+[auditoría](#auditoría).
+
+| Propósito | Para qué | Rutas |
+|---|---|---|
+| `invites` | Emitir, consultar y revocar invitaciones | `POST /v1/operator/invites`, `GET /v1/operator/invites`, `POST /v1/operator/invites/revoke` |
+| `registry` | El registro del Pool de v2: dar de alta territorios y, más adelante, dar de baja comercios | `POST /v1/operator/territories` (solo con un despliegue de esquema 2) |
+| `credentials` | Revocar credenciales de residente de v2 | ninguna todavía |
+
+Se declaran todas en la misma variable, una entrada por llave:
+
+```bash
+OPERATOR_KEYS='[
+  {"id":"op-2026-12","publicKey":"G…invitaciones","purpose":"invites","status":"active"},
+  {"id":"op-registro-2026-12","publicKey":"G…registro","purpose":"registry","status":"active"}
+]'
+```
+
+- **Un par de claves por propósito.** El relayer no arranca si dos entradas llevan la misma clave
+  pública, ni si un id que ya consta cambia de propósito: la llave de invitaciones no se puede
+  "ampliar" a registro.
+- **Cómo se crea una llave `registry`.** Igual que una de invitaciones, con otro archivo y otro id:
+  `node dist/cli.js invites keygen --out ~/raiz-registro.secret --key-id op-registro-2026-12`.
+  `keygen` imprime la entrada con `"purpose": "invites"`; antes de ponerla en `OPERATOR_KEYS`,
+  cámbialo por `"registry"`. El propósito lo decide la entrada del relayer, no el par de claves.
+- **Retirar y comprometer** funcionan igual que con las de invitaciones
+  ([si la llave del operador se compromete](#si-la-llave-del-operador-se-compromete)): una llave
+  retirada no vuelve. Retirar una llave `registry` no deshace los territorios que dio de alta.
+- `invites.enabled` en `/v1/health` habla solo de las llaves `invites`. La audiencia
+  (`invites.audience`) es la misma para todas las rutas firmadas.
+
+## Dar de alta un territorio (v2)
+
+Con un despliegue de esquema 2, cada territorio se da de alta en el Pool antes de registrar nada en
+él: un comercio de un territorio que no existe lo rechaza el Pool (`TerritoryNotFound`). El alta la
+firma una llave `registry` ([arriba](#llaves-del-operador-y-sus-propósitos)), y el relayer la envía
+a la cadena como `Pool.register_territory(id, name)`, firmada por la cuenta del operador. Con el
+esquema 1 la ruta no existe (`404`).
+
+**El identificador** sale de un *slug*, el nombre corto del territorio en minúsculas y con guiones,
+por la convención del plan del SOW 2 (4.6): `territoryId = SHA-256("raiz/territory/<slug>")`, en
+hex de 64 caracteres en minúsculas. El de la demo es `la-candelaria`.
+
+```bash
+printf '%s' 'raiz/territory/la-candelaria' | sha256sum
+# 32371b845c1dfcd76314af492b3ac3690b86f06978f354708891982fbc1571c8
+```
+
+`printf '%s'`, y no `echo`, que añadiría un salto de línea al final y daría otro hash. El **nombre**
+es el que se verá: de 2 a 40 caracteres, tal cual (no se recortan espacios). Es público: queda en
+la cadena.
+
+**Enviar el alta.** Todavía no hay una orden del CLI para esto. Desde el mismo clon donde corre el
+CLI (`npm ci && npm run build`), y con las variables de la
+[puesta en marcha](#puesta-en-marcha-una-vez) apuntando a la llave `registry`:
+
+```bash
+export RAIZ_OPERATOR_KEY_ID=op-registro-2026-12
+export RAIZ_OPERATOR_SECRET_FILE=~/raiz-registro.secret
+node --input-type=module -e '
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { Keypair } from "@stellar/stellar-sdk";
+import { signOperatorRequest } from "./dist/operator/auth.js";
+const [slug, name] = process.argv.slice(1);
+const territoryId = createHash("sha256").update(`raiz/territory/${slug}`).digest("hex");
+const body = JSON.stringify({ territoryId, name });
+const path = "/v1/operator/territories";
+const keypair = Keypair.fromSecret(readFileSync(process.env.RAIZ_OPERATOR_SECRET_FILE, "utf8").trim());
+const headers = signOperatorRequest(keypair, {
+  keyId: process.env.RAIZ_OPERATOR_KEY_ID, audience: process.env.RAIZ_OPERATOR_AUDIENCE,
+  method: "POST", path, body: Buffer.from(body, "utf8"),
+});
+const res = await fetch(process.env.RAIZ_RELAYER_URL + path, {
+  method: "POST", headers: { ...headers, "content-type": "application/json" }, body, redirect: "error",
+});
+console.log(res.status, await res.text());
+' la-candelaria 'La Candelaria'
+# 200 {"ok":true,"txHash":"…","ledger":…,"territory":{"id":"32371b84…71c8","name":"La Candelaria"}}
+```
+
+Cada ejecución firma de nuevo (otro nonce), así que repetirla es seguro:
+
+- **`200`**: alta hecha. Si la respuesta anterior se perdió, el reenvío devuelve la misma, con el
+  mismo `txHash`: el [diario](#diario-de-tareas) recuerda el alta por el territorio y su nombre.
+- **`409 TERRITORY_EXISTS`**: el territorio **ya estaba** registrado —por un envío anterior cuya
+  respuesta no llegó, o por alguien antes—. No hay que hacer nada más. Si se registró con otro
+  nombre, sigue con ese: el Pool no lo cambia.
+- **`503 TX_TIMEOUT`** con `details.txHash`: el sobre está en vuelo. Repite al cabo de unos
+  segundos; el relayer no firma otro mientras no sepa qué pasó con ese.
+- **`401`**: la llave no es `registry`, no está activa, la audiencia no es la del relayer o el reloj
+  de la máquina se desvió más de 120 s.
+- **`400 VALIDATION_ERROR`**: el id no es hex de 64 caracteres en minúsculas, o el nombre no cumple
+  las reglas.
+
+Cada alta aceptada deja en la [auditoría](#auditoría) un evento `territory.registration_accepted`,
+con la llave, la petición, el territorio y la tarea.
 
 ## Índice de eventos
 

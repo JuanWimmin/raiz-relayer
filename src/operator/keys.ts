@@ -1,5 +1,6 @@
 /**
- * Llaves del operador: quién puede emitir y revocar códigos de invitación.
+ * Llaves del operador: quién puede firmar las peticiones del operador (emitir y
+ * revocar códigos de invitación, registrar territorios…).
  *
  * El relayer guarda SOLO claves públicas. La configuración es `OPERATOR_KEYS`,
  * un arreglo JSON de `{ id, publicKey, purpose, status }`, y al arrancar se
@@ -18,8 +19,16 @@
  * Una fila no se borra nunca: las invitaciones que emitió esa llave siguen
  * apuntando a ella, y así se sabe con qué llave se emitió cada una.
  *
- * `purpose` separa usos. Hoy solo existe `invites`; una llave con otro
- * propósito se guarda pero no sirve para emitir ni revocar invitaciones.
+ * `purpose` separa usos: cada grupo de rutas firmadas acepta las llaves de un
+ * solo propósito, y una llave de otro no sirve en él (src/routes/signed.ts).
+ *  - `invites`: emitir, consultar y revocar invitaciones (src/routes/operator.ts).
+ *  - `registry`: el registro del Pool de v2: dar de alta territorios
+ *    (src/routes/territories.ts) y, más adelante, dar de baja comercios.
+ *  - `credentials`: revocar credenciales de residente de v2. Ninguna ruta lo
+ *    usa todavía.
+ * Una llave con un propósito que ninguna ruta usa se guarda, pero no sirve
+ * para nada. Como un id no cambia de propósito y una clave pública no cambia
+ * de id, cada propósito lleva su propio par de claves.
  *
  * Aquí viven también los nonces de las peticiones ya autenticadas (tabla
  * `operator_nonces`): es lo que impide repetir una petición firmada. Quién
@@ -33,6 +42,10 @@ import { transaction } from "../db/tx.js";
 
 /** Propósito de las llaves que emiten y revocan invitaciones. */
 export const OPERATOR_PURPOSE_INVITES = "invites";
+/** Propósito de las llaves del registro del Pool de v2: territorios (y la baja de comercios). */
+export const OPERATOR_PURPOSE_REGISTRY = "registry";
+/** Propósito de las llaves que revocan credenciales de residente de v2. */
+export const OPERATOR_PURPOSE_CREDENTIALS = "credentials";
 /** Tope de llaves en `OPERATOR_KEYS`. */
 export const OPERATOR_KEYS_MAX = 32;
 

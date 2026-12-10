@@ -21,8 +21,9 @@
  * `/v1/health` publica el número de eventos y el hash de la cabeza, y `verify`
  * acepta un punto de control anterior.
  *
- * El sujeto de un evento es el id de una invitación o de un lote. Aquí no
- * entra nunca un código de invitación, ni su hash.
+ * El sujeto de un evento es el id de una invitación, de un lote, de una llave,
+ * de una tarea o de un territorio. Aquí no entra nunca un código de
+ * invitación, ni su hash.
  */
 import { createHash } from "node:crypto";
 import type { Db, Statement } from "../db/open.js";
@@ -39,7 +40,8 @@ export type AuditKind =
   | "invite.redeemed"
   | "invite.released"
   | "invite.rejected"
-  | "job.settled";
+  | "job.settled"
+  | "territory.registration_accepted";
 
 export type AuditDetail = Record<string, unknown>;
 
@@ -47,7 +49,7 @@ export interface NewAuditEvent {
   kind: AuditKind;
   /** Quién: `operator:<id de llave>`, `client` (una petición pública) o `relayer` (el propio servicio). */
   actor: string;
-  /** Sobre qué: `invite:<id>`, `batch:<id>`, `key:<id de llave>` o `job:<id>`. */
+  /** Sobre qué: `invite:<id>`, `batch:<id>`, `key:<id de llave>`, `job:<id>` o `territory:<id en hex>`. */
   subject?: string | undefined;
   /** El id de la petición HTTP, para cruzarlo con los logs. */
   requestId?: string | undefined;

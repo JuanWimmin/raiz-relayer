@@ -102,6 +102,39 @@ export const revokeInvitesBody = z.union(
 );
 export type RevokeInvitesBody = z.infer<typeof revokeInvitesBody>;
 
+/**
+ * El nombre de un territorio, con las reglas de `register_territory` en el
+ * Pool de v2: obligatorio y de 2 a 40 caracteres, contados como puntos de
+ * código y no como bytes (cuarenta puntos de código caben siempre en los 160
+ * bytes que admite el contrato). Como el contrato, no recorta espacios ni
+ * prohíbe ningún carácter: el nombre llega a la cadena tal cual se firmó.
+ *
+ * Lo único que añade el relayer: tiene que ser texto Unicode bien formado. Un
+ * sustituto suelto (`\ud800` en el JSON) no es un carácter; al pasarlo a UTF-8
+ * se cambiaría por U+FFFD y en la cadena quedaría otro nombre que el firmado.
+ */
+export const TERRITORY_NAME_MIN_CHARS = 2;
+export const TERRITORY_NAME_MAX_CHARS = 40;
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+export const territoryName = z
+  .string()
+  .refine((s) => !LONE_SURROGATE_RE.test(s), "no es texto Unicode bien formado (lleva un sustituto suelto)")
+  .refine((s) => {
+    const chars = [...s].length;
+    return chars >= TERRITORY_NAME_MIN_CHARS && chars <= TERRITORY_NAME_MAX_CHARS;
+  }, `debe tener de ${TERRITORY_NAME_MIN_CHARS} a ${TERRITORY_NAME_MAX_CHARS} caracteres`);
+
+/** El id de un territorio: `SHA-256("raiz/territory/<slug>")`, en hex de 64 caracteres en minúsculas. */
+export const territoryId = z.string().regex(/^[0-9a-f]{64}$/, "debe ser hex de 64 caracteres en minúsculas");
+
+/** `POST /v1/operator/territories`. Estricto, como todos los del operador. */
+export const registerTerritoryBody = z.strictObject({
+  territoryId,
+  name: territoryName,
+});
+export type RegisterTerritoryBody = z.infer<typeof registerTerritoryBody>;
+
 export const listInvitesQuery = z.strictObject({
   batchId: batchId.optional(),
   issuerKeyId: operatorKeyId.optional(),

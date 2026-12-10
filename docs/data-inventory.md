@@ -22,11 +22,12 @@ contratos por su cuenta no está aquí.
 
 | Ruta | Qué manda el cliente | Qué queda en el relayer | Qué va a la cadena |
 |---|---|---|---|
-| `POST /v1/faucet` | una dirección | la dirección, en la tarea y en su cupo | un pago de USDC a esa dirección |
+| `POST /v1/faucet` | una dirección | la dirección, en la tarea y en su cupo | un pago del activo del faucet (USDC con el esquema 1) a esa dirección |
 | `POST /v1/register-merchant` | dirección, barrio, nombre, categoría y coordenadas del comercio | todo eso, en la tarea y en su sobre firmado, hasta que la tarea se borra | todo eso, en el contrato Pool: público |
 | `POST /v1/invites/redeem` | un código y una dirección | el hash del código (ya estaba), la dirección, el territorio y la transacción; **no** el código | la credencial de residente de esa dirección en ese territorio: pública |
 | `POST /v1/vault/deposit` y `POST /v1/vault/redeem` | un barrio y un monto, o las participaciones que se rescatan | eso mismo, en la tarea | el movimiento del fondo de ese barrio |
-| `/v1/operator/*` | hashes de códigos, un territorio, un vencimiento; la firma del operador | las invitaciones y el evento de auditoría, con el id de la llave que firmó | nada |
+| `/v1/operator/invites*` | hashes de códigos, un territorio, un vencimiento; la firma del operador | las invitaciones y el evento de auditoría, con el id de la llave que firmó | nada |
+| `POST /v1/operator/territories` (esquema 2) | el id y el nombre de un territorio; la firma del operador | el id y el nombre, en la tarea y en su sobre firmado, hasta que la tarea se borra; el evento de auditoría, con el id de la llave y del territorio, **sin** el nombre | el territorio y su nombre, en el contrato Pool: público |
 | Cualquiera | la IP de la conexión y la cabecera `idempotency-key`, si la manda | el seudónimo del día de la IP; la `idempotency-key`, en la tarea | nada |
 
 La `idempotency-key` la elige el cliente y se guarda tal cual mientras dure la tarea: no conviene
@@ -41,12 +42,12 @@ esa máquina o a un respaldo.
 |---|---|---|---|
 | `quota_windows` | Un contador por cupo y por a quién se le cuenta | La dirección de Stellar (cupo del faucet por dirección) o el seudónimo del día de una IP. Los contadores globales y los de una llave del operador no llevan nada de nadie | Hasta que vence su ventana: diez minutos, una hora o el día UTC, más la hora que puede tardar la purga |
 | `daily_salts` | La sal con la que se calculan los seudónimos de cada día | Con ella se puede deshacer un seudónimo de ese día | Dos días: la de hoy y la de ayer |
-| `jobs` | Una fila por operación aceptada: el tipo, la entrada ya validada, la `idempotency-key`, el estado y el resultado | La dirección; en el registro de un comercio, su nombre, categoría y coordenadas; en un canje, el id de la invitación y la dirección, nunca el código | 24 h desde que la tarea termina (`IDEMPOTENCY_TTL_MS`). Las abiertas y las que están en revisión no se borran solas |
+| `jobs` | Una fila por operación aceptada: el tipo, la entrada ya validada, la `idempotency-key`, el estado y el resultado | La dirección; en el registro de un comercio, su nombre, categoría y coordenadas; en un canje, el id de la invitación y la dirección, nunca el código. En el alta de un territorio, su id y su nombre (no son de personas) | 24 h desde que la tarea termina (`IDEMPOTENCY_TTL_MS`). Las abiertas y las que están en revisión no se borran solas |
 | `job_attempts` | Cada sobre firmado, con su hash y su número de secuencia | Lo mismo que su tarea: el sobre lleva los argumentos de la operación | Se borra con su tarea |
 | `invites` | Por invitación: el hash del código, el territorio, el lote, la llave que la emitió, sus fechas y su estado; si se canjeó, la dirección, la transacción y el ledger | Que una dirección canjeó una invitación de un territorio (lo mismo que dice la cadena) | No se borra |
 | `operator_keys` | El id y la clave pública de cada llave del operador, y si está retirada | Nada: son claves públicas | No se borra |
 | `operator_nonces` | El nonce de cada petición del operador que se aceptó | Nada | Diez minutos |
-| `audit_events` | Altas y retiros de llaves del operador, emisiones, revocaciones, reservas, canjes, liberaciones, rechazos de códigos que existen, peticiones del operador rechazadas y cierres manuales de tareas, encadenados | El id de la llave que firmó; en un canje, la dirección y la transacción. De un rechazo, **no** la dirección que lo intentó. Nunca un código ni su hash | No se borra, y la tabla no admite `UPDATE` ni `DELETE` |
+| `audit_events` | Altas y retiros de llaves del operador, emisiones, revocaciones, reservas, canjes, liberaciones, rechazos de códigos que existen, peticiones del operador rechazadas, altas de territorios aceptadas y cierres manuales de tareas, encadenados | El id de la llave que firmó; en un canje, la dirección y la transacción. De un rechazo, **no** la dirección que lo intentó. Nunca un código ni su hash | No se borra, y la tabla no admite `UPDATE` ni `DELETE` |
 | `event_sources`, `events`, `event_gaps` | Los pagos del Pool y las ejecuciones del Treasury, tal como están en la red, y los tramos que no se pudieron leer. Con un despliegue v2, también las credenciales que emite y revoca Governance | De un pago: el comercio, el monto (en v2, el precio, el aporte y si estaba encendido), la propina en v1, el territorio y el hash de la transacción, **sin la dirección de quien pagó** (en la red, una transacción v1 sí la dice). De una ejecución: la propuesta, el monto y el destinatario. De una credencial: la dirección del residente, su territorio y la fecha de emisión; no sale por ninguna ruta | No se borra |
 | `schema_migrations` | Qué migraciones se aplicaron, con su checksum | Nada | No se borra |
 

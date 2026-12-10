@@ -10,6 +10,8 @@
  *  - NETWORK === "testnet". Este servicio no está pensado para mainnet.
  *  - El archivo de despliegue es de uno de los dos esquemas que se conocen
  *    (ver `loadDeployments`) y, con el esquema 2, la clave no es la del admin.
+ *  - Con el esquema 2, la tabla de errores de los contratos de v2
+ *    (config/vectors/errors.json, src/errorVectors.ts) está y es la esperada.
  *
  * No hay API key de aplicación: se eliminó en la 0.3.0 (viajaba en el APK y
  * era extraíble; el relayer es un servicio público acotado por cupos). Si
@@ -47,6 +49,7 @@ import { Asset, Keypair, Networks, StrKey } from "@stellar/stellar-sdk";
 import { z } from "zod";
 import { type ClientIpConfig, parseClientIpConfig } from "./clientIp.js";
 import { resolveDatabasePath } from "./db/path.js";
+import { ErrorVectorsError, errorVectors } from "./errorVectors.js";
 import type { ContractRole } from "./errors.js";
 import { type OperatorKeyConfig, OperatorKeysError, parseOperatorKeys } from "./operator/keys.js";
 import { VERSION } from "./version.js";
@@ -653,6 +656,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): {
   }
 
   const deployments = loadDeployments(e.DEPLOYMENTS_FILE);
+
+  // Con el esquema 2 los errores de los contratos se traducen con la tabla de
+  // sus vectores. Se lee ahora, y no con el primer error: sin ella, o con otra
+  // que la de esta versión, el relayer no arranca.
+  if (deployments.schema === 2) {
+    try {
+      errorVectors();
+    } catch (err) {
+      if (err instanceof ErrorVectorsError) throw new ConfigError(`Configuración inválida:\n  - ${err.message}`);
+      throw err;
+    }
+  }
 
   // La clave que firma. NO tiene por qué derivar a la cuenta firmante (puede
   // ser un firmante de esa cuenta); su autoridad se verifica on-chain al arrancar.

@@ -50,11 +50,16 @@
  * sea posterior y saliera cuando el viejo todavía podía aplicarse: entonces sí
  * hubo dos sobres vivos a la vez, y también lo apunta.
  *
- * De los contratos solo conoce una regla, la de `Governance.mint_resident`: una
+ * De los contratos conoce dos reglas. La de `Governance.mint_resident`: una
  * dirección recibe su credencial una sola vez. Recuerda a quién se la emitió
  * (`residents`, `minted`); simular esa llamada para alguien que ya la tiene
  * responde el error #5 del contrato (AlreadyResident), y un sobre que llegara a
- * aplicarse para alguien que ya la tiene se aplica con fallo.
+ * aplicarse para alguien que ya la tiene se aplica con fallo. Y la del Pool de
+ * v2 con los territorios: un territorio se registra una sola vez. Recuerda
+ * cuáles hay (`territories`, `registered`); `get_territory` de uno que no está
+ * responde el error #102 (TerritoryNotFound), simular `register_territory` de
+ * uno que ya está responde el #103 (TerritoryExists), y un sobre que llegara a
+ * aplicarse para uno que ya está se aplica con fallo.
  */
 import { Account, Address, type Transaction, rpc as sdkRpc, xdr } from "@stellar/stellar-sdk";
 import { simFailed, simOk } from "./sim.js";
@@ -78,6 +83,15 @@ export interface Mint {
   territoryId: string;
 }
 
+/** Una llamada del Pool de v2 sobre un territorio: `register_territory(id, nombre)` o `get_territory(id)`. */
+export interface TerritoryCall {
+  fn: "register_territory" | "get_territory";
+  /** 64 caracteres hex. */
+  id: string;
+  /** El nombre, en `register_territory`. */
+  name: string | undefined;
+}
+
 export interface ChainTx {
   hash: string;
   sequence: bigint;
@@ -88,6 +102,10 @@ export interface ChainTx {
   closedAt: number | undefined;
   /** Si el sobre llama a `mint_resident`, con qué argumentos. */
   mint: Mint | undefined;
+  /** Si el sobre llama a `register_territory`, con qué argumentos. */
+  territory: TerritoryCall | undefined;
+  /** El sobre tal como llegó. */
+  envelope: Transaction;
 }
 
 export interface FakeChainOptions {
@@ -119,6 +137,29 @@ export function mintOf(tx: Transaction): Mint | undefined {
   const [, resident, territory] = call.args;
   if (resident === undefined || territory?.type !== "scvBytes") return undefined;
   return { address: Address.fromScVal(resident).toString(), territoryId: Buffer.from(territory.bytes.toBytes()).toString("hex") };
+}
+
+/** Lo que responde el Pool de v2 cuando el territorio no existe (#102, TerritoryNotFound). */
+export const SIM_TERRITORY_NOT_FOUND = "HostError: Error(Contract, #102)\n\nEvent log (newest first):\n";
+/** Lo que responde el Pool de v2 cuando el territorio ya existe (#103, TerritoryExists). */
+export const SIM_TERRITORY_EXISTS = "HostError: Error(Contract, #103)\n\nEvent log (newest first):\n";
+
+/** Si la transacción llama a `register_territory(id, nombre)` o a `get_territory(id)`, cuál y con qué argumentos. */
+export function territoryCallOf(tx: Transaction): TerritoryCall | undefined {
+  const op = tx.operations[0];
+  if (op?.type !== "invokeHostFunction" || op.func.type !== "hostFunctionTypeInvokeContract") return undefined;
+  const call = op.func.invokeContract;
+  const fn = call.functionName.toString();
+  if (fn !== "register_territory" && fn !== "get_territory") return undefined;
+  const [id, name] = call.args;
+  if (id?.type !== "scvBytes") return undefined;
+  return { fn, id: Buffer.from(id.bytes.toBytes()).toString("hex"), name: name?.type === "scvString" ? name.str.toString() : undefined };
+}
+
+/** Si la transacción llama a `register_territory`, sus argumentos. */
+function registrationOf(tx: Transaction): TerritoryCall | undefined {
+  const call = territoryCallOf(tx);
+  return call?.fn === "register_territory" ? call : undefined;
 }
 
 /** Lo que lanza Horizon cuando no conoce algo. */
@@ -165,8 +206,14 @@ export class FakeChain {
   readonly residents = new Set<string>();
   /** Credenciales emitidas por un sobre aplicado en esta red, en orden. */
   readonly minted: Array<Mint & { hash: string }> = [];
+  /** Territorios registrados en el Pool: id (hex) → nombre. Un test puede añadir los que "ya estaban". */
+  readonly territories = new Map<string, string>();
+  /** Territorios registrados por un sobre aplicado en esta red, en orden. */
+  readonly registered: Array<{ id: string; name: string; hash: string }> = [];
   /** Simulaciones atendidas. */
   simulations = 0;
+  /** Las transacciones que se simularon, en orden. */
+  readonly simulated: Transaction[] = [];
   /** Se llama justo antes de contestar cada simulación, con su número de orden (desde 1). */
   onSimulate: ((n: number) => void) | undefined;
 
@@ -202,14 +249,21 @@ export class FakeChain {
       }
       if (this.behavior === "expire" || this.behavior === "never") continue;
       this.sequence = tx.sequence;
-      // El contrato no emite dos credenciales a la misma dirección.
-      const repeated = tx.mint !== undefined && this.residents.has(tx.mint.address);
+      // El contrato no emite dos credenciales a la misma dirección, ni registra dos veces un territorio.
+      const repeated =
+        (tx.mint !== undefined && this.residents.has(tx.mint.address)) ||
+        (tx.territory !== undefined && this.territories.has(tx.territory.id));
       tx.state = this.behavior === "fail" || repeated ? "applied_fail" : "applied_ok";
       tx.ledger = this.ledger;
       tx.closedAt = this.closeTime;
       if (tx.state === "applied_ok" && tx.mint !== undefined) {
         this.residents.add(tx.mint.address);
         this.minted.push({ ...tx.mint, hash: tx.hash });
+      }
+      if (tx.state === "applied_ok" && tx.territory !== undefined) {
+        const name = tx.territory.name ?? "";
+        this.territories.set(tx.territory.id, name);
+        this.registered.push({ id: tx.territory.id, name, hash: tx.hash });
       }
     }
   }
@@ -279,9 +333,13 @@ export class FakeChain {
   async simulateTransaction(tx: Transaction): Promise<sdkRpc.Api.SimulateTransactionResponse> {
     this.assertUp();
     this.simulations += 1;
+    this.simulated.push(tx);
     this.onSimulate?.(this.simulations);
     const mint = mintOf(tx);
     if (mint !== undefined && this.residents.has(mint.address)) return simFailed(SIM_ALREADY_RESIDENT);
+    const territory = territoryCallOf(tx);
+    if (territory?.fn === "get_territory" && !this.territories.has(territory.id)) return simFailed(SIM_TERRITORY_NOT_FOUND);
+    if (territory?.fn === "register_territory" && this.territories.has(territory.id)) return simFailed(SIM_TERRITORY_EXISTS);
     return simOk();
   }
 
@@ -317,6 +375,8 @@ export class FakeChain {
         ledger: undefined,
         closedAt: undefined,
         mint: mintOf(tx),
+        territory: registrationOf(tx),
+        envelope: tx,
       };
       this.txs.set(hash, known);
       this.firstSeenAt.set(hash, this.closeTime);

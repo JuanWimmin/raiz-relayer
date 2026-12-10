@@ -15,9 +15,10 @@ código Kotlin.
 | [`POST /v1/register-merchant`](#post-v1register-merchant--poolregister_merchantmerchantdata) | ninguna | Registra un comercio en un barrio |
 | [`POST /v1/invites/redeem`](#post-v1invitesredeem--governancemint_residentbarrio_admin-resident-territorio) | el código de invitación | Emite la credencial de residente |
 | [`POST /v1/mint-resident`](#post-v1mint-resident-retirado-en-la-040) | — | Retirado: responde siempre `403 INVITE_REQUIRED` |
-| [`POST /v1/faucet`](#post-v1faucet--20-usdc-de-blend-faucet_amount_stroops) | ninguna | Envía 20 USDC de testnet a una cuenta |
+| [`POST /v1/faucet`](#post-v1faucet--20-unidades-del-activo-del-faucet-faucet_amount_stroops) | ninguna | Envía 20 unidades del activo del faucet (con el esquema 1, el USDC de Blend en testnet) a una cuenta |
 | [`POST /v1/vault/deposit` y `POST /v1/vault/redeem`](#post-v1vaultdeposit-y-post-v1vaultredeem-extensión-fuera-del-sow) | ninguna | Mueven el fondo ocioso de un barrio entre líquido y Blend |
 | [`POST /v1/operator/invites`, `GET /v1/operator/invites` y `POST /v1/operator/invites/revoke`](#rutas-del-operador-firmadas) | firma del operador | Emiten, consultan y revocan invitaciones |
+| [`POST /v1/operator/territories`](#post-v1operatorterritories--poolregister_territoryid-name-esquema-2) | firma del operador (llave `registry`) | Da de alta un territorio en el Pool de v2. Solo con un despliegue de esquema 2 |
 
 **CORS solo en tres lecturas, y solo con un despliegue v2.** `GET /v1/events`,
 `GET /v1/metrics/contribution` y `GET /v1/health` llevan `Access-Control-Allow-Origin: *`: una
@@ -72,7 +73,9 @@ el cliente no tiene con qué preguntar por ella: tras un `TX_TIMEOUT` con hash s
 el hash.
 
 `POST /v1/invites/redeem` no lee esta cabecera: la llave de un canje es el par (código, dirección),
-y repetirlo devuelve siempre lo que pasó con ese canje.
+y repetirlo devuelve siempre lo que pasó con ese canje. `POST /v1/operator/territories` tampoco: va
+firmada y la firma no cubre la cabecera, así que su llave es el alta misma, el territorio y su nombre
+([cómo se reenvía](#post-v1operatorterritories--poolregister_territoryid-name-esquema-2)).
 
 ### Envelope
 
@@ -95,9 +98,13 @@ y repetirlo devuelve siempre lo que pasó con ese canje.
 | 404 | `BARRIO_NOT_FOUND` | Pool #6 |
 | 404 | `BARRIO_ADMIN_NOT_SET` | Governance #4 |
 | 404 | `ACCOUNT_NOT_FOUND` | faucet a G… sin crear (Horizon 404 / SAC #6) → "usa friendbot primero"; faucet a C… cuyo contrato no está desplegado |
-| 404 | `NOT_FOUND` | ruta inexistente (o `/v1/vault/*` con `VAULT_ENDPOINTS_ENABLED=false`) |
-| 409 | `ALREADY_RESIDENT` | Governance #5: la dirección ya tiene credencial. En el canje lo detecta la lectura previa, y el código no se gasta |
-| 409 | `MERCHANT_EXISTS` | preflight `get_merchant`: ya registrado, no se sobrescribe |
+| 404 | `NOT_FOUND` | ruta inexistente (o `/v1/vault/*` con `VAULT_ENDPOINTS_ENABLED=false`, o `/v1/operator/territories` con el esquema 1) |
+| 404 | `TERRITORY_NOT_FOUND` | (esquema 2) Pool `TerritoryNotFound` (#102): el territorio no existe |
+| 404 | `MERCHANT_NOT_FOUND` | (esquema 2) Pool `MerchantNotFound` (#104): el comercio no está registrado |
+| 404 | `NOT_A_RESIDENT` | (esquema 2) Governance `NotAResident` (#203): la dirección no tiene credencial, o la tiene de otro territorio |
+| 409 | `ALREADY_RESIDENT` | Governance #5 (en v2, `AlreadyResident`, #202): la dirección ya tiene credencial. En el canje lo detecta la lectura previa, y el código no se gasta |
+| 409 | `MERCHANT_EXISTS` | preflight `get_merchant`: ya registrado, no se sobrescribe. En v2 también Pool `MerchantExists` (#105) |
+| 409 | `TERRITORY_EXISTS` | (esquema 2) el territorio ya está registrado: la lectura previa `get_territory` en el alta, o Pool `TerritoryExists` (#103). En un reenvío del alta es la señal de que [ya estaba](#post-v1operatorterritories--poolregister_territoryid-name-esquema-2) |
 | 409 | `INVITE_ALREADY_REDEEMED` | el código ya lo canjeó otra dirección |
 | 409 | `INVITE_IN_USE` | otra dirección lo está canjeando ahora mismo. **Reintentable**: si ese canje no se completa, el código vuelve a quedar libre |
 | 409 | `INVITE_ALREADY_ISSUED` | (operador) alguno de los hashes del lote ya estaba emitido; no se emite ninguno (`details.alreadyIssued`) |
@@ -105,12 +112,12 @@ y repetirlo devuelve siempre lo que pasó con ese canje.
 | 410 | `INVITE_EXPIRED` | el código venció |
 | 410 | `INVITE_ISSUER_RETIRED` | se retiró la llave del operador que lo emitió |
 | 413 | `PAYLOAD_TOO_LARGE` | body > 8 KB (> 64 KB en las rutas del operador) |
-| 422 | `NO_TRUSTLINE` | G… sin trustline USDC (preflight Horizon / `op_no_trust` / SAC #13) |
-| 422 | `TRUSTLINE_DEAUTHORIZED` | SAC #11 |
+| 422 | `NO_TRUSTLINE` | G… sin trustline al activo del faucet (preflight Horizon / `op_no_trust` / SAC #13). El mensaje nombra el activo (`USDC`, `EURC`…) |
+| 422 | `TRUSTLINE_DEAUTHORIZED` | SAC #11 / `op_not_authorized`: la trustline al activo del faucet está desautorizada |
 | 422 | `IDEMPOTENCY_MISMATCH` | misma `idempotency-key`, body distinto |
-| 422 | `CONTRACT_ERROR` | otro error de contrato; `details.contract`, `details.contractCode`, `details.name?` |
+| 422 | `CONTRACT_ERROR` | otro error de contrato; `details.contract`, `details.contractCode`, `details.name?` ([con el esquema 2](#errores-de-los-contratos-de-v2)) |
 | 429 | `RATE_LIMITED` | `details.retryAfterSeconds` + header **`Retry-After`**. En los cupos de los `POST`, `details.limit` (y el mensaje) dicen cuál se agotó: `… de esta red/IP` (el diario de tu IP), `… global` (el diario de todos), `faucet por address` o `canjes rechazados desde esta red/IP` |
-| 502 | `UNAUTHORIZED_ADMIN` | El relayer no puede actuar como admin (mal configurado): #3 en Pool/Governance/adapter, o la red rechaza su firma (`txBadAuth` / `opBadAuth`) porque la clave del relayer (`RELAYER_SIGNER_SECRET`) no está autorizada para firmar por la cuenta firmante (`details.txResult`, `details.admin` —la cuenta firmante: en v2, la del operador—, `details.signer`) → [rotación](operations.md#runbook-rotación-de-la-clave-del-admin) |
+| 502 | `UNAUTHORIZED_ADMIN` | El relayer no puede actuar como admin (mal configurado): #3 en Pool/Governance/adapter (esquema 1), o la red rechaza su firma (`txBadAuth` / `opBadAuth`) porque la clave del relayer (`RELAYER_SIGNER_SECRET`) no está autorizada para firmar por la cuenta firmante (`details.txResult`, `details.admin` —la cuenta firmante: en v2, la del operador—, `details.signer`) → [rotación](operations.md#runbook-rotación-de-la-clave-del-admin) |
 | 502 | `TX_FAILED` | tx aplicada con fallo; `details.txResult` |
 | 503 | `FAUCET_EMPTY` | saldo del activo del faucet en la cuenta firmante < monto (`details.signerAssetStroops`, `details.amountStroops`) → [runbook](operations.md#runbook-re-fondear-el-faucet) |
 | 503 | `RPC_UNREACHABLE` | RPC/Horizon caídos o sin responder a tiempo (`/v1/health` corta a los 8 s; cada request al RPC a los `RPC_REQUEST_TIMEOUT_MS`). En `/v1/health`, `details.reason` dice por qué ([tabla](#get-v1health-público-cache-10-s)) |
@@ -125,6 +132,45 @@ y repetirlo devuelve siempre lo que pasó con ese canje.
 `retryable: true` solo en `RATE_LIMITED`, `RPC_UNREACHABLE`, `QUEUE_FULL`, `TX_TIMEOUT`, `RESTORE_REQUIRED`,
 `TX_EXPIRED`, `RELAYER_RESTARTED` e `INVITE_IN_USE`. `TX_OUTCOME_UNKNOWN` es un 503 **no** reintentable: no se sabe
 si se aplicó, y repetir la operación podría ejecutarla dos veces.
+
+Los mensajes que hablan del activo del faucet (`NO_TRUSTLINE`, `TRUSTLINE_DEAUTHORIZED` y
+`FAUCET_EMPTY`) nombran el de la configuración: `USDC` con el esquema 1, el código de `asset` con
+el 2. Desde la 0.5.0 los que hablan de la cuenta que firma dicen "cuenta firmante" (el admin en v1,
+el operador en v2). El código de error no cambia: la app decide por el código, no por el texto.
+
+### Errores de los contratos de v2
+
+Con un despliegue de esquema 2, el número de un `Error(Contract, #N)` se lee según el contrato que
+lo devolvió. Quién lo devolvió se decide como siempre: por los eventos de diagnóstico de la
+simulación, su log y, si no, el contrato invocado. Qué nombre tiene ese número en ese contrato lo
+dice [`config/vectors/errors.json`](../config/vectors/errors.json), la copia exacta de
+`contracts/vectors/errors.json` del monorepo; del nombre salen el código y el mensaje del relayer.
+`details` lleva `contract`, `contractCode`, `contractId` y `name`. Con el esquema 1 se usan las
+tablas de v1 de siempre, y los errores del SAC del activo son los mismos con los dos esquemas.
+
+| Contrato | Error (#) | `error.code` |
+|---|---|---|
+| Pool | `TerritoryNotFound` (102) | `TERRITORY_NOT_FOUND` (404) |
+| Pool | `TerritoryExists` (103) | `TERRITORY_EXISTS` (409) |
+| Pool | `MerchantNotFound` (104) | `MERCHANT_NOT_FOUND` (404) |
+| Pool | `MerchantExists` (105) | `MERCHANT_EXISTS` (409) |
+| Pool | `Unauthorized` (101), `InvalidAmount` (106), `InvalidName` (107), `InvalidCoordinates` (108), `ConsentRequired` (109), `InsufficientLiquidity` (110), `InvalidBps` (111), `InvalidPage` (112), `InvalidOperator` (113), `NotAContract` (114) | `CONTRACT_ERROR` (422) |
+| Governance | `AlreadyResident` (202) | `ALREADY_RESIDENT` (409) |
+| Governance | `NotAResident` (203) | `NOT_A_RESIDENT` (404) |
+| Governance | `Unauthorized` (201), `NotEligible` (204), `ProposalNotFound` (205), `InvalidDuration` (206), `InvalidAmount` (207), `AlreadyVoted` (208), `ProposalClosed` (209), `ProposalNotActive` (210), `InvalidOperator` (211), `NotAContract` (212) | `CONTRACT_ERROR` (422) |
+| Treasury | `ProposalNotPassed` (301), `NotAContract` (302) | `CONTRACT_ERROR` (422) |
+| Rewards | `Unauthorized` (401), `RewardNotFound` (402), `InsufficientPoints` (403), `OutOfStock` (404), `RedemptionNotFound` (405), `AlreadyClaimed` (406), `InvalidParams` (407), `InvalidOperator` (408), `NotAContract` (409) | `CONTRACT_ERROR` (422) |
+| yield_adapter | `InvalidAmount` (501), `InsufficientShares` (502), `NotAContract` (503) | `CONTRACT_ERROR` (422) |
+
+- **Siempre con el contrato.** Los números de v2 no se repiten entre contratos, pero el relayer no
+  traduce un número sin saber de qué contrato viene: un número que ese contrato no tiene —o uno de
+  un contrato que el relayer no conoce, como el pool de Blend— sale como `CONTRACT_ERROR` con
+  `details.contractCode` y sin `details.name`.
+- **Dos diferencias con v1.** `Unauthorized` es `CONTRACT_ERROR` y no `UNAUTHORIZED_ADMIN`, y
+  `ProposalNotFound` es `CONTRACT_ERROR` y no `NOT_FOUND`, que queda para las rutas que no existen.
+- **Sin la tabla no arranca.** Con el esquema 2 el relayer lee y comprueba el archivo al arrancar
+  (su SHA-256 va en `src/errorVectors.ts`): si falta o es otro, no arranca y lo dice. Los mensajes
+  de cada nombre están en `V2_CONTRACT_ERRORS` (`src/errors.ts`).
 
 ### `GET /v1/live` (público, sin red)
 
@@ -567,6 +613,11 @@ credenciales está cerrada.
 
 ### Rutas del operador (firmadas)
 
+Van firmadas por el operador, cada grupo con las llaves de un **propósito**: las de invitaciones,
+con una llave `invites`; el [alta de territorios](#post-v1operatorterritories--poolregister_territoryid-name-esquema-2),
+con una `registry`. Una llave de un propósito no sirve en las rutas de otro: responden `401`, como
+sin firma. Cómo se declara cada llave: [Llaves del operador](operations.md#llaves-del-operador-y-sus-propósitos).
+
 ```jsonc
 POST /v1/operator/invites          req { "territoryId": "<hex64>", "expiresAt": 1798761600, "codeHashes": ["<hex64>", …] }
                                    200 { "ok": true, "batchId": "<hex16>", "count": n }     409 INVITE_ALREADY_ISSUED
@@ -620,15 +671,88 @@ raiz-relayer-operator-v1
 <SHA-256 en hex del cuerpo exacto>
 ```
 
-El relayer comprueba, en este orden: que la llave conste, esté activa y sea para invitaciones; que
-el timestamp esté a menos de 120 segundos de su reloj; la firma; y que ese nonce no se haya usado
-(el nonce se guarda solo después de verificar la firma: una petición sin autenticar no llena la
-tabla). La audiencia impide reusar una petición en otro despliegue; el método, la ruta y el hash
-del cuerpo, usar la firma para otra cosa; el timestamp y el nonce, repetirla. Como la firma cubre
-los bytes exactos del cuerpo, estas rutas no lo interpretan hasta haberla verificado. Vector de
-referencia: `test/operator/auth.test.ts`.
+El relayer comprueba, en este orden: que la llave conste, esté activa y sea del propósito de la
+ruta; que el timestamp esté a menos de 120 segundos de su reloj; la firma; y que ese nonce no se
+haya usado (el nonce se guarda solo después de verificar la firma: una petición sin autenticar no
+llena la tabla). La audiencia impide reusar una petición en otro despliegue; el método, la ruta y
+el hash del cuerpo, usar la firma para otra cosa; el timestamp y el nonce, repetirla. Como la firma
+cubre los bytes exactos del cuerpo, estas rutas no lo interpretan hasta haberla verificado. Vector
+de referencia: `test/operator/auth.test.ts`.
 
-### `POST /v1/faucet` → 20 USDC de Blend (`FAUCET_AMOUNT_STROOPS`)
+### `POST /v1/operator/territories` → `Pool.register_territory(id, name)` (esquema 2)
+
+Nueva en la 0.5.0. Da de alta un territorio en el Pool de v2, firmada con una llave del operador
+de propósito `registry`. **Solo existe con un despliegue de esquema 2**: con el 1 responde
+`404 NOT_FOUND`, como cualquier ruta que no existe, y no mira la firma.
+
+```jsonc
+req  { "territoryId": "<hex64 en minúsculas>", "name": "La Candelaria" /* 2..40 caracteres */ }
+200  { "ok": true, "txHash": "…", "ledger": n, "territory": { "id": "<hex64>", "name": "La Candelaria" } }
+400  VALIDATION_ERROR                 un campo de más o que falta, un territoryId o un name mal formados; no se firma nada
+401  OPERATOR_UNAUTHORIZED            sin firma válida, o con una llave que no es de `registry`
+409  TERRITORY_EXISTS                 el territorio ya está registrado (details.territoryId); no se firma nada
+422  CONTRACT_ERROR                   lo rechazó el Pool (details.name)
+502  UNAUTHORIZED_ADMIN · TX_FAILED · 503 TX_TIMEOUT · TX_EXPIRED · RPC_UNREACHABLE · QUEUE_FULL · TX_OUTCOME_UNKNOWN   como en cualquier envío
+```
+
+- **El identificador** es `SHA-256("raiz/territory/<slug>")` en hex, en minúsculas: para
+  `la-candelaria`, `32371b845c1dfcd76314af492b3ac3690b86f06978f354708891982fbc1571c8`
+  ([cómo se calcula](operations.md#dar-de-alta-un-territorio-v2)).
+- **El nombre** sigue las reglas del Pool: de 2 a 40 caracteres, contados como caracteres (puntos
+  de código) y no como bytes, sin recortar espacios. El relayer exige además que sea texto Unicode
+  bien formado. Es público: queda en la cadena, en el evento `territory_registered`.
+- **Antes de firmar**, una lectura de `get_territory`: si el territorio ya existe, `409
+  TERRITORY_EXISTS` sin firmar ni gastar nada. Después, `register_territory(id, name)` por la cola
+  y el [diario de tareas](operations.md#diario-de-tareas), firmado por la cuenta firmante (el operador), que es la que
+  el contrato exige.
+- **Sin cupos propios.** Va firmada; queda solo bajo el limitador por IP y minuto.
+
+**Reenviar tras un corte.** La firma lleva un nonce de un solo uso: reenviar la misma petición, byte
+a byte, responde `401`. Si la respuesta se perdió, se firma **otra vez el mismo cuerpo** (otro
+nonce, otro timestamp) y se envía:
+
+| Lo que pasó con la primera | Lo que responde el reenvío |
+|---|---|
+| Se aplicó | el mismo `200`, con el mismo `txHash`: el diario la recuerda por el alta misma (territorio y nombre), no por la cabecera `idempotency-key`, que esta ruta no lee |
+| Sigue en vuelo | lo que diga la red sobre ese sobre; mientras no se sepa, `503 TX_TIMEOUT` con su `details.txHash`. No se firma otro |
+| Falló sin aplicarse | se vuelve a intentar |
+| Se aplicó hace más de `IDEMPOTENCY_TTL_MS` (24 h) | `409 TERRITORY_EXISTS`: la lectura previa ve el territorio que dejó la primera |
+
+**Un `409 TERRITORY_EXISTS` en un reenvío es la señal de que el territorio ya estaba**: lo registró
+la primera petición (o alguien antes). No hay que hacer nada más. El mismo `territoryId` con otro
+nombre es otra alta, y también responde `409`: el Pool no cambia el nombre de un territorio. En
+ningún caso se registra dos veces: dos envíos a la vez del mismo alta comparten una sola tarea, y el
+contrato rechaza un territorio que ya existe.
+
+Ejemplo de petición firmada (las [siete líneas](#rutas-del-operador-firmadas) se firman con la
+clave secreta de la llave `registry`, como mensaje SEP-53):
+
+```bash
+BODY='{"territoryId":"32371b845c1dfcd76314af492b3ac3690b86f06978f354708891982fbc1571c8","name":"La Candelaria"}'
+# Lo que se firma (audiencia: invites.audience de /v1/health):
+#   raiz-relayer-operator-v1
+#   testnet:G…operador
+#   POST
+#   /v1/operator/territories
+#   1797000000
+#   q2b7mFJbzXzL0kq3rQv1Zw
+#   <SHA-256 en hex de los bytes exactos de BODY>
+curl -s https://<relayer>/v1/operator/territories \
+  -H 'content-type: application/json' \
+  -H 'x-raiz-key-id: op-registro-2026-12' \
+  -H 'x-raiz-timestamp: 1797000000' \
+  -H 'x-raiz-nonce: q2b7mFJbzXzL0kq3rQv1Zw' \
+  -H 'x-raiz-signature: <firma en base64>' \
+  --data-binary "$BODY"
+# 200 { "ok": true, "txHash": "…", "ledger": n,
+#       "territory": { "id": "32371b84…71c8", "name": "La Candelaria" } }
+```
+
+El cuerpo que se envía tiene que ser, byte a byte, el que se firmó (`--data-binary`, no `-d`, que
+puede quitar saltos de línea). Cómo firmarlo en la práctica:
+[Dar de alta un territorio](operations.md#dar-de-alta-un-territorio-v2).
+
+### `POST /v1/faucet` → 20 unidades del activo del faucet (`FAUCET_AMOUNT_STROOPS`)
 
 ```jsonc
 req  { "address": "G…|C…" }

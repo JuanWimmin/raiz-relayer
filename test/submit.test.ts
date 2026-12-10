@@ -840,7 +840,7 @@ describe("submitTransaction", () => {
       expect(e.code).toBe("UNAUTHORIZED_ADMIN");
       expect(e.http).toBe(502);
       expect(e.retryable).toBe(false);
-      expect(e.message).toContain("no está autorizada para firmar por la cuenta admin");
+      expect(e.message).toContain("no está autorizada para firmar por la cuenta firmante");
       expect(e.details).toEqual({
         txResult: "txBadAuth",
         admin: admin.publicKey(),

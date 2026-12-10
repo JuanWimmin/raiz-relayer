@@ -25,7 +25,8 @@
  * globales por día. Dos cosas ya no son públicas desde la 0.4.0: la credencial
  * de residente, que solo se emite al canjear un código de invitación
  * (src/routes/invites.ts), y las rutas del operador, que van firmadas
- * (src/routes/operator.ts).
+ * (src/routes/signed.ts): las de invitaciones (src/routes/operator.ts) y, con
+ * un despliegue de esquema 2, el alta de territorios (src/routes/territories.ts).
  *
  * La IP del cliente no se guarda ni se escribe en un log. De dónde sale lo
  * decide la configuración (src/clientIp.ts) y lo único que se usa de ella es su
@@ -57,6 +58,8 @@
  *    llave no se libera hasta que la cierre quien opera.
  * En el canje de una invitación la llave no la manda el cliente: es el par
  * (invitación, dirección), y la pone la ruta (`RelayOptions.idempotencyKey`).
+ * Tampoco en el alta de un territorio, que va firmada y cuya llave es el alta
+ * misma (src/routes/territories.ts).
  */
 import Fastify, {
   type FastifyBaseLogger,
@@ -84,6 +87,7 @@ import { registerMetricRoutes } from "./routes/metrics.js";
 import { registerMintResidentRoute } from "./routes/mintResident.js";
 import { registerOperatorRoutes } from "./routes/operator.js";
 import { registerRegisterMerchantRoute } from "./routes/registerMerchant.js";
+import { registerTerritoryRoutes } from "./routes/territories.js";
 import { registerVaultRoutes } from "./routes/vault.js";
 import { memoryState, type RelayerState } from "./state.js";
 import type { ServiceHooks, StellarService } from "./types.js";
@@ -380,6 +384,9 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerFaucetRoute(app, ctx);
   registerVaultRoutes(app, ctx);
   await app.register(async (scope) => registerOperatorRoutes(scope, ctx));
+  /* El Pool de v1 no tiene territorios: con el esquema 1 la ruta no existe y
+   * responde el 404 de cualquier ruta que no existe, sin mirar la firma. */
+  if (config.deploymentsSchema === 2) await app.register(async (scope) => registerTerritoryRoutes(scope, ctx));
 
   return app;
 }
