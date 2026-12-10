@@ -135,6 +135,88 @@ export const registerTerritoryBody = z.strictObject({
 });
 export type RegisterTerritoryBody = z.infer<typeof registerTerritoryBody>;
 
+// ─── Comercios con el esquema 2 (R3) ──────────────────────────────────────────
+// El registro (`POST /v1/register-merchant`, público) y la baja que pide el
+// operador (`POST /v1/operator/merchants/deregister`, firmada). Los dos
+// cuerpos son estrictos, con las reglas de `register_merchant` del Pool de v2.
+
+/**
+ * El nombre de un comercio: opcional y, si viene, vacío o de 2 a 40
+ * caracteres, contados como puntos de código, que es como los cuenta el
+ * contrato (los bytes de UTF-8 que empiezan un carácter). Como el de un
+ * territorio, no se recorta ni se prohíbe ningún carácter, y tiene que ser
+ * texto Unicode bien formado.
+ */
+export const MERCHANT_NAME_MIN_CHARS = 2;
+export const MERCHANT_NAME_MAX_CHARS = 40;
+export const merchantNameV2 = z
+  .string()
+  .refine((s) => !LONE_SURROGATE_RE.test(s), "no es texto Unicode bien formado (lleva un sustituto suelto)")
+  .refine((s) => {
+    const chars = [...s].length;
+    return chars === 0 || (chars >= MERCHANT_NAME_MIN_CHARS && chars <= MERCHANT_NAME_MAX_CHARS);
+  }, `puede ir vacío o tener de ${MERCHANT_NAME_MIN_CHARS} a ${MERCHANT_NAME_MAX_CHARS} caracteres`);
+
+/**
+ * La categoría: un `Symbol` de Soroban, de 1 a 32 caracteres [A-Za-z0-9_]. El
+ * contrato no tiene lista de categorías, y el relayer tampoco; solo exige que
+ * no vaya vacía.
+ */
+export const merchantCategoryV2 = z
+  .string()
+  .regex(/^[A-Za-z0-9_]{1,32}$/, "debe ser un Symbol de Soroban: de 1 a 32 letras sin tilde, cifras o guiones bajos");
+
+/**
+ * Coordenadas en milésimas de grado (D-45): enteros de [−90 000, 90 000] y de
+ * [−180 000, 180 000]. Un decimal, que llevaría más precisión, es un error.
+ */
+export const MERCHANT_LAT_E3_MAX = 90_000;
+export const MERCHANT_LNG_E3_MAX = 180_000;
+export const latE3 = z.number().int().min(-MERCHANT_LAT_E3_MAX).max(MERCHANT_LAT_E3_MAX);
+export const lngE3 = z.number().int().min(-MERCHANT_LNG_E3_MAX).max(MERCHANT_LNG_E3_MAX);
+
+/** El consentimiento: el SHA-256 del manifiesto que aceptó el comercio, en hex (sale en minúsculas). Nunca 32 bytes a cero. */
+export const consentHash = hex64
+  .refine((s) => !/^0{64}$/.test(s), "no puede ser 32 bytes a cero: el Pool lo rechaza (ConsentRequired)")
+  .transform((s) => s.toLowerCase());
+
+/** Las coordenadas de v1, en millonésimas de grado: con el esquema 2 no se reciben (TM-V2-01). */
+const V1_COORDINATE_FIELDS: readonly string[] = ["latE6", "lngE6"];
+
+/** El mensaje de los campos que el cuerpo de v2 no tiene; las coordenadas de v1, con nombre propio. */
+function unknownMerchantFields(keys: readonly string[]): string {
+  const v1 = keys.filter((key) => V1_COORDINATE_FIELDS.includes(key));
+  const others = keys.filter((key) => !V1_COORDINATE_FIELDS.includes(key));
+  const parts: string[] = [];
+  if (v1.length > 0) {
+    const what = v1.length === 1 ? "no se admite: es una coordenada" : "no se admiten: son coordenadas";
+    parts.push(`${v1.join(" y ")} ${what} de v1, en millonésimas de grado; con el esquema 2 van latE3 y lngE3, en milésimas`);
+  }
+  if (others.length > 0) parts.push(`campos que este cuerpo no tiene: ${others.join(", ")}`);
+  return parts.join("; ");
+}
+
+/** `POST /v1/register-merchant` con el esquema 2. Un `latE6` o un `lngE6` es un campo de más, con su propio mensaje. */
+export const registerMerchantV2Body = z.strictObject(
+  {
+    address: strkey,
+    territoryId: hex64.transform((s) => s.toLowerCase()),
+    name: merchantNameV2.optional(),
+    category: merchantCategoryV2,
+    latE3,
+    lngE3,
+    consent: consentHash,
+  },
+  { error: (issue) => (issue.code === "unrecognized_keys" ? unknownMerchantFields(issue.keys) : undefined) },
+);
+export type RegisterMerchantV2Body = z.infer<typeof registerMerchantV2Body>;
+
+/** `POST /v1/operator/merchants/deregister`. Estricto, como todos los del operador. */
+export const deregisterMerchantBody = z.strictObject({
+  merchant: strkey,
+});
+export type DeregisterMerchantBody = z.infer<typeof deregisterMerchantBody>;
+
 export const listInvitesQuery = z.strictObject({
   batchId: batchId.optional(),
   issuerKeyId: operatorKeyId.optional(),

@@ -49,6 +49,7 @@ export type ErrorCode =
   | "TRUSTLINE_DEAUTHORIZED"
   | "IDEMPOTENCY_MISMATCH"
   | "CONTRACT_ERROR"
+  | "CONSENT_NOT_ALLOWED"
   | "RATE_LIMITED"
   | "UNAUTHORIZED_ADMIN"
   | "TX_FAILED"
@@ -89,6 +90,8 @@ export const HTTP_BY_CODE: Record<ErrorCode, number> = {
   TRUSTLINE_DEAUTHORIZED: 422,
   IDEMPOTENCY_MISMATCH: 422,
   CONTRACT_ERROR: 422,
+  // Registro de un comercio con el esquema 2: el consentimiento no está en CONSENT_HASHES (TM-V2-03).
+  CONSENT_NOT_ALLOWED: 422,
   RATE_LIMITED: 429,
   UNAUTHORIZED_ADMIN: 502,
   TX_FAILED: 502,

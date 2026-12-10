@@ -104,7 +104,7 @@ falla.
 
 | ID | Afirmación | Dónde se prueba |
 |---|---|---|
-| TM-OP-01 | Sin firma, con firma inválida o con llave desconocida: 401 | `test/cli/invites.test.ts`, `test/operator/auth.test.ts`, `test/operator/routes.test.ts`, `test/operator/territories.test.ts` |
+| TM-OP-01 | Sin firma, con firma inválida o con llave desconocida: 401 | `test/cli/invites.test.ts`, `test/operator/auth.test.ts`, `test/operator/merchants.test.ts`, `test/operator/routes.test.ts`, `test/operator/territories.test.ts` |
 | TM-OP-02 | Un nonce repetido o un timestamp fuera de ventana se rechazan | `test/maintenance.test.ts`, `test/operator/auth.test.ts`, `test/operator/routes.test.ts`, `test/operator/territories.test.ts` |
 | TM-OP-03 | Una firma válida para otra audiencia, otra ruta u otro cuerpo se rechaza | `test/adversarial/operador.test.ts`, `test/cli/invitesHttp.test.ts`, `test/operator/auth.test.ts`, `test/operator/routes.test.ts` |
 | TM-OP-04 | Una llave retirada no emite ni revoca, y no puede reactivarse por configuración | `test/operator/auth.test.ts`, `test/operator/keys.test.ts`, `test/operator/routes.test.ts` |
@@ -146,12 +146,36 @@ Estas tres (`TM-EVT-…`) no vienen del plan del SOW 2: se añadieron con el ín
 
 | ID | Afirmación | Dónde se prueba |
 |---|---|---|
+| TM-V2-01 | Con el esquema 2, el relayer nunca recibe ni reenvía coordenadas con más precisión que la milésima de grado | `test/merchants/register.test.ts` |
+| TM-V2-02 | El nombre del comercio y sus coordenadas no aparecen en logs ni en auditoría | `test/merchants/register.test.ts` |
+| TM-V2-03 | Un consentimiento fuera de la lista se rechaza, y con la lista vacía no se registra ningún comercio | `test/merchants/register.test.ts` |
 | TM-V2-06 | Con un despliegue de esquema 2, el relayer no arranca si su clave firmante deriva a la cuenta admin | `test/deployments.test.ts`, `test/startup.test.ts` |
 | TM-V2-11 | `GET /v1/events` no sirve las credenciales de residente que indexa: ni sin filtro, ni con `?kind=`, ni sus fuentes, ni sus huecos | `test/events/schema2.test.ts` |
 | TM-V2-12 | CORS solo en las tres lecturas públicas (`/v1/events`, `/v1/metrics/contribution` y `/v1/health`) y nunca con credenciales: ninguna otra ruta lo lleva, tampoco las que escriben ni las del operador | `test/cors.test.ts` |
 | TM-V2-13 | Los decodificadores de v2 solo aceptan la forma exacta de los vectores de los contratos; lo que no cuadra no se guarda y queda anotado como hueco, y los de v1 no se aplican a los eventos de v2 ni al revés | `test/events/schema2.test.ts`, `test/events/vectors.test.ts` |
 | TM-V2-14 | Aparte del contrato que lo emite, ningún evento que sirve la API lleva una dirección que no esté en sus temas o sus datos: tampoco la de quien pagó | `test/events/schema2.test.ts` |
 | TM-V2-15 | La métrica del aporte cuenta cada pago del Pool configurado una sola vez y solo dice `complete: true` si la fuente cubre todo el rango sin ningún hueco | `test/events/metric.test.ts`, `test/events/store.test.ts` |
+
+Las tres primeras llegan con el bloque R3 de la sección 8 del plan del SOW 2, el registro y la baja
+de comercios:
+
+- **TM-V2-01.** Un `latE6` o un `lngE6` en el cuerpo es `400`, aunque vengan también `latE3` y
+  `lngE3`, y una coordenada con decimales también: al contrato solo llegan dos `i32` en milésimas de
+  grado (unos 110 m), tal como los mandó la app. Lo que la app haga antes de redondear no lo ve el
+  relayer.
+- **TM-V2-02.** El test registra un comercio con un nombre y unas coordenadas centinela —con éxito,
+  con un rechazo del Pool al simular, y con rechazos antes de la cola— y los busca en el log
+  capturado a nivel `trace`, en la auditoría y en la base, su WAL y un respaldo. La tarea guarda la
+  dirección, el territorio, la categoría y el consentimiento, y la huella de la petición es un hash
+  del cuerpo. Lo único que los lleva es el **sobre firmado** del diario, en XDR: son los argumentos de
+  la llamada, que tiene que poder reenviarse tal cual mientras esté en vuelo (escritura anticipada,
+  D-11 del plan), y se borra con su tarea. Por eso la afirmación dice "logs y auditoría" y no "la
+  base". En la cadena son públicos: el nombre en los datos del comercio y las coordenadas en el
+  evento `merchant_registered`.
+- **TM-V2-03.** Un consentimiento que no está en `CONSENT_HASHES` responde `422
+  CONSENT_NOT_ALLOWED` sin leer la cadena ni gastar cupo; con la lista vacía, el registro responde
+  `404`. El relayer comprueba que el hash sea uno de la lista, no que el comercio haya visto ese
+  manifiesto: eso lo declara quien llama.
 
 La clave del admin vive en frío y nunca va en el relayer (4.1 del plan del SOW 2): con el esquema 2
 el relayer firma por la cuenta del operador. La comprobación mira si la clave deriva a la cuenta
@@ -182,7 +206,9 @@ los cupos:
   para cualquier smart account `C…` desplegada.
 - **Registrar un comercio**: cualquier dirección, en cualquier barrio, con el nombre, la categoría y
   las coordenadas que quiera; queda `verified = true`. Lo que no puede es sobrescribir uno que ya
-  existe (`MERCHANT_EXISTS`).
+  existe (`MERCHANT_EXISTS`). Con el esquema 2, en un territorio que exista, con coordenadas en
+  milésimas y con un consentimiento de la lista `CONSENT_HASHES` (TM-V2-03); el relayer no
+  comprueba que el comercio lo aceptara de verdad.
 - **Mover el fondo ocioso** de un barrio entre líquido y Blend (`vault/deposit`, `vault/redeem`),
   siempre dentro del colchón que impone el contrato. No puede sacarlo del protocolo.
 
@@ -327,7 +353,13 @@ dinero.
 - **Gastar cupo con peticiones que fallan.** Lo que se rechaza al simular la transacción consume
   cupo igualmente ([Límites y cupos](api.md#límites-y-cupos)): 10 registros en un barrio que no existe
   responden `404` y aun así agotan el cupo de registro de esa IP; desde dos IPs, el global del día.
-  El cupo de credenciales no se gasta así: solo lo consume un canje con un código válido.
+  El cupo de credenciales no se gasta así: solo lo consume un canje con un código válido. Con el
+  esquema 2 el registro tampoco: lee antes el territorio y el comercio, y un territorio que no
+  existe o un comercio que ya está responden sin gastar cupo.
+- **Un consentimiento que nadie dio.** Con el esquema 2 el relayer comprueba que el hash del
+  consentimiento sea uno de la lista, no que el comercio haya visto el manifiesto: cualquiera que
+  conozca un hash publicado registra con él la dirección que quiera. La baja, en cambio, está al
+  alcance del propio comercio desde su billetera, y del operador.
 - **Redes compartidas.** El cupo por IP es por red, no por persona: tras una NAT grande, un usuario
   honesto puede encontrarse el cupo gastado por sus vecinos (y los 60/min, compartidos).
 - **Lo que sigue en memoria.** El limitador de 60 por minuto se pierde con un reinicio: su ventana

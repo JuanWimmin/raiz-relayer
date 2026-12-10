@@ -60,6 +60,15 @@
  * responde el error #102 (TerritoryNotFound), simular `register_territory` de
  * uno que ya está responde el #103 (TerritoryExists), y un sobre que llegara a
  * aplicarse para uno que ya está se aplica con fallo.
+ *
+ * Y las del Pool de v2 con los comercios (R3), en el orden en que las mira el
+ * contrato. Recuerda cuáles hay (`merchants`, `merchantsRegistered`,
+ * `merchantsRemoved`): `get_merchant` de uno que no está responde el #104
+ * (MerchantNotFound); simular `register_merchant` en un territorio que no está
+ * responde el #102 y, si el comercio ya está, el #105 (MerchantExists); y
+ * simular `deregister_merchant` de uno que no está responde el #104. Un sobre
+ * que llegara a aplicarse en cualquiera de esos casos se aplica con fallo. No
+ * mira quién da de baja: eso lo comprueba cada test en los argumentos.
  */
 import { Account, Address, type Transaction, rpc as sdkRpc, xdr } from "@stellar/stellar-sdk";
 import { simFailed, simOk } from "./sim.js";
@@ -92,6 +101,26 @@ export interface TerritoryCall {
   name: string | undefined;
 }
 
+/** Una llamada del Pool de v2 sobre un comercio, con sus argumentos ya leídos. */
+export type MerchantCall =
+  | { fn: "get_merchant"; merchant: string }
+  | {
+      fn: "register_merchant";
+      merchant: string;
+      /** 64 caracteres hex. */
+      territoryId: string;
+      name: string;
+      category: string;
+      latE3: number;
+      lngE3: number;
+      /** 64 caracteres hex. */
+      consent: string;
+    }
+  | { fn: "deregister_merchant"; caller: string; merchant: string };
+
+/** Lo que guarda el Pool de un comercio registrado (sin `registered_at`). */
+export type MerchantRecord = Omit<Extract<MerchantCall, { fn: "register_merchant" }>, "fn" | "merchant">;
+
 export interface ChainTx {
   hash: string;
   sequence: bigint;
@@ -104,6 +133,8 @@ export interface ChainTx {
   mint: Mint | undefined;
   /** Si el sobre llama a `register_territory`, con qué argumentos. */
   territory: TerritoryCall | undefined;
+  /** Si el sobre llama a `register_merchant` o a `deregister_merchant`, con qué argumentos. */
+  merchant: MerchantCall | undefined;
   /** El sobre tal como llegó. */
   envelope: Transaction;
 }
@@ -162,6 +193,63 @@ function registrationOf(tx: Transaction): TerritoryCall | undefined {
   return call?.fn === "register_territory" ? call : undefined;
 }
 
+/** Lo que responde el Pool de v2 cuando el comercio no existe (#104, MerchantNotFound). */
+export const SIM_MERCHANT_NOT_FOUND = "HostError: Error(Contract, #104)\n\nEvent log (newest first):\n";
+/** Lo que responde el Pool de v2 cuando el comercio ya existe (#105, MerchantExists). */
+export const SIM_MERCHANT_EXISTS = "HostError: Error(Contract, #105)\n\nEvent log (newest first):\n";
+
+const addressArg = (value: xdr.ScVal | undefined): string | undefined =>
+  value?.type === "scvAddress" ? Address.fromScVal(value).toString() : undefined;
+const bytesArg = (value: xdr.ScVal | undefined): string | undefined =>
+  value?.type === "scvBytes" ? Buffer.from(value.bytes.toBytes()).toString("hex") : undefined;
+
+/**
+ * Si la transacción llama a `get_merchant(comercio)`,
+ * `register_merchant(comercio, territorio, nombre, categoría, lat_e3, lng_e3, consentimiento)`
+ * o `deregister_merchant(quien, comercio)` del Pool de v2, cuál y con qué
+ * argumentos. Con otros tipos de argumentos (el `register_merchant` de v1, que
+ * recibe un mapa) no es una de estas.
+ */
+export function merchantCallOf(tx: Transaction): MerchantCall | undefined {
+  const op = tx.operations[0];
+  if (op?.type !== "invokeHostFunction" || op.func.type !== "hostFunctionTypeInvokeContract") return undefined;
+  const call = op.func.invokeContract;
+  const fn = call.functionName.toString();
+  const args = call.args;
+  if (fn === "get_merchant") {
+    const merchant = addressArg(args[0]);
+    return merchant === undefined ? undefined : { fn, merchant };
+  }
+  if (fn === "deregister_merchant") {
+    const caller = addressArg(args[0]);
+    const merchant = addressArg(args[1]);
+    return caller === undefined || merchant === undefined ? undefined : { fn, caller, merchant };
+  }
+  if (fn !== "register_merchant" || args.length !== 7) return undefined;
+  const [, , name, category, lat, lng] = args;
+  const merchant = addressArg(args[0]);
+  const territoryId = bytesArg(args[1]);
+  const consent = bytesArg(args[6]);
+  if (merchant === undefined || territoryId === undefined || consent === undefined) return undefined;
+  if (name?.type !== "scvString" || category?.type !== "scvSymbol" || lat?.type !== "scvI32" || lng?.type !== "scvI32") return undefined;
+  return {
+    fn,
+    merchant,
+    territoryId,
+    name: name.str.toString(),
+    category: category.sym.toString(),
+    latE3: lat.i32,
+    lngE3: lng.i32,
+    consent,
+  };
+}
+
+/** Si la transacción da de alta o de baja un comercio del Pool de v2, sus argumentos. */
+function merchantChangeOf(tx: Transaction): MerchantCall | undefined {
+  const call = merchantCallOf(tx);
+  return call?.fn === "get_merchant" ? undefined : call;
+}
+
 /** Lo que lanza Horizon cuando no conoce algo. */
 function notFound(): Error {
   return Object.assign(new Error("Not Found"), { response: { status: 404 } });
@@ -210,6 +298,12 @@ export class FakeChain {
   readonly territories = new Map<string, string>();
   /** Territorios registrados por un sobre aplicado en esta red, en orden. */
   readonly registered: Array<{ id: string; name: string; hash: string }> = [];
+  /** Comercios registrados en el Pool de v2: dirección → sus datos. Un test puede añadir los que "ya estaban". */
+  readonly merchants = new Map<string, MerchantRecord>();
+  /** Comercios registrados por un sobre aplicado en esta red, en orden. */
+  readonly merchantsRegistered: Array<Extract<MerchantCall, { fn: "register_merchant" }> & { hash: string }> = [];
+  /** Comercios dados de baja por un sobre aplicado en esta red, en orden. */
+  readonly merchantsRemoved: Array<Extract<MerchantCall, { fn: "deregister_merchant" }> & { hash: string }> = [];
   /** Simulaciones atendidas. */
   simulations = 0;
   /** Las transacciones que se simularon, en orden. */
@@ -265,6 +359,31 @@ export class FakeChain {
         this.territories.set(tx.territory.id, name);
         this.registered.push({ id: tx.territory.id, name, hash: tx.hash });
       }
+      // Los comercios del Pool de v2: el contrato rechaza lo mismo que su simulación.
+      if (tx.merchant !== undefined && tx.state === "applied_ok" && this.merchantRejection(tx.merchant) !== undefined) {
+        tx.state = "applied_fail";
+      }
+      if (tx.state === "applied_ok" && tx.merchant?.fn === "register_merchant") {
+        const { fn: _fn, merchant, ...record } = tx.merchant;
+        this.merchants.set(merchant, record);
+        this.merchantsRegistered.push({ ...tx.merchant, hash: tx.hash });
+      }
+      if (tx.state === "applied_ok" && tx.merchant?.fn === "deregister_merchant") {
+        this.merchants.delete(tx.merchant.merchant);
+        this.merchantsRemoved.push({ ...tx.merchant, hash: tx.hash });
+      }
+    }
+  }
+
+  /** El error con el que el Pool de v2 rechazaría esta llamada sobre un comercio, o `undefined` si la acepta. */
+  private merchantRejection(call: MerchantCall): string | undefined {
+    switch (call.fn) {
+      case "get_merchant":
+      case "deregister_merchant":
+        return this.merchants.has(call.merchant) ? undefined : SIM_MERCHANT_NOT_FOUND;
+      case "register_merchant":
+        if (!this.territories.has(call.territoryId)) return SIM_TERRITORY_NOT_FOUND;
+        return this.merchants.has(call.merchant) ? SIM_MERCHANT_EXISTS : undefined;
     }
   }
 
@@ -340,6 +459,9 @@ export class FakeChain {
     const territory = territoryCallOf(tx);
     if (territory?.fn === "get_territory" && !this.territories.has(territory.id)) return simFailed(SIM_TERRITORY_NOT_FOUND);
     if (territory?.fn === "register_territory" && this.territories.has(territory.id)) return simFailed(SIM_TERRITORY_EXISTS);
+    const merchant = merchantCallOf(tx);
+    const rejection = merchant === undefined ? undefined : this.merchantRejection(merchant);
+    if (rejection !== undefined) return simFailed(rejection);
     return simOk();
   }
 
@@ -376,6 +498,7 @@ export class FakeChain {
         closedAt: undefined,
         mint: mintOf(tx),
         territory: registrationOf(tx),
+        merchant: merchantChangeOf(tx),
         envelope: tx,
       };
       this.txs.set(hash, known);

@@ -59,7 +59,8 @@
  * En el canje de una invitación la llave no la manda el cliente: es el par
  * (invitación, dirección), y la pone la ruta (`RelayOptions.idempotencyKey`).
  * Tampoco en el alta de un territorio, que va firmada y cuya llave es el alta
- * misma (src/routes/territories.ts).
+ * misma (src/routes/territories.ts). Y la baja de un comercio no tiene llave
+ * (`null`): cada petición es su propia tarea (src/routes/merchants.ts).
  */
 import Fastify, {
   type FastifyBaseLogger,
@@ -83,6 +84,7 @@ import { registerEventRoutes } from "./routes/events.js";
 import { registerFaucetRoute } from "./routes/faucet.js";
 import { registerHealthRoute } from "./routes/health.js";
 import { registerInviteRoutes } from "./routes/invites.js";
+import { registerMerchantOperatorRoutes } from "./routes/merchants.js";
 import { registerMetricRoutes } from "./routes/metrics.js";
 import { registerMintResidentRoute } from "./routes/mintResident.js";
 import { registerOperatorRoutes } from "./routes/operator.js";
@@ -143,8 +145,11 @@ export interface RelayOptions<T> {
    * `idempotency-key` no se lee, y la huella de la petición sale de `payload` y
    * no del cuerpo: es para una ruta cuyo cuerpo trae algo que no debe dejar
    * rastro (el canje, que recibe el código de invitación).
+   *
+   * `null`: la petición no tiene llave, aunque traiga la cabecera, que tampoco
+   * se lee. Cada petición es su propia tarea, y la huella sale de `payload`.
    */
-  idempotencyKey?: string | undefined;
+  idempotencyKey?: string | null | undefined;
   /**
    * Corre dentro de la unidad que consume los cupos y registra la tarea, justo
    * después de registrarla. Lo que escriba queda o no queda junto con ella, y
@@ -387,6 +392,9 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   /* El Pool de v1 no tiene territorios: con el esquema 1 la ruta no existe y
    * responde el 404 de cualquier ruta que no existe, sin mirar la firma. */
   if (config.deploymentsSchema === 2) await app.register(async (scope) => registerTerritoryRoutes(scope, ctx));
+  /* La baja de comercios que pide el operador (R3), con su propio contexto
+   * firmado: tampoco existe con el esquema 1. */
+  if (config.deploymentsSchema === 2) await app.register(async (scope) => registerMerchantOperatorRoutes(scope, ctx));
 
   return app;
 }
@@ -453,7 +461,7 @@ function neverSent(): RelayerError {
 async function relay<T>(deps: RelayDeps, req: FastifyRequest, opts: RelayOptions<T>): Promise<T> {
   const { state, service } = deps;
   const journal = state.journal;
-  const key = opts.idempotencyKey ?? idempotencyKeyOf(req);
+  const key = opts.idempotencyKey === null ? undefined : (opts.idempotencyKey ?? idempotencyKeyOf(req));
   const requestHash = hashBody(opts.idempotencyKey === undefined ? req.body : opts.payload);
 
   const execute = async (): Promise<T> => {
