@@ -685,6 +685,22 @@ describe("cuando el RPC falla o contesta mal", () => {
     expect(store.source(POOL, "payment")).toMatchObject({ cursor: endOfLedger(5_000), lastLedger: 5_000 });
   });
 
+  it("una fuente guardada con otra versión del formato se detiene sin pedir nada: no se le aplica el decodificador de otra versión", async () => {
+    const { store, rpc, indexer, log } = setup({ rpc: { latest: 5_000, events: [paymentEvent({ ledger: 2_000 }), executionEvent({ ledger: 2_100 })] } });
+    // La de pagos de este Pool ya estaba en la base, con la versión 2 de su formato (como si el despliegue fuera otro).
+    store.createSource({ ...SOURCES[0]!, schemaVersion: 2, topic: "payment_v2" }, 1_000);
+
+    const reports = await indexer.tick();
+    expect(report(reports, "payment")).toMatchObject({ outcome: "failed", inserted: 0, pages: 0 });
+    expect(report(reports, "execution")).toMatchObject({ outcome: "caught-up", inserted: 1 });
+    expect(rpc.requestsTo(POOL)).toEqual([]);
+    expect(storedIds(store, "payment")).toEqual([]);
+    expect(store.source(POOL, "payment")).toMatchObject({ schemaVersion: 2, cursor: null, lastLedger: null });
+    expect(log.of("error")).toHaveLength(1);
+    expect(log.of("error")[0]).toMatchObject({ fields: { kind: "payment", code: "SOURCE_MISMATCH", failures: 1 } });
+    expect(log.of("error")[0]?.message).toBe("índice de eventos: la fuente no avanza hasta que alguien lo revise");
+  });
+
   it.each<[string, (page: RawPage) => RawPage, string]>([
     ["sin decir cuál es su último ledger", (page) => ({ ...page, latestLedger: undefined }) as unknown as RawPage, "RANGE_UNKNOWN"],
     ["con el cursor por delante del último ledger que dice tener", (page) => ({ ...page, cursor: endOfLedger(page.latestLedger + 1) }), "CURSOR_AHEAD"],

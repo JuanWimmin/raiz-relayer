@@ -47,7 +47,7 @@ esa máquina o a un respaldo.
 | `operator_keys` | El id y la clave pública de cada llave del operador, y si está retirada | Nada: son claves públicas | No se borra |
 | `operator_nonces` | El nonce de cada petición del operador que se aceptó | Nada | Diez minutos |
 | `audit_events` | Altas y retiros de llaves del operador, emisiones, revocaciones, reservas, canjes, liberaciones, rechazos de códigos que existen, peticiones del operador rechazadas y cierres manuales de tareas, encadenados | El id de la llave que firmó; en un canje, la dirección y la transacción. De un rechazo, **no** la dirección que lo intentó. Nunca un código ni su hash | No se borra, y la tabla no admite `UPDATE` ni `DELETE` |
-| `event_sources`, `events`, `event_gaps` | Los eventos `payment` del Pool y `execution` del Treasury, tal como están en la red, y los tramos que no se pudieron leer | De un pago: el comercio, el monto, la propina, el territorio y el hash de la transacción, **sin la dirección de quien pagó** (en la red, esa transacción sí la dice). De una ejecución: la propuesta, el monto y el destinatario | No se borra |
+| `event_sources`, `events`, `event_gaps` | Los pagos del Pool y las ejecuciones del Treasury, tal como están en la red, y los tramos que no se pudieron leer. Con un despliegue v2, también las credenciales que emite y revoca Governance | De un pago: el comercio, el monto (en v2, el precio, el aporte y si estaba encendido), la propina en v1, el territorio y el hash de la transacción, **sin la dirección de quien pagó** (en la red, una transacción v1 sí la dice). De una ejecución: la propuesta, el monto y el destinatario. De una credencial: la dirección del residente, su territorio y la fecha de emisión; no sale por ninguna ruta | No se borra |
 | `schema_migrations` | Qué migraciones se aplicaron, con su checksum | Nada | No se borra |
 
 Lo vencido lo borra una pasada de mantenimiento, al arrancar y después cada hora, haya tráfico o
@@ -134,8 +134,10 @@ configuración: [Detrás de un proxy](deployment.md#detrás-de-un-proxy-de-dónd
 
 - **Hacia el RPC y Horizon de testnet:** las transacciones que firma y las consultas que hace
   (cuentas, contratos, hashes). Esos servicios ven la IP del relayer, no la del cliente.
-- **En las respuestas:** `GET /v1/health` y `GET /v1/events` son públicos y no llevan datos de
-  quien llama. Las rutas del operador devuelven metadatos de las invitaciones —estado, lote,
+- **En las respuestas:** `GET /v1/health`, `GET /v1/events` y `GET /v1/metrics/contribution` son
+  públicos y no llevan datos de quien llama; con un despliegue v2 cualquier web puede leerlos desde
+  el navegador (CORS). Las credenciales de residente que indexa el relayer no salen por ninguno.
+  Las rutas del operador devuelven metadatos de las invitaciones —estado, lote,
   vencimiento y, si se canjeó, la dirección y la transacción—, nunca códigos.
 - **En los logs:** lo que dice la tabla de arriba, a la salida estándar del proceso. Dónde acaban y
   cuánto se conservan lo decide quien opera el relayer; con `compose.yaml`, en los archivos de log

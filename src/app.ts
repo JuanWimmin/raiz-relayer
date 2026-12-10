@@ -68,6 +68,7 @@ import Fastify, {
 import rateLimit from "@fastify/rate-limit";
 import { createClientIpResolver } from "./clientIp.js";
 import type { Config } from "./config.js";
+import { addCorsHook } from "./cors.js";
 import { RelayerError, isRelayerError } from "./errors.js";
 import { InFlightRequests, hashBody, idempotencyMismatch } from "./idempotency.js";
 import { type Job, type TaskJournal, encodePayload, fromStoredError, inFlightError } from "./journal/store.js";
@@ -79,6 +80,7 @@ import { registerEventRoutes } from "./routes/events.js";
 import { registerFaucetRoute } from "./routes/faucet.js";
 import { registerHealthRoute } from "./routes/health.js";
 import { registerInviteRoutes } from "./routes/invites.js";
+import { registerMetricRoutes } from "./routes/metrics.js";
 import { registerMintResidentRoute } from "./routes/mintResident.js";
 import { registerOperatorRoutes } from "./routes/operator.js";
 import { registerRegisterMerchantRoute } from "./routes/registerMerchant.js";
@@ -175,7 +177,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     /* Fastify añade sola una ruta HEAD por cada GET. Aquí nada las pide (los
      * health checks piden GET), y en las rutas del operador cada una sería una
      * operación firmada más que nadie documentó: se apagan. Un HEAD responde
-     * 404, como cualquier ruta que no existe. */
+     * 404, como cualquier ruta que no existe. La excepción son las lecturas
+     * públicas con CORS del esquema 2, que la piden una a una (src/cors.ts). */
     exposeHeadRoutes: false,
     /* Lo que el router rechaza sin llegar a una ruta (una URL que no se puede
      * decodificar) no pasa por ningún hook ni por el setErrorHandler. Sin esto
@@ -253,7 +256,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
    * hereda los hooks de la instancia), y pasa antes de mirar el método y de
    * leer el cuerpo. Un JSON roto, un cuerpo demasiado grande o un `QUERY` sin
    * Content-Type hacia una ruta que no existe se rechazan con la petición ya
-   * contada. Lo que ni siquiera se despacha lo cuenta `rejectUnrouted`. */
+   * contada. Lo que ni siquiera se despacha lo cuenta `rejectUnrouted`.
+   *
+   * Antes va el de CORS (src/cors.ts): una lectura pública rechazada por el
+   * limitador también sale con su `Access-Control-Allow-Origin`. */
+  addCorsHook(app);
   const countPerIp = app.rateLimit();
   app.addHook("onRequest", countPerIp);
 
@@ -366,6 +373,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
 
   registerHealthRoute(app, ctx);
   registerEventRoutes(app, ctx);
+  registerMetricRoutes(app, ctx);
   registerRegisterMerchantRoute(app, ctx);
   registerMintResidentRoute(app, ctx);
   registerInviteRoutes(app, ctx);

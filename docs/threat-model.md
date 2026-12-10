@@ -147,11 +147,23 @@ Estas tres (`TM-EVT-…`) no vienen del plan del SOW 2: se añadieron con el ín
 | ID | Afirmación | Dónde se prueba |
 |---|---|---|
 | TM-V2-06 | Con un despliegue de esquema 2, el relayer no arranca si su clave firmante deriva a la cuenta admin | `test/deployments.test.ts`, `test/startup.test.ts` |
+| TM-V2-11 | `GET /v1/events` no sirve las credenciales de residente que indexa: ni sin filtro, ni con `?kind=`, ni sus fuentes, ni sus huecos | `test/events/schema2.test.ts` |
+| TM-V2-12 | CORS solo en las tres lecturas públicas (`/v1/events`, `/v1/metrics/contribution` y `/v1/health`) y nunca con credenciales: ninguna otra ruta lo lleva, tampoco las que escriben ni las del operador | `test/cors.test.ts` |
+| TM-V2-13 | Los decodificadores de v2 solo aceptan la forma exacta de los vectores de los contratos; lo que no cuadra no se guarda y queda anotado como hueco, y los de v1 no se aplican a los eventos de v2 ni al revés | `test/events/schema2.test.ts`, `test/events/vectors.test.ts` |
+| TM-V2-14 | Aparte del contrato que lo emite, ningún evento que sirve la API lleva una dirección que no esté en sus temas o sus datos: tampoco la de quien pagó | `test/events/schema2.test.ts` |
+| TM-V2-15 | La métrica del aporte cuenta cada pago del Pool configurado una sola vez y solo dice `complete: true` si la fuente cubre todo el rango sin ningún hueco | `test/events/metric.test.ts`, `test/events/store.test.ts` |
 
 La clave del admin vive en frío y nunca va en el relayer (4.1 del plan del SOW 2): con el esquema 2
 el relayer firma por la cuenta del operador. La comprobación mira si la clave deriva a la cuenta
-admin, nada más; lo que no cubre está en [Límites](#límites). Las demás afirmaciones de la interfaz
-v2 llegan con los bloques que las implementan.
+admin, nada más; lo que no cubre está en [Límites](#límites).
+
+Las cinco del índice de eventos de v2, la métrica del aporte y CORS (de la TM-V2-11 a la TM-V2-15)
+llegan con el bloque R6 de la sección 8 del plan del SOW 2; no son de la lista de esa sección. Los
+decodificadores se prueban contra copias byte a byte de los vectores de los contratos
+(`test/fixtures/vectors/`), no contra eventos leídos de una red: lo que emitan los contratos v2
+desplegados todavía no se ha leído de ninguna. Las credenciales se indexan para `audit reconcile` y no se sirven:
+juntas y decodificadas, legibles desde cualquier web, serían el censo de residentes de cada
+territorio. Las demás afirmaciones de la interfaz v2 llegan con los bloques que las implementan.
 
 ## Abuso: qué se puede hacer y qué lo acota
 
@@ -226,10 +238,15 @@ dinero.
   decía "5", la desviación es esta): `submit()` rechaza cualquier otro `contractId`. El relayer no
   es un firmante genérico: solo construye las operaciones de arriba, con argumentos validados (zod
   estricto, body ≤ 8 KB) y `verified` / `admin` fijados por el servidor.
-- **Sin CORS, y solo JSON.** No se emiten cabeceras `Access-Control-*` ni se responde al preflight,
-  y un body solo se interpreta si llega como `application/json`, el tipo que obliga al navegador a
-  hacer ese preflight. Una web de terceros no puede usar los navegadores de sus visitantes para
-  repartir peticiones entre muchas IP. La app nativa no necesita CORS.
+- **CORS solo en tres lecturas, y solo JSON.** Con un despliegue v2, `GET /v1/events`,
+  `GET /v1/metrics/contribution` y `GET /v1/health` llevan `Access-Control-Allow-Origin: *` y
+  contestan su preflight con `GET, HEAD`, nunca con `Access-Control-Allow-Credentials`: son datos
+  públicos que el panel de la métrica lee desde el navegador. Ninguna otra ruta emite cabeceras
+  `Access-Control-*` ni responde al preflight (TM-V2-12; con un despliegue v1, ninguna), y un body
+  solo se interpreta si llega como `application/json`, el tipo que obliga al navegador a hacer ese
+  preflight. Una web de terceros no puede usar los navegadores de sus visitantes para repartir
+  escrituras entre muchas IP, ni leer lo que responden las demás rutas. La app nativa no necesita
+  CORS.
 - **Anti doble gasto** en el pipeline: reenviar el mismo envelope siempre es seguro; solo se
   reconstruye con secuencia nueva si la tx anterior es `NOT_FOUND` y su `maxTime` venció, o si se
   aplicó con fallo. Tras un `maxTime` vencido, el sobre nuevo no sale en la misma petición: el
@@ -330,6 +347,17 @@ dinero.
   ese nodo puede contestar `txInsufficientBalance` o `txBadAuth` a un sobre que otro nodo ya
   aceptó: el relayer se lo cree, y un reintento con la misma llave firmaría otro sobre
   ([detalle](operations.md#lo-que-esto-no-hace)).
+- **Que otra web lea las lecturas públicas desde el navegador de sus visitantes.** Con CORS en
+  `GET /v1/events`, la métrica y `/v1/health`, cualquier página puede pedirlas y leer la
+  respuesta; es a propósito, porque son datos públicos. Cada petición sale de la IP de quien
+  visita esa página y gasta el cupo por minuto de esa IP, no el de otras.
+- **Hacer el censo de residentes desde la cadena.** Las credenciales no salen por
+  `GET /v1/events` (TM-V2-11), pero sus eventos son públicos en la cadena: quien los lea del RPC
+  sabe qué direcciones tienen credencial en cada territorio. El relayer solo evita servirlo hecho.
+- **Una métrica que el RPC no le dio entera al índice.** La métrica del aporte cuenta lo que el
+  índice tiene, y el índice [confía en el RPC](operations.md#lo-que-esto-no-hace): si el RPC omitiera
+  un pago, `complete` seguiría en `true`. Lo que lo detecta es el job `metric`, que recalcula el
+  número desde la cadena con un script que no es el relayer.
 - **Relacionar las peticiones de un mismo día.** El seudónimo de una IP es estable durante el día
   UTC: quien lea los logs sabe que dos peticiones vinieron de la misma red, aunque no de cuál. Y
   mientras la sal existe, quien tenga la base puede [deshacer el seudónimo](data-inventory.md#lo-que-esto-no-es).

@@ -158,8 +158,8 @@ describe("[TM-EVT-03] lo que no tiene exactamente la forma esperada no se decodi
     rejects(PAYMENT, { topic: ["no es base64 !!", PAYMENT_TOPICS[1]!], value: PAYMENT_VALUE }, /el XDR del evento no se puede leer/);
   });
 
-  it("una versión para la que no hay decodificador (los de v2 entran en la 0.5.0)", () => {
-    rejects({ kind: "payment", schemaVersion: 2 } as never, { topic: PAYMENT_TOPICS, value: PAYMENT_VALUE }, /no hay decodificador para payment versión 2/);
+  it("una versión para la que no hay decodificador (los de v2 están en test/events/vectors.test.ts)", () => {
+    rejects({ kind: "payment", schemaVersion: 3 } as never, { topic: PAYMENT_TOPICS, value: PAYMENT_VALUE }, /no hay decodificador para payment versión 3/);
     // `constructor` y compañía no son tipos de evento, aunque existan en cualquier objeto.
     rejects({ kind: "constructor", schemaVersion: 1 } as never, { topic: PAYMENT_TOPICS, value: PAYMENT_VALUE }, /no hay decodificador/);
   });
@@ -177,7 +177,7 @@ describe("las fuentes salen del archivo de despliegue", () => {
     for (const spec of eventSourcesFor({ pool: POOL, treasury: TREASURY })) {
       expect(canDecode(spec.kind, spec.schemaVersion)).toBe(true);
     }
-    for (const kind of EVENT_KINDS) expect(canDecode(kind, 2)).toBe(false);
+    for (const kind of EVENT_KINDS) expect(canDecode(kind, 3)).toBe(false);
     expect(canDecode("toString" as never, 1)).toBe(false);
   });
 });

@@ -13,7 +13,7 @@
  * arrancar) → servicio Stellar → app HTTP (si quedó un sobre firmado sin
  * resultado, se le pregunta a la red antes de firmar nada más) → listen →
  * índice de eventos (lee del RPC cada pocos segundos; no firma y no pasa por
- * la cola; con un despliegue de esquema 2 no tiene fuentes). Apagado ordenado en
+ * la cola; las fuentes, de v1 o de v2, salen del archivo de despliegue). Apagado ordenado en
  * SIGTERM/SIGINT: deja de
  * aceptar conexiones, drena la cola de transacciones y sale con 0. Las DOS
  * fases (cerrar el servidor HTTP + drenar la cola) comparten un único tope
@@ -210,9 +210,10 @@ async function main(): Promise<void> {
 
   /* Índice de eventos. Arranca cuando el relayer ya atiende: si el RPC tarda o
    * no contesta, eso no retrasa nada. Solo lee, así que no pasa por la cola.
-   * Con un despliegue de esquema 2 no hay fuentes (src/events/sources.ts): no
-   * se programa nada, se dice una vez y `GET /v1/events` responde como un
-   * índice vacío. */
+   * Las fuentes salen del archivo de despliegue (src/events/sources.ts): las de
+   * v1 con el esquema 1, las de v2 con el 2. Si no hubiera ninguna, no se
+   * programa nada, se dice una vez y `GET /v1/events` responde como un índice
+   * vacío. */
   const eventSources = configuredEventSources(config);
   const eventIndex =
     config.eventIndex.enabled && eventSources.length > 0

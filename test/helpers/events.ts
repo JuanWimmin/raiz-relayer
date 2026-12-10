@@ -57,7 +57,8 @@ export interface EventAt {
   index?: number;
 }
 
-function envelope(at: EventAt, contractId: string, topic: string[], value: string): RawEvent {
+/** Un evento como lo entrega `getEvents`, en esa posición de la cadena, con sus temas y sus datos en XDR base64. */
+export function envelope(at: EventAt, contractId: string, topic: string[], value: string): RawEvent {
   const id = eventId(at.ledger, at.tx ?? 0, at.index ?? 0);
   return {
     type: "contract",

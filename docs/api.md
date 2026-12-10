@@ -11,6 +11,7 @@ código Kotlin.
 | [`GET /v1/live`](#get-v1live-público-sin-red) | ninguna | Dice que el proceso está vivo. No toca la red |
 | [`GET /v1/health`](#get-v1health-público-cache-10-s) | ninguna | Estado del relayer y de su cuenta en la red |
 | [`GET /v1/events`](#get-v1events-público-sin-red) | ninguna | Los pagos y las ejecuciones indexados, con los tramos en los que puede faltar algo |
+| [`GET /v1/metrics/contribution`](#get-v1metricscontribution-público-sin-red) | ninguna | La métrica del aporte en un tramo de ledgers: los pagos, los que llevaban el aporte encendido y la proporción. Solo con un despliegue v2 |
 | [`POST /v1/register-merchant`](#post-v1register-merchant--poolregister_merchantmerchantdata) | ninguna | Registra un comercio en un barrio |
 | [`POST /v1/invites/redeem`](#post-v1invitesredeem--governancemint_residentbarrio_admin-resident-territorio) | el código de invitación | Emite la credencial de residente |
 | [`POST /v1/mint-resident`](#post-v1mint-resident-retirado-en-la-040) | — | Retirado: responde siempre `403 INVITE_REQUIRED` |
@@ -18,8 +19,11 @@ código Kotlin.
 | [`POST /v1/vault/deposit` y `POST /v1/vault/redeem`](#post-v1vaultdeposit-y-post-v1vaultredeem-extensión-fuera-del-sow) | ninguna | Mueven el fondo ocioso de un barrio entre líquido y Blend |
 | [`POST /v1/operator/invites`, `GET /v1/operator/invites` y `POST /v1/operator/invites/revoke`](#rutas-del-operador-firmadas) | firma del operador | Emiten, consultan y revocan invitaciones |
 
-**Sin CORS en la 0.4.0.** No se emiten cabeceras `Access-Control-*`: una página de otro origen no
-puede leer esta API desde el navegador.
+**CORS solo en tres lecturas, y solo con un despliegue v2.** `GET /v1/events`,
+`GET /v1/metrics/contribution` y `GET /v1/health` llevan `Access-Control-Allow-Origin: *`: una
+página de otro origen, como el panel de la métrica, puede leerlas desde el navegador. Ninguna otra
+ruta lleva cabeceras `Access-Control-*` ([CORS](#cors-de-las-lecturas-públicas)). Con un archivo
+de despliegue v1, como en la 0.4.0, ninguna.
 
 ## Endpoints
 
@@ -157,7 +161,7 @@ Es lo que sondean el `[[http_service.checks]]` de `fly.toml` y el `HEALTHCHECK` 
       "asset": { "contract": "C…", "code": "USDC", "issuer": "G…" }, "blendPool": "C…",
       "faucet": { "enabled": true, "amountStroops": "200000000", "signerAssetStroops": "…", "remainingToday": 50 },
       "invites": { …, "audience": "testnet:<cuenta del operador>", … },
-      "events": { "enabled": true, "throughLedger": null, "gaps": 0 }, … }
+      "events": { "enabled": true, "throughLedger": 6155229, "gaps": 0 }, … }
 
 503 { "ok": false, "error": { "code": "RPC_UNREACHABLE", "message": "…", "retryable": true,
                               "details": { "stage": "networkInfo", "reason": "network" } } }
@@ -268,7 +272,7 @@ ninguno: solo se añaden. Con el 2, lo que difiere se dice en la tabla.
 | `signer`, `signerAuthorized` | Se refieren a `signerAccount`. Con el esquema 1 es la misma cuenta de antes |
 | `contracts` | Con el esquema 1, igual que antes. Con el 2, los cinco, sin `usdc_sac`: el contrato del activo va en `asset` |
 | `invites.audience` | La red y `signerAccount`. Con el esquema 1, el mismo valor de antes |
-| `events.throughLedger` | Con el esquema 2, siempre `null`: el índice no tiene fuentes |
+| `events.throughLedger`, `events.gaps` | Con el esquema 2 cuentan las cuatro fuentes de v2, también las de credenciales, que `GET /v1/events` no sirve |
 
 Fuera del health cambian tres detalles de error: en `FAUCET_EMPTY`, `details.adminUsdcStroops`
 pasa a llamarse `details.signerAssetStroops`; en el `INTERNAL` de una cuenta firmante que no existe,
@@ -290,6 +294,12 @@ aquí salen decodificados, y siguen disponibles cuando el RPC, que conserva unos
 los tiene. Responde desde la base, sin ir a la red, así que contesta también cuando Stellar no lo
 hace.
 
+Con un archivo de despliegue v1 son los eventos `payment` y `execution` de sus contratos; con uno
+v2, los `payment_v2` y `execution_v2` de los contratos v2. Salen con el mismo `kind` y cada evento
+dice en `schemaVersion` la versión de su formato, que es lo que decide su `payload` (la tabla de
+abajo). Las credenciales de residente que el índice también lee con un despliegue v2
+[no salen por aquí](#las-credenciales-no-se-sirven).
+
 ```jsonc
 GET /v1/events?kind=payment&territoryId=ce4712…0001&limit=100
 
@@ -304,11 +314,18 @@ GET /v1/events?kind=payment&territoryId=ce4712…0001&limit=100
       "sources": [ { "kind": "payment", "contractId": "CD775D33…", "schemaVersion": 1, "active": true,
                      "startLedger": 5380000, "lastLedger": 6155229, "updatedAt": 1796799796 } ],
       "gaps": [], "gapCount": 0 }
+
+// Con un despliegue v2, un pago con el aporte encendido
+        { "id": "00264359…-0000000001", "kind": "payment", "schemaVersion": 2, "contractId": "CCLFMQ4G…",
+          "ledger": 6155100, "closedAt": 1796799150, "txHash": "9f1c07d2…3a07", "eventIndex": 1,
+          "territoryId": "32371b84…71c8",
+          "payload": { "merchant": "GBO6REG6…", "asset": "CAQCFVLO…", "price": "42000000",
+                       "contribution": "840000", "contribute": true } }
 ```
 
 | Parámetro | Valores | Qué hace |
 |---|---|---|
-| `kind` | `payment` o `execution` | Solo ese tipo. `sources`, `gaps`, `throughLedger` y `complete` pasan a hablar solo de sus fuentes |
+| `kind` | `payment` o `execution` | Solo ese tipo. `sources`, `gaps`, `throughLedger` y `complete` pasan a hablar solo de sus fuentes. Otro valor, también `credential_issued` o `credential_revoked`, es un `400` |
 | `territoryId` | 64 caracteres hex | Solo los eventos de ese territorio (en v1, el barrio) |
 | `after` | el `id` de un evento | Solo los posteriores a ese, en el orden de la cadena |
 | `limit` | de 1 a 200 (por defecto, 100) | Cuántos eventos como mucho |
@@ -319,16 +336,26 @@ Los cuatro son opcionales. Un parámetro que no esté en la tabla, o con otro fo
 **De cada evento:** `id` es el que le da el RPC —19 dígitos con el ledger, la transacción y la
 operación, un guion y 10 dígitos con el número del evento— y ordena los eventos como la cadena.
 `closedAt` es el cierre de su ledger, en segundos Unix, y `eventIndex`, su posición entre los
-eventos de su transacción. `payload` depende del tipo:
+eventos de su transacción. `payload` depende del tipo y de la versión de su formato
+(`schemaVersion`):
 
-| `kind` | `payload` |
-|---|---|
-| `payment` | `merchant` (el comercio que cobró), `amount` y `tip` |
-| `execution` | `proposalId`, `amount` y `recipient` (quien recibió los fondos) |
+| `kind` | `schemaVersion` | `payload` |
+|---|---|---|
+| `payment` | 1 | `merchant` (el comercio que cobró), `amount` y `tip` |
+| `payment` | 2 | `merchant` (el comercio que cobró), `asset` (el contrato del activo), `price` (lo que recibió el comercio), `contribution` (el aporte al fondo del territorio) y `contribute` (si el interruptor del aporte estaba encendido) |
+| `execution` | 1 y 2 | `proposalId`, `amount` y `recipient` (quien recibió los fondos) |
 
-Los montos van en stroops y, como todos los enteros de 64 bits o más, en un string decimal: igual
-que en el resto de la API. **La dirección de quien pagó no está**: el evento de la cadena la trae y
-el relayer no la guarda ni la sirve ([qué guarda](operations.md#qué-guarda)).
+Los montos van en stroops y, como todos los enteros de 64 bits o más (`proposalId` también), en un
+string decimal: igual que en el resto de la API. `contribute` es un booleano de JSON, `true` o
+`false`. Con el interruptor encendido el aporte puede ser `"0"`: se redondea hacia abajo, y con un
+aporte del 2 % un precio de menos de 50 stroops da 0. Quien pagó desembolsó `price` más
+`contribution`. Un cliente que no conozca una `schemaVersion` no debe leer su `payload` como el de
+otra.
+
+**La dirección de quien pagó no está**, en ninguna de las dos versiones: el evento de v1 la trae y el
+relayer no la guarda ni la sirve ([qué guarda](operations.md#qué-guarda)); el de v2 ya no la lleva.
+Aparte del contrato que lo emite (`contractId`), ningún evento lleva una dirección que no esté en
+sus temas o en sus datos en la cadena.
 
 **Para leerlo todo y seguir al día:** pedir sin `after`; mientras `nextAfter` no sea `null`, repetir
 con `after=<nextAfter>`; y más tarde, para ver lo nuevo, repetir con `after` igual al `id` del
@@ -339,11 +366,9 @@ las mismas**, no se pierde ni se repite ninguno: nunca aparece más tarde un eve
 a uno ya servido. `throughLedger` es `null` —y `events` viene vacío— mientras alguna fuente no haya
 leído nada.
 
-**Con un archivo de despliegue de esquema 2 no hay fuentes:** los eventos de los contratos v2 todavía
-no se leen, y los decodificadores de v1 no se les aplican. La respuesta es la de un índice vacío:
-`events: []`, `nextAfter: null`, `throughLedger: null` y `complete: false`. En `sources` y `gaps`
-sale solo lo que quede en la base de un despliegue v1 anterior (sus fuentes, como inactivas), y sus
-eventos no se sirven.
+**De un despliegue a otro.** Las fuentes activas son las del archivo de despliegue: con el esquema 2,
+las de los contratos v2. Si la base trae fuentes de un despliegue v1 anterior, salen en `sources`
+como inactivas y sus eventos se siguen sirviendo, con `schemaVersion: 1`, junto a los de v2.
 
 **Si cambian las fuentes activas, eso deja de valer.** Pasa cuando el relayer arranca con otro
 archivo de despliegue (otros contratos), y también cuando vuelve a uno anterior. La fuente que
@@ -371,11 +396,117 @@ falte nada. Si falta, `complete` es `false` y `gaps` trae los tramos, con su mot
 [Huecos](operations.md#huecos). `gaps` trae como mucho 100, del ledger más antiguo al más reciente, y `gapCount`
 es el total. `active: false` en una fuente dice que es de un despliegue anterior: lo que tiene se
 sigue sirviendo, y ya no se lee. **Quien use estos datos para dar una cifra debe mirar `complete` y
-`sources` antes de presentarla como un total.**
+`sources` antes de presentarla como un total.** Para la proporción de pagos con el aporte encendido
+está [`GET /v1/metrics/contribution`](#get-v1metricscontribution-público-sin-red), que ya hace esas
+comprobaciones.
+
+#### Las credenciales no se sirven
+
+Con un despliegue v2 el índice lee también las credenciales de residente que emite y revoca
+Governance (`credential_issued` y `credential_revoked`), para cruzarlas con los canjes
+(`audit reconcile`). **`GET /v1/events` no las sirve**: ni sus eventos, ni sus fuentes en `sources`,
+ni sus huecos en `gaps`, y `?kind=` no las acepta. Cada una dice qué dirección es residente de qué
+territorio. Están en la cadena, pero servirlas aquí, ya decodificadas, juntas y legibles desde
+cualquier web, abarataría hacer el censo de residentes de un territorio. `throughLedger` y `complete`
+de esta ruta hablan solo de las fuentes de pagos y ejecuciones; el `events.throughLedger` de
+[`/v1/health`](#get-v1health-público-cache-10-s), de todas.
 
 Público, como `/v1/health`, y solo bajo el limitador por IP y minuto. Sin caché: cada llamada lee
-la base. **Sin CORS en la 0.4.0**: una página de otro origen todavía no puede leerlo desde el
-navegador.
+la base. Con un despliegue v2 lleva [CORS](#cors-de-las-lecturas-públicas); con uno v1, como en la
+0.4.0, no.
+
+### `GET /v1/metrics/contribution` (público, sin red)
+
+La métrica del aporte (definición 9.5 del plan del SOW 2): de los pagos al Pool en un tramo de
+ledgers, cuántos se hicieron con el interruptor del aporte encendido. La lee el panel de la métrica
+de la landing, y el job `metric` la compara con lo que calcula `tools/metric` desde la cadena. Solo
+existe con un archivo de despliegue v2: con uno v1 responde `404 NOT_FOUND`, como una ruta que no
+existe (los contratos v1 no emiten `payment_v2`).
+
+```jsonc
+GET /v1/metrics/contribution?fromLedger=6034000&toLedger=6155229
+
+200 { "ok": true,
+      "contractId": "CCLFMQ4G…",
+      "fromLedger": 6034000, "toLedger": 6155229,
+      "total": 25, "contributeOn": 20, "ratio": 0.8, "noData": false,
+      "complete": true, "incompleteReasons": [],
+      "source": { "startLedger": 6030000, "lastLedger": 6155300, "updatedAt": 1796799796 },
+      "gaps": [], "gapCount": 0 }
+
+// La fuente todavía no ha leído el tramo entero, y un hueco lo toca
+200 { "ok": true, "contractId": "CCLFMQ4G…", "fromLedger": 6034000, "toLedger": 6160000,
+      "total": 25, "contributeOn": 20, "ratio": 0.8, "noData": false,
+      "complete": false, "incompleteReasons": ["not_read_through", "gaps"],
+      "source": { "startLedger": 6030000, "lastLedger": 6155300, "updatedAt": 1796799796 },
+      "gaps": [ { "fromLedger": 6100412, "toLedger": 6100412, "reason": "undecodable", "detectedAt": 1796501000 } ],
+      "gapCount": 1 }
+```
+
+**La definición.** Se toman los eventos `payment_v2` del Pool del archivo de despliegue
+(`contractId`) con ledger entre `fromLedger` y `toLedger`, los dos incluidos, y cada pago cuenta una
+vez por hash de transacción e índice de evento: el mismo evento leído dos veces cuenta una. Solo
+están los pagos que se aplicaron: una transacción que falla no deja eventos en el ledger.
+
+| Campo | Qué es |
+|---|---|
+| `contractId` | El Pool del archivo de despliegue: el único cuyos pagos cuentan |
+| `fromLedger`, `toLedger` | El tramo pedido, los dos incluidos |
+| `total` | Los pagos del tramo |
+| `contributeOn` | De ellos, los que llevan `contribute: true`, también con `contribution` `"0"` |
+| `ratio` | `contributeOn / total`, un número de JSON entre 0 y 1; `null` si `total` es 0 |
+| `noData` | `true` si `total` es 0: no hay proporción ("sin datos") |
+| `complete` | `true` solo si la fuente cubre el tramo entero sin huecos; si no, `incompleteReasons` dice por qué |
+| `incompleteReasons` | Las causas, en este orden; vacía si `complete` es `true` |
+| `source` | La fuente de los pagos del Pool: desde qué ledger responde (`startLedger`), hasta cuál lleva leído entero (`lastLedger`, `null` si todavía nada) y cuándo avanzó por última vez (`updatedAt`, segundos Unix, o `null`). `null` si no existe |
+| `gaps`, `gapCount` | Los huecos de esa fuente que tocan el tramo, como en `GET /v1/events` (como mucho 100, del más antiguo al más reciente), y cuántos son en total |
+
+| `incompleteReasons` | Qué pasa | Qué hacer |
+|---|---|---|
+| `no_source` | El índice todavía no tiene la fuente de los pagos de v2 de este Pool (va sola: los conteos son 0 y `source` es `null`) | Esperar a la primera pasada del índice; si no aparece, mirar `events.enabled` de `/v1/health` |
+| `starts_after_from` | La fuente empezó después de `fromLedger`: de antes no tiene nada | Pedir desde `source.startLedger`, o arrancar el índice antes ([desde dónde empieza](operations.md#desde-dónde-empieza)) |
+| `not_read_through` | La fuente todavía no ha leído hasta `toLedger` | Volver a pedir cuando `source.lastLedger` llegue a `toLedger` |
+| `gaps` | Un hueco de la fuente toca el tramo | Ver [qué hacer con un hueco](operations.md#runbook-una-fuente-con-huecos) |
+
+Con `complete: false` los conteos son lo que el índice tiene, no el total: **no se presentan como la
+métrica**. Con `complete: true` el tramo ya está leído y no cambia: repetir la consulta da los mismos
+números.
+
+**Parámetros.** Los dos son obligatorios: números de ledger en decimal, enteros de 0 a 2147483647,
+sin signo ni ceros a la izquierda. `fromLedger` no puede ser mayor que `toLedger`, y el tramo tiene
+como mucho **1 000 000 ledgers** contando los dos extremos (unos 58 días, con un ledger cada ~5 s;
+una semana son unos 121 000). Para más, se piden varios tramos. Un parámetro de más, repetido o con
+otro formato es un `400 VALIDATION_ERROR`.
+
+Público y sin red, como `GET /v1/events`: cuenta lo que el índice ya tiene, sin caché, y solo lo
+acota el limitador por IP y minuto. Lleva [CORS](#cors-de-las-lecturas-públicas).
+
+**Para el job `metric`:** comparar `total` y `contributeOn` con los de `tools/metric` sobre el mismo
+tramo, y fallar si difieren o si `complete` no es `true`. `ratio` sale de esos dos conteos; para
+comparar, mejor los conteos.
+
+### CORS de las lecturas públicas
+
+Solo con un archivo de despliegue v2, y solo en `GET /v1/events`, `GET /v1/metrics/contribution` y
+`GET /v1/health`. Son lecturas públicas, sin credenciales, de datos que ya están en la cadena o que
+el relayer publica para cualquiera; el panel de la métrica las lee desde el navegador.
+
+| Petición | Respuesta |
+|---|---|
+| `GET` | La de siempre, con `Access-Control-Allow-Origin: *`. También en los errores: un `400`, el `429` del limitador, el `503` de `/v1/health` |
+| `HEAD` | La misma que el `GET`, sin cuerpo |
+| `OPTIONS` (el preflight) | `204`, sin cuerpo, con `Access-Control-Allow-Origin: *` y `Access-Control-Allow-Methods: GET, HEAD` |
+
+Nada más: ni `Access-Control-Allow-Headers` (un `GET` sin cabeceras propias no necesita
+preflight), ni `Access-Control-Max-Age`, ni **nunca** `Access-Control-Allow-Credentials`. Con `*`
+el navegador no manda cookies ni credenciales, y esta API no las usa.
+
+Las demás rutas no llevan ninguna cabecera `Access-Control-*`: ni `GET /v1/live`, ni las que
+escriben, ni las del operador, ni un `404`. A un `OPTIONS` o un `HEAD` responden `404 NOT_FOUND`. Una
+página de otro origen no puede leer su respuesta, y su `POST` con JSON no sale del navegador sin un
+preflight que no se contesta. Los `HEAD` y los `OPTIONS` cuentan en el limitador por IP como
+cualquier petición. Con un archivo de despliegue v1, como en la 0.4.0, ninguna ruta lleva CORS ni
+responde a `HEAD` ni a `OPTIONS`.
 
 ### `POST /v1/register-merchant` → `Pool.register_merchant(MerchantData)`
 

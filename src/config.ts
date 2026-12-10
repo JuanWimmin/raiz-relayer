@@ -58,7 +58,7 @@ const NETWORK_PASSPHRASES = {
 /** Margen entre el peor caso del submit (deadline + una llamada RPC colgada) y el timeout duro de la cola. */
 const JOB_TIMEOUT_MARGIN_MS = 5_000;
 /** El número de ledger más alto que cabe en un cursor del RPC (31 bits). */
-const MAX_LEDGER = 2_147_483_647;
+export const MAX_LEDGER = 2_147_483_647;
 
 /** Aviso de arranque cuando RELAYER_APP_KEY sigue en el entorno (la variable se ignora; texto fijo, nunca su valor). */
 export const APP_KEY_UNUSED_WARNING =

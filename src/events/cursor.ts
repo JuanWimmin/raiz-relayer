@@ -54,3 +54,16 @@ export function isEventId(id: string): boolean {
 export function eventIndexOf(id: string): number {
   return Number(id.slice(-10));
 }
+
+/**
+ * El menor y el mayor id posibles de un evento de los ledgers `fromLedger` a
+ * `toLedger`, los dos incluidos: todo id de un evento de esos ledgers queda
+ * entre los dos (comparados como texto, que es compararlos por la cadena).
+ */
+export function eventIdRange(fromLedger: number, toLedger: number): { first: string; last: string } {
+  const packed = (n: bigint): string => n.toString().padStart(19, "0");
+  return {
+    first: `${packed(BigInt(fromLedger) << 32n)}-${"0".repeat(10)}`,
+    last: `${packed((BigInt(toLedger) << 32n) | LOW_BITS)}-${"9".repeat(10)}`,
+  };
+}

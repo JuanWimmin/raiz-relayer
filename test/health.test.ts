@@ -121,7 +121,7 @@ describe("GET /v1/health, con cada esquema del archivo de despliegue", () => {
       jobs: { inFlight: 0, needsReview: 0 },
       invites: { enabled: false, audience: `testnet:${v2.json.operator}`, rejected: { malformed: 0, unknown: 0 } },
       audit: { count: 0, head: null },
-      // Sin fuentes (los eventos de v2 no se leen todavía): nada leído, ningún hueco.
+      // Las fuentes de v2 todavía no han leído nada: sin horizonte y sin huecos.
       events: { enabled: true, throughLedger: null, gaps: 0 },
       version: testConfig(env).version,
       uptimeSeconds: expect.any(Number),

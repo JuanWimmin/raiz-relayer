@@ -24,11 +24,16 @@
  *
  * Los eventos y los huecos no se purgan nunca. Aquí no entra la dirección de
  * quien pagó: el decodificador no la devuelve (src/events/decode.ts).
+ *
+ * Las consultas por tipo aceptan un tipo o una lista: `GET /v1/events` pide
+ * solo los tipos que sirve (src/events/sources.ts), y las credenciales, que
+ * también están aquí, no salen por ella.
  */
 import type { Db, Statement } from "../db/open.js";
 import { transaction } from "../db/tx.js";
 import { canonicalJson } from "../idempotency.js";
-import { eventIndexOf } from "./cursor.js";
+import { eventIdRange, eventIndexOf } from "./cursor.js";
+import type { EventPayload } from "./decode.js";
 import type { EventSourceSpec } from "./sources.js";
 
 export type EventGapReason = "retention" | "undecodable";
@@ -51,6 +56,11 @@ export type EventIndexErrorCode =
   | "EVENT_MALFORMED"
   /** El RPC no dijo qué rango de ledgers conserva (`getHealth`) o cuál es su último ledger (`getEvents`). */
   | "RANGE_UNKNOWN"
+  /**
+   * La fuente de ese contrato y ese tipo ya está en la base con otra versión del
+   * formato: lo guardado no se leyó con el decodificador que toca ahora.
+   */
+  | "SOURCE_MISMATCH"
   /** La fuente no existe. Es un error de programación. */
   | "SOURCE_UNKNOWN";
 
@@ -87,7 +97,7 @@ export interface NewEvent {
   closedAt: number;
   txHash: string;
   territoryId: string | null;
-  payload: Record<string, string>;
+  payload: EventPayload;
 }
 
 export interface NewGap {
@@ -126,7 +136,7 @@ export interface StoredEvent {
   txHash: string;
   eventIndex: number;
   territoryId: string | null;
-  payload: Record<string, string>;
+  payload: EventPayload;
 }
 
 export interface EventGap {
@@ -138,8 +148,19 @@ export interface EventGap {
   reason: EventGapReason;
 }
 
+/** Un tipo de evento, o una lista de tipos (una lista vacía no casa con nada). Sin él, todos. */
+export type KindFilter = string | readonly string[] | undefined;
+
+/** Lo que cuenta la métrica del aporte en un tramo (src/events/metric.ts). */
+export interface ContributionCounts {
+  /** Pagos, cada uno una vez por transacción y posición. */
+  total: number;
+  /** De esos, los que llevan `contribute: true`. */
+  contributeOn: number;
+}
+
 export interface EventQuery {
-  kind?: string | undefined;
+  kind?: KindFilter;
   territoryId?: string | undefined;
   /** Solo eventos posteriores a este id. */
   after?: string | undefined;
@@ -229,13 +250,35 @@ function toEvent(row: EventRow): StoredEvent {
     txHash: row.tx_hash,
     eventIndex: row.event_index,
     territoryId: row.territory_id,
-    payload: JSON.parse(row.payload) as Record<string, string>,
+    payload: JSON.parse(row.payload) as EventPayload,
   };
+}
+
+function toGap(row: GapRow): EventGap {
+  return {
+    kind: row.kind,
+    contractId: row.contract_id,
+    fromLedger: row.from_ledger,
+    toLedger: row.to_ledger,
+    detectedAt: row.detected_at,
+    reason: row.reason,
+  };
+}
+
+/** El filtro de tipo como lo lee el SQL: `null` (todos) o la lista en JSON, que se recorre con `json_each`. */
+function kindsParam(kind: KindFilter): string | null {
+  if (kind === undefined) return null;
+  return JSON.stringify(typeof kind === "string" ? [kind] : kind);
 }
 
 const SELECT_EVENT =
   "SELECT e.id, e.source_id, e.ledger, e.closed_at, e.tx_hash, e.event_index, e.territory_id, e.payload, " +
   "s.kind, s.schema_version, s.contract_id FROM events e JOIN event_sources s ON s.id = e.source_id ";
+const SELECT_GAP =
+  "SELECT s.kind, s.contract_id, g.from_ledger, g.to_ledger, g.detected_at, g.reason " +
+  "FROM event_gaps g JOIN event_sources s ON s.id = g.source_id ";
+/** `?1`: el filtro de tipo de `kindsParam`. Un parámetro NULL no filtra. */
+const KIND_IN = "(?1 IS NULL OR s.kind IN (SELECT value FROM json_each(?1)))";
 
 export class EventStore {
   private readonly db: Db;
@@ -253,6 +296,9 @@ export class EventStore {
   private readonly qInsertGap: Statement;
   private readonly qGaps: Statement<GapRow>;
   private readonly qGapCount: Statement<{ n: number }>;
+  private readonly qContribution: Statement<{ total: number; contribute_on: number }>;
+  private readonly qGapsTouching: Statement<GapRow>;
+  private readonly qGapCountTouching: Statement<{ n: number }>;
 
   constructor(db: Db, opts: { now?: (() => number) | undefined } = {}) {
     this.db = db;
@@ -261,7 +307,7 @@ export class EventStore {
     this.qSource = db.prepare<SourceRow>("SELECT * FROM event_sources WHERE contract_id = ? AND kind = ?");
     this.qSourceById = db.prepare<SourceRow>("SELECT * FROM event_sources WHERE id = ?");
     // Filtros opcionales sin armar SQL: un parámetro NULL no filtra.
-    this.qSources = db.prepare<SourceRow>("SELECT * FROM event_sources WHERE (?1 IS NULL OR kind = ?1) ORDER BY id");
+    this.qSources = db.prepare<SourceRow>(`SELECT * FROM event_sources s WHERE ${KIND_IN} ORDER BY s.id`);
     this.qCreateSource = db.prepare("INSERT INTO event_sources (contract_id, kind, schema_version, start_ledger) VALUES (?, ?, ?, ?)");
     // `cursor IS ?2`: también casa cuando los dos son NULL (la primera página).
     this.qAdvance = db.prepare(
@@ -277,21 +323,32 @@ export class EventStore {
     this.qEventById = db.prepare<EventRow>(`${SELECT_EVENT}WHERE e.id = ?`);
     this.qEventIdAt = db.prepare<{ id: string }>("SELECT id FROM events WHERE tx_hash = ? AND event_index = ? AND source_id = ?");
     this.qList = db.prepare<EventRow>(
-      `${SELECT_EVENT}WHERE (?1 IS NULL OR s.kind = ?1) AND (?2 IS NULL OR e.territory_id = ?2) ` +
+      `${SELECT_EVENT}WHERE ${KIND_IN} AND (?2 IS NULL OR e.territory_id = ?2) ` +
         "AND (?3 IS NULL OR e.id > ?3) AND e.ledger <= ?4 ORDER BY e.id LIMIT ?5",
     );
     this.qInsertGap = db.prepare(
       "INSERT INTO event_gaps (source_id, from_ledger, to_ledger, detected_at, reason) VALUES (?, ?, ?, ?, ?) " +
         "ON CONFLICT (source_id, from_ledger, to_ledger, reason) DO NOTHING",
     );
-    this.qGaps = db.prepare<GapRow>(
-      "SELECT s.kind, s.contract_id, g.from_ledger, g.to_ledger, g.detected_at, g.reason " +
-        "FROM event_gaps g JOIN event_sources s ON s.id = g.source_id " +
-        "WHERE (?1 IS NULL OR s.kind = ?1) ORDER BY g.from_ledger, g.id LIMIT ?2",
-    );
+    this.qGaps = db.prepare<GapRow>(`${SELECT_GAP}WHERE ${KIND_IN} ORDER BY g.from_ledger, g.id LIMIT ?2`);
     this.qGapCount = db.prepare<{ n: number }>(
-      "SELECT count(*) AS n FROM event_gaps g JOIN event_sources s ON s.id = g.source_id WHERE (?1 IS NULL OR s.kind = ?1)",
+      `SELECT count(*) AS n FROM event_gaps g JOIN event_sources s ON s.id = g.source_id WHERE ${KIND_IN}`,
     );
+    /* La métrica del aporte. Los eventos de un tramo de ledgers se buscan por id (`?2`-`?3`, de
+     * `eventIdRange`): el id empieza por el ledger, y así se recorre solo el tramo del índice
+     * (source_id, id). Cada pago cuenta una vez por transacción y posición, que es como lo define el
+     * plan (9.5): la tabla no admite dos filas de una fuente con las mismas (su UNIQUE), y aun así la
+     * consulta agrupa por ellas. `contribute` es el booleano del payload de v2: un pago de v1 no lo
+     * lleva y no cuenta como encendido. */
+    this.qContribution = db.prepare<{ total: number; contribute_on: number }>(
+      "SELECT count(*) AS total, coalesce(sum(contribute), 0) AS contribute_on FROM (" +
+        "SELECT max(json_type(payload, '$.contribute') = 'true') AS contribute FROM events " +
+        "WHERE source_id = ?1 AND id BETWEEN ?2 AND ?3 AND ledger BETWEEN ?4 AND ?5 GROUP BY tx_hash, event_index)",
+    );
+    // Un hueco toca el tramo [?2, ?3] si empieza antes de que el tramo acabe y acaba después de que empiece.
+    const touching = "WHERE g.source_id = ?1 AND g.from_ledger <= ?3 AND g.to_ledger >= ?2";
+    this.qGapsTouching = db.prepare<GapRow>(`${SELECT_GAP}${touching} ORDER BY g.from_ledger, g.id LIMIT ?4`);
+    this.qGapCountTouching = db.prepare<{ n: number }>(`SELECT count(*) AS n FROM event_gaps g ${touching}`);
   }
 
   /** La fuente de ese contrato y ese tipo, si ya existe. */
@@ -300,9 +357,9 @@ export class EventStore {
     return row === undefined ? undefined : toSource(row);
   }
 
-  /** Todas las fuentes, o las de un tipo. */
-  sources(kind?: string): EventSource[] {
-    return this.qSources.all([kind ?? null]).map(toSource);
+  /** Todas las fuentes, o las de un tipo o una lista de tipos. */
+  sources(kind?: KindFilter): EventSource[] {
+    return this.qSources.all([kindsParam(kind)]).map(toSource);
   }
 
   /**
@@ -412,24 +469,37 @@ export class EventStore {
   /** Eventos en el orden de la cadena. */
   list(query: EventQuery): StoredEvent[] {
     return this.qList
-      .all([query.kind ?? null, query.territoryId ?? null, query.after ?? null, query.throughLedger, query.limit])
+      .all([kindsParam(query.kind), query.territoryId ?? null, query.after ?? null, query.throughLedger, query.limit])
       .map(toEvent);
   }
 
   /** Los primeros `limit` huecos, del ledger más antiguo al más reciente. */
-  gaps(kind?: string, limit: number = EVENT_GAPS_MAX): EventGap[] {
-    return this.qGaps.all([kind ?? null, limit]).map((row) => ({
-      kind: row.kind,
-      contractId: row.contract_id,
-      fromLedger: row.from_ledger,
-      toLedger: row.to_ledger,
-      detectedAt: row.detected_at,
-      reason: row.reason,
-    }));
+  gaps(kind?: KindFilter, limit: number = EVENT_GAPS_MAX): EventGap[] {
+    return this.qGaps.all([kindsParam(kind), limit]).map(toGap);
   }
 
   /** Cuántos huecos hay en total. */
-  gapCount(kind?: string): number {
-    return (this.qGapCount.get([kind ?? null]) as { n: number }).n;
+  gapCount(kind?: KindFilter): number {
+    return (this.qGapCount.get([kindsParam(kind)]) as { n: number }).n;
+  }
+
+  /**
+   * Los pagos de una fuente entre dos ledgers (los dos incluidos), cada uno una
+   * vez, y cuántos de ellos con el interruptor del aporte encendido.
+   */
+  contributionCounts(sourceId: number, fromLedger: number, toLedger: number): ContributionCounts {
+    const { first, last } = eventIdRange(fromLedger, toLedger);
+    const row = this.qContribution.get([sourceId, first, last, fromLedger, toLedger]) as { total: number; contribute_on: number };
+    return { total: row.total, contributeOn: row.contribute_on };
+  }
+
+  /** Los primeros `limit` huecos de una fuente que tocan el tramo entre dos ledgers (los dos incluidos). */
+  gapsTouching(sourceId: number, fromLedger: number, toLedger: number, limit: number = EVENT_GAPS_MAX): EventGap[] {
+    return this.qGapsTouching.all([sourceId, fromLedger, toLedger, limit]).map(toGap);
+  }
+
+  /** Cuántos huecos de una fuente tocan ese tramo. */
+  gapCountTouching(sourceId: number, fromLedger: number, toLedger: number): number {
+    return (this.qGapCountTouching.get([sourceId, fromLedger, toLedger]) as { n: number }).n;
   }
 }

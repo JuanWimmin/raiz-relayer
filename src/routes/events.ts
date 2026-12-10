@@ -4,7 +4,14 @@
  *   GET /v1/events ?kind= &territoryId= &after= &limit=
  *
  * Público, como `/v1/health`: son datos que ya están en la cadena. Solo lo acota
- * el limitador por IP. Sin CORS en la 0.4.0.
+ * el limitador por IP. Con un despliegue de esquema 2 lleva CORS (src/cors.ts);
+ * con el 1, como en la 0.4.0, no.
+ *
+ * Sirve los pagos y las ejecuciones (`payment`, `execution`), de v1 y de v2: cada
+ * evento lleva la versión de su formato en `schemaVersion`. Las credenciales de
+ * residente que se indexan con el esquema 2 (`credential_issued`,
+ * `credential_revoked`) no salen por aquí: ni sus eventos, ni sus fuentes, ni sus
+ * huecos, y `?kind=` no las acepta. Son para `audit reconcile` (R7).
  *
  * Qué devuelve:
  *  - `events`: en el orden de la cadena. Para seguir leyendo se pasa en `after`
@@ -25,7 +32,8 @@
  */
 import type { FastifyInstance } from "fastify";
 import type { RouteContext } from "../app.js";
-import { configuredEventSources } from "../events/sources.js";
+import { publicRead } from "../cors.js";
+import { EVENT_KINDS, configuredEventSources } from "../events/sources.js";
 import { type EventGap, type EventSource, type StoredEvent, readThrough } from "../events/store.js";
 import { listEventsQuery, parseQuery } from "../schemas.js";
 
@@ -62,8 +70,6 @@ function describeGap(gap: EventGap) {
 export function registerEventRoutes(app: FastifyInstance, ctx: RouteContext): void {
   const { config, state } = ctx;
   const store = state.events;
-  // Con un despliegue de esquema 2 no hay fuentes: `throughLedger` queda en
-  // null y no se sirve ningún evento, igual que con el índice vacío.
   const configured = configuredEventSources(config);
 
   const describeSource = (source: EventSource) => ({
@@ -77,19 +83,22 @@ export function registerEventRoutes(app: FastifyInstance, ctx: RouteContext): vo
     updatedAt: seconds(source.updatedAt),
   });
 
-  app.get("/v1/events", async (req) => {
+  publicRead(app, config, "/v1/events", async (req) => {
     const query = parseQuery(listEventsQuery, req.query);
     const limit = query.limit ?? EVENT_LIST_DEFAULT;
-    const sources = store.sources(query.kind);
+    /* Los tipos de la consulta: el pedido o, sin `?kind=`, todos los que se sirven. Las fuentes, el
+     * horizonte, los eventos y los huecos salen solo de esos: lo demás del índice no se ve aquí. */
+    const kinds: readonly string[] = query.kind === undefined ? EVENT_KINDS : [query.kind];
+    const sources = store.sources(kinds);
     const throughLedger = readThrough(
-      configured.filter((spec) => query.kind === undefined || spec.kind === query.kind),
+      configured.filter((spec) => kinds.includes(spec.kind)),
       sources,
     );
     const events =
       throughLedger === null
         ? []
-        : store.list({ kind: query.kind, territoryId: query.territoryId, after: query.after, throughLedger, limit });
-    const gapCount = store.gapCount(query.kind);
+        : store.list({ kind: kinds, territoryId: query.territoryId, after: query.after, throughLedger, limit });
+    const gapCount = store.gapCount(kinds);
     const last = events[events.length - 1];
     return {
       ok: true,
@@ -99,7 +108,7 @@ export function registerEventRoutes(app: FastifyInstance, ctx: RouteContext): vo
       throughLedger,
       complete: throughLedger !== null && gapCount === 0,
       sources: sources.map(describeSource),
-      gaps: store.gaps(query.kind).map(describeGap),
+      gaps: store.gaps(kinds).map(describeGap),
       gapCount,
     };
   });
