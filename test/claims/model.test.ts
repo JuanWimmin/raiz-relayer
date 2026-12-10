@@ -24,7 +24,7 @@ function testFiles(dir = "test"): string[] {
 }
 
 describe("el archivo de afirmaciones", () => {
-  it("trae las 24 del plan del SOW 2, las 3 del índice de eventos y las de la interfaz v2 (las del R3, la del arranque, las del R6 y las del R4), en ese orden", () => {
+  it("trae las 24 del plan del SOW 2, las 3 del índice de eventos y las de la interfaz v2 (las del R3, la de la conciliación del R7, la del arranque, las del R6 y las del R4), en ese orden", () => {
     const numbered = (prefix: string, upTo: number): string[] => Array.from({ length: upTo }, (_, i) => `${prefix}-${String(i + 1).padStart(2, "0")}`);
     expect(claims.map((claim) => claim.id)).toEqual([
       ...numbered("TM-INV", 12),
@@ -37,6 +37,7 @@ describe("el archivo de afirmaciones", () => {
       "TM-V2-01",
       "TM-V2-02",
       "TM-V2-03",
+      "TM-V2-04",
       "TM-V2-06",
       "TM-V2-11",
       "TM-V2-12",

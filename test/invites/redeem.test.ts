@@ -11,6 +11,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { LightMyRequestResponse } from "fastify";
 import { describe, expect, it, vi } from "vitest";
+import type { Config } from "../../src/config.js";
 import { createBackup } from "../../src/db/backup.js";
 import { INVITE_ALPHABET, formatInviteCode, generateInviteCode, hashInviteCode } from "../../src/invites/code.js";
 import type { Logger } from "../../src/logger.js";
@@ -28,6 +29,7 @@ const IP_B = fromIp("203.0.113.11");
 
 interface Scene {
   chain: FakeChain;
+  config: Config;
   dir: string;
   file: string;
   relayer: Relayer;
@@ -40,7 +42,7 @@ async function scene(env: Record<string, string> = {}, logger?: Logger): Promise
   const file = join(dir, "relayer.db");
   const config = testConfig({ ...OPERATOR_ENV, ...env });
   const relayer = await bootRelayer(file, chain, logger === undefined ? { config } : { config, logger });
-  return { chain, dir, file, relayer };
+  return { chain, config, dir, file, relayer };
 }
 
 const errorOf = (res: LightMyRequestResponse): ErrorBody["error"] => (res.json() as ErrorBody).error;
@@ -60,7 +62,7 @@ const withWrongCheck = (code: string): string => {
 
 describe("canje de una invitación", () => {
   it("[TM-INV-01] un canje emite la credencial en el territorio de la invitación; quien repite recibe lo mismo, otra dirección es rechazada, y hubo una sola emisión", async () => {
-    const { chain, relayer } = await scene();
+    const { chain, config, relayer } = await scene();
     const {
       codes: [code],
       ids: [id],
@@ -77,14 +79,15 @@ describe("canje de una invitación", () => {
     expect(res.json()).toEqual({ ok: true, txHash: hash, ledger, territoryId: OTHER_BARRIO });
     expect(relayer.state.invites.get(id)).toMatchObject({ status: "redeemed", residentAddress: address, txHash: hash, ledger });
 
-    // La tarea del diario guarda la invitación y la dirección. Nada más.
+    // La tarea del diario guarda la invitación, la dirección y el Governance al que va la emisión
+    // (con el esquema 1, el de v1). Nada más.
     expect(relayer.jobs()).toMatchObject([
       {
         kind: "redeem-invite",
         scope: "redeem-invite",
         state: "succeeded",
         idempotencyKey: `${id}:${address}`,
-        payload: JSON.stringify({ input: { address, inviteId: id } }),
+        payload: JSON.stringify({ input: { address, contract: config.contracts.governance, inviteId: id } }),
       },
     ]);
 
@@ -437,7 +440,7 @@ describe("canje de una invitación", () => {
   });
 
   it("[TM-INV-08] cada paso de un canje deja su evento en la cadena de auditoría: reserva, canje, liberación y rechazo", async () => {
-    const { chain, relayer } = await scene();
+    const { chain, config, relayer } = await scene();
     const { codes, ids, batchId } = issueCodes(relayer.state, 2);
     const first = freshAddr();
     const second = freshAddr();
@@ -466,7 +469,7 @@ describe("canje de una invitación", () => {
         kind: "invite.redeemed",
         actor: "relayer",
         subject: `invite:${ids[0]}`,
-        detail: { jobId: 1, address: first, txHash: hash, ledger: chain.get(hash)?.ledger },
+        detail: { jobId: 1, address: first, txHash: hash, ledger: chain.get(hash)?.ledger, contract: config.contracts.governance },
       },
       // El rechazo no guarda la dirección que lo intentó.
       { kind: "invite.rejected", actor: "client", subject: `invite:${ids[0]}`, detail: { reason: "INVITE_ALREADY_REDEEMED" } },

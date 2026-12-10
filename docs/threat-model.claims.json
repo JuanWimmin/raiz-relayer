@@ -32,6 +32,7 @@
     { "id": "TM-V2-01", "group": "interfaz v2", "claim": "Con el esquema 2, el relayer nunca recibe ni reenvía coordenadas con más precisión que la milésima de grado" },
     { "id": "TM-V2-02", "group": "interfaz v2", "claim": "El nombre del comercio y sus coordenadas no aparecen en logs ni en auditoría" },
     { "id": "TM-V2-03", "group": "interfaz v2", "claim": "Un consentimiento fuera de la lista se rechaza, y con la lista vacía no se registra ningún comercio" },
+    { "id": "TM-V2-04", "group": "interfaz v2", "claim": "`audit reconcile` detecta una credencial que el Governance configurado emitió por fuera del canje: la lista con su territorio, su residente, su transacción y su ledger, y sale con 1" },
     { "id": "TM-V2-06", "group": "interfaz v2", "claim": "Con un despliegue de esquema 2, el relayer no arranca si su clave firmante deriva a la cuenta admin" },
     { "id": "TM-V2-11", "group": "interfaz v2", "claim": "`GET /v1/events` no sirve las credenciales de residente que indexa: ni sin filtro, ni con `?kind=`, ni sus fuentes, ni sus huecos" },
     { "id": "TM-V2-12", "group": "interfaz v2", "claim": "CORS solo en las tres lecturas públicas (`/v1/events`, `/v1/metrics/contribution` y `/v1/health`) y nunca con credenciales: ninguna otra ruta lo lleva, tampoco las que escriben ni las del operador" },

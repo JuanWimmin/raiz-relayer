@@ -312,6 +312,11 @@ Lo que hace esta versión con un archivo de esquema 2, y lo que todavía no:
   `GET /v1/events` sirve los pagos y las ejecuciones, no las credenciales, y
   `GET /v1/metrics/contribution` da la métrica del aporte. Esas dos rutas y `GET /v1/health` llevan
   CORS.
+- `audit reconcile` cruza esas credenciales con los canjes y las revocaciones de la base
+  ([cómo](operations.md#conciliar-las-credenciales-v2)). Cuenta los que llevan anotado el Governance
+  contra el que se hicieron, cosa que el relayer hace desde esta versión. Por eso se recomienda, sin
+  ser obligatorio, que el relayer de v2 empiece con una base nueva: los canjes de una base que viene
+  de la 0.4.0 no lo llevan y salen aparte, "sin atribuir".
 - Los endpoints de la bóveda todavía llaman a los contratos con la interfaz de v1.
 
 ### La lista de consentimientos (`CONSENT_HASHES`)
@@ -421,12 +426,16 @@ node dist/cli.js jobs list --state needs_review
 node dist/cli.js jobs settle 41 --applied --ledger 4365500
 node dist/cli.js audit verify --checkpoint 42:<hash>
 node dist/cli.js audit tail --limit 50
+node dist/cli.js audit reconcile --json
 ```
 
-Estos leen `DATABASE_PATH` (o `--db <ruta>`) y nada más: no necesitan `RELAYER_SIGNER_SECRET` y
-ninguno toca la red. Salen con 0 si todo fue bien, con 1 si el comando falló (una línea
-`Error [CÓDIGO]: …`) y con 2 si el uso es incorrecto. Una opción que no va con el comando es uso
-incorrecto: no se acepta en silencio.
+Estos leen `DATABASE_PATH` (o `--db <ruta>`) y nada más —`audit reconcile` lee además
+`DEPLOYMENTS_FILE`—: no necesitan `RELAYER_SIGNER_SECRET` y ninguno toca la red. Salen con 0 si
+todo fue bien, con 1 si el comando falló (una línea `Error [CÓDIGO]: …`) y con 2 si el uso es
+incorrecto. `audit reconcile` tiene los suyos: 0 si todo cuadra, 1 si hay descuadres, 2 si el uso
+es incorrecto, 3 si no los hay pero algo no se puede afirmar y 4 si no pudo conciliar
+([qué significan](operations.md#conciliar-las-credenciales-v2)). Una opción que no va con el comando
+es uso incorrecto: no se acepta en silencio.
 
 Los de `invites` (`keygen`, `issue`, `list`, `revoke`) son de otra clase: corren en la máquina del
 operador, hablan con un relayer por HTTP y no abren ninguna base. Están en
@@ -465,6 +474,11 @@ operador, hablan con un relayer por HTTP y no abren ninguna base. Están en
   punto de control de ese momento. Solo lectura.
 - **`audit tail`** muestra los últimos eventos (`--limit <n>` —20 por defecto—, `--json`). Solo
   lectura.
+- **`audit reconcile`** cruza las credenciales que emitió y revocó en la cadena el Governance del
+  archivo de despliegue, tal como las guardó el índice, con los canjes y las revocaciones de la base
+  (`--from-ledger <n>`, `--to-ledger <n>`, `--admin-territory <hex64>` —se puede repetir—, `--json`).
+  Solo con un despliegue de esquema 2. Solo lectura; sirve también contra una instantánea restaurada
+  ([cómo leerla](operations.md#conciliar-las-credenciales-v2)).
 
 `jobs` y `audit` nunca crean ni migran una base: con una ruta mal escrita o un esquema atrasado,
 fallan y lo dicen.

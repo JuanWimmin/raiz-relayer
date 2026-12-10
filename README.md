@@ -313,6 +313,7 @@ procedimientos, uno por uno:
   `FAUCET_EMPTY`
 - [Una tarea en revisión](docs/operations.md#runbook-una-tarea-en-revisión) (`TX_OUTCOME_UNKNOWN`)
 - [Si la llave del operador se compromete](docs/operations.md#si-la-llave-del-operador-se-compromete)
+- [Conciliar las credenciales (v2)](docs/operations.md#conciliar-las-credenciales-v2) (`audit reconcile`)
 - [Respaldo y restauración](docs/deployment.md#respaldo-y-restauración),
   [actualización](docs/deployment.md#actualización) y
   [rotación de la llave del operador](docs/deployment.md#rotación-de-la-llave-del-operador)

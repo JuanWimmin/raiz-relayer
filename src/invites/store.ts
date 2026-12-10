@@ -526,12 +526,17 @@ export class InviteStore {
       const result = JSON.parse(job.result ?? "{}") as { txHash?: unknown; ledger?: unknown };
       const txHash = typeof result.txHash === "string" ? result.txHash : null;
       const ledger = typeof result.ledger === "number" && Number.isSafeInteger(result.ledger) ? result.ledger : null;
+      /* El Governance de la emisión sale de la carga que escribió la ruta al
+       * aceptar la tarea, nunca de la configuración de ahora: una tarea aceptada
+       * antes de que la ruta lo guardara queda con `null` (sin atribuir). */
+      const input = (JSON.parse(job.payload) as { input?: { contract?: unknown } | null }).input;
+      const contract = typeof input?.contract === "string" ? input.contract : null;
       this.qRedeem.run([this.now(), txHash, ledger, row.id]);
       this.audit.append({
         kind: "invite.redeemed",
         actor: "relayer",
         subject,
-        detail: { jobId: job.id, address: row.resident_address, txHash, ledger },
+        detail: { jobId: job.id, address: row.resident_address, txHash, ledger, contract },
       });
       return;
     }

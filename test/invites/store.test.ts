@@ -22,6 +22,7 @@ import { encodePayload } from "../../src/journal/store.js";
 import { sqliteState } from "../../src/state.js";
 import { BARRIO, TX, freshAddr } from "../helpers/app.js";
 import { fakeClock, freshDatabase } from "../helpers/db.js";
+import { newContract } from "../helpers/deployments.js";
 import { KEY_ID, operatorKey } from "../helpers/operator.js";
 
 const T0 = Date.UTC(2026, 11, 9, 15, 0, 0);
@@ -29,6 +30,7 @@ const HOUR = 3_600_000;
 const DAY = 86_400_000;
 const OTHER_BARRIO = "22".repeat(32);
 const OTHER_KEY = operatorKey({ id: "op-otra", publicKey: Keypair.random().publicKey() });
+const GOVERNANCE = newContract();
 
 const hashes = (n: number): Buffer[] => Array.from({ length: n }, () => hashInviteCode(generateInviteCode()));
 
@@ -57,15 +59,19 @@ function fixture(keys = [operatorKey(), OTHER_KEY]) {
   const idsOf = (batchId: string): number[] => invites.list({ batchId, limit: 500 }).map((invite) => invite.id);
   /** Emite `n` y devuelve sus ids. */
   const issued = (n = 1, over: Partial<IssueInput> = {}): number[] => idsOf(issue(n, over).batchId);
-  /** Registra la tarea de un canje y reserva la invitación para ella, en una sola unidad: lo que hace la ruta. */
-  const reserve = (inviteId: number, address: string): number =>
+  /**
+   * Registra la tarea de un canje y reserva la invitación para ella, en una sola unidad: lo que hace
+   * la ruta. La carga lleva el Governance, como la de la ruta; sin él (`null`), es la de una tarea
+   * aceptada antes de que la ruta lo guardara.
+   */
+  const reserve = (inviteId: number, address: string, contract: string | null = GOVERNANCE): number =>
     state.atomic(() => {
       const jobId = journal.accept({
         kind: REDEEM_JOB_KIND,
         scope: REDEEM_JOB_KIND,
         idempotencyKey: `${inviteId}:${address}`,
         requestHash: "h",
-        payload: encodePayload({ inviteId, address }),
+        payload: encodePayload(contract === null ? { inviteId, address } : { inviteId, address, contract }),
         ttlMs: HOUR,
       });
       invites.reserve(inviteId, jobId, address, "req-1");
@@ -463,11 +469,25 @@ describe("lo que pasa con una invitación reservada lo decide su tarea", () => {
       actor: "relayer",
       subject: `invite:${id}`,
       requestId: null,
-      detail: { jobId, address, txHash: TX.txHash, ledger: TX.ledger },
+      detail: { jobId, address, txHash: TX.txHash, ledger: TX.ledger, contract: GOVERNANCE },
     });
     // Ya no hay nada que otra dirección pueda tomar.
     expect(thrown(() => reserve(id, freshAddr())).code).toBe("INVITE_ALREADY_REDEEMED");
     expect(invites.counts()).toMatchObject({ redeemed: 1, reserved: 0, issued: 0 });
+  });
+
+  it("una tarea aceptada antes de que la carga llevara el Governance se cierra igual, con `contract: null` en el evento: no se le inventa uno", () => {
+    const { invites, journal, issued, reserve, events } = fixture();
+    const [id] = issued(1) as [number];
+    const address = freshAddr();
+    const jobId = reserve(id, address, null);
+
+    journal.succeed(jobId, TX);
+    expect(invites.get(id)).toMatchObject({ status: "redeemed", residentAddress: address, txHash: TX.txHash });
+    expect(events().at(-1)).toMatchObject({
+      kind: "invite.redeemed",
+      detail: { jobId, address, txHash: TX.txHash, ledger: TX.ledger, contract: null },
+    });
   });
 
   it("[TM-INV-08] la tarea falla de forma definitiva: la invitación vuelve a quedar libre, sin dirección ni tarea, y otra dirección puede canjearla", () => {

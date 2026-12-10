@@ -10,11 +10,13 @@
  *   raiz-relayer jobs settle <id>   cierra a mano una tarea en revisión
  *   raiz-relayer audit verify       recorre la cadena de auditoría
  *   raiz-relayer audit tail         los últimos eventos de auditoría
+ *   raiz-relayer audit reconcile    cruza las credenciales de la cadena con los canjes y las revocaciones (v2)
  *
  * Estos no cargan la configuración del servidor: no firman nada y no necesitan
  * RELAYER_SIGNER_SECRET. Solo leen `DATABASE_PATH` (o `--db`) y no tocan la
  * red: lo que pasó con una transacción lo comprueba quien opera, en un
- * explorador, antes de cerrarla.
+ * explorador, antes de cerrarla. `audit reconcile` lee además el archivo de
+ * despliegue (`DEPLOYMENTS_FILE`), para saber cuál es el Governance.
  *
  * Contra un relayer, por HTTP, desde la máquina del operador (src/cli/invites.ts):
  *
@@ -26,10 +28,14 @@
  * `runCli` ejecuta los primeros y es síncrono. `runCliAsync` es la entrada del
  * binario: los ejecuta todos.
  *
- * Códigos de salida: 0 bien, 1 el comando falló, 2 uso incorrecto.
+ * Códigos de salida: 0 bien, 1 el comando falló, 2 uso incorrecto. `audit
+ * reconcile` tiene los suyos (src/cli/reconcile.ts): 0 todo cuadra, 1 hay
+ * descuadres, 2 uso incorrecto, 3 sin descuadres pero algo no se puede
+ * afirmar, 4 no se pudo conciliar.
  */
 import { parseArgs } from "node:util";
 import { AuditLog } from "../audit/log.js";
+import { MAX_LEDGER } from "../config.js";
 import { createBackup } from "../db/backup.js";
 import { isDbError } from "../db/errors.js";
 import { type Migration, ensureSchemaReady, migrate } from "../db/migrate.js";
@@ -40,6 +46,7 @@ import { type Job, type JobState, Journal, type StoredError } from "../journal/s
 import { sqliteState } from "../state.js";
 import { VERSION } from "../version.js";
 import { CliUsageError, type InvitesFlags, runInvites } from "./invites.js";
+import { runReconcile } from "./reconcile.js";
 
 export interface CliIo {
   env: NodeJS.ProcessEnv;
@@ -74,6 +81,16 @@ Uso:
                                     --checkpoint <n>:<hash> la compara además con un punto de control
                                     guardado fuera (lo que publicó /v1/health en audit.count y audit.head).
   raiz-relayer audit tail           Muestra los últimos eventos de auditoría. --limit <n> (20); --json.
+  raiz-relayer audit reconcile      Cruza las credenciales que el Governance del despliegue (DEPLOYMENTS_FILE) emitió
+                                    y revocó en la cadena, tal como las indexó el relayer, con los canjes y las
+                                    revocaciones de la base (v2). Solo lectura y sin red.
+                                      --from-ledger <n>          desde ese ledger (por defecto, lo más antiguo que se conoce)
+                                      --to-ledger <n>            hasta ese ledger (por defecto, lo más reciente)
+                                      --admin-territory <hex64>  territorio con admin propio: lo suyo va aparte (repetible)
+                                      --json                     el informe en JSON
+                                    Sale con 0 si todo cuadra y el rango está cubierto entero, 1 si hay descuadres,
+                                    2 si el uso es incorrecto, 3 si no hay descuadres pero algo no se puede afirmar
+                                    y 4 si no pudo conciliar.
 
 Invitaciones (desde la máquina del operador, contra un relayer por HTTP):
   raiz-relayer invites keygen       Crea la llave del operador. --out <archivo> guarda ahí la clave secreta
@@ -333,6 +350,14 @@ function parseCount(text: string | undefined): number | undefined {
   return Number(text);
 }
 
+/** Un número de ledger: de 1 a MAX_LEDGER; `undefined` si no lo es. */
+function parseLedger(text: string | undefined): number | undefined {
+  const n = parseCount(text);
+  return n === undefined || n < 1 || n > MAX_LEDGER ? undefined : n;
+}
+
+const TERRITORY_ID_RE = /^[0-9a-fA-F]{64}$/;
+
 type Flags = InvitesFlags & {
   db?: string;
   help?: boolean;
@@ -342,6 +367,9 @@ type Flags = InvitesFlags & {
   "not-applied"?: boolean;
   ledger?: string;
   checkpoint?: string;
+  "from-ledger"?: string;
+  "to-ledger"?: string;
+  "admin-territory"?: string[];
 };
 
 interface Parsed {
@@ -365,6 +393,7 @@ const OPTIONS_OF: Readonly<Record<string, readonly string[]>> = {
   "jobs settle": ["db", "applied", "not-applied", "ledger"],
   "audit verify": ["db", "checkpoint"],
   "audit tail": ["db", "limit", "json"],
+  "audit reconcile": ["db", "from-ledger", "to-ledger", "admin-territory", "json"],
   "invites keygen": ["out", "key-id"],
   "invites issue": [...CONNECTION_OPTIONS, "territory", "count", "expires-in", "json"],
   "invites list": [...CONNECTION_OPTIONS, "batch", "issuer", "status", "after", "limit", "json"],
@@ -404,6 +433,9 @@ function parseCli(argv: readonly string[], io: CliIo): Parsed | number {
         "not-applied": { type: "boolean" },
         ledger: { type: "string" },
         checkpoint: { type: "string" },
+        "from-ledger": { type: "string" },
+        "to-ledger": { type: "string" },
+        "admin-territory": { type: "string", multiple: true },
         url: { type: "string" },
         "key-id": { type: "string" },
         audience: { type: "string" },
@@ -532,7 +564,26 @@ function runLocal({ values, command, rest }: Parsed, io: CliIo): number {
           if (limit === undefined || limit < 1) return usageError("--limit debe ser un entero mayor que cero.");
           return cmdAuditTail(dbPath, { limit, json: values.json === true }, io);
         }
-        return usageError("audit recibe una acción: verify o tail.");
+        if (action === "reconcile") {
+          if (args.length > 0) return usageError("audit reconcile no recibe argumentos.");
+          const fromLedger = parseLedger(values["from-ledger"]);
+          const toLedger = parseLedger(values["to-ledger"]);
+          for (const [option, text, parsed] of [
+            ["--from-ledger", values["from-ledger"], fromLedger],
+            ["--to-ledger", values["to-ledger"], toLedger],
+          ] as const) {
+            if (text !== undefined && parsed === undefined) return usageError(`${option} debe ser un número de ledger: un entero de 1 a ${MAX_LEDGER}.`);
+          }
+          if (fromLedger !== undefined && toLedger !== undefined && fromLedger > toLedger) {
+            return usageError("--from-ledger no puede ser mayor que --to-ledger.");
+          }
+          const adminTerritories = values["admin-territory"] ?? [];
+          if (adminTerritories.some((territory) => !TERRITORY_ID_RE.test(territory))) {
+            return usageError("--admin-territory es el id de un territorio: 64 caracteres hex.");
+          }
+          return runReconcile(() => openCurrent(dbPath, true, io), { fromLedger, toLedger, adminTerritories, json: values.json === true }, io);
+        }
+        return usageError("audit recibe una acción: verify, tail o reconcile.");
       }
       default:
         return usageError(`comando desconocido "${command}".`);

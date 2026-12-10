@@ -167,11 +167,13 @@ export function registerInviteRoutes(app: FastifyInstance, ctx: RouteContext): v
       }
 
       /* Libre, o reservada por esta misma dirección. En el segundo caso `relay`
-       * encuentra la tarea por su llave y responde por ella sin ejecutar nada. */
+       * encuentra la tarea por su llave y responde por ella sin ejecutar nada.
+       * La carga lleva el Governance al que va la emisión: el canje lo anota al
+       * aplicarse, y `audit reconcile` solo cuenta los de su Governance. */
       const result = await ctx.relay(req, {
         scope: REDEEM_JOB_KIND,
         idempotencyKey: `${invite.id}:${address}`,
-        payload: { inviteId: invite.id, address },
+        payload: { inviteId: invite.id, address, contract: ctx.config.contracts.governance },
         limits: [limits.mintDaily()],
         onAccepted: (accepted) => {
           invites.reserve(invite.id, accepted, address, req.id);

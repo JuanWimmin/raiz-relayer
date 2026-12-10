@@ -111,7 +111,8 @@ describe("el canje con el esquema 2", () => {
       xdr.ScVal.scvBytes(Buffer.from(TERRITORY, "hex")).toXDR("base64"),
     ]);
 
-    // La invitación, la tarea, el cupo y la auditoría, como con el esquema 1.
+    // La invitación, la tarea, el cupo y la auditoría, como con el esquema 1. La tarea guarda
+    // además el Governance al que va la emisión.
     expect(relayer.state.invites.get(id)).toMatchObject({ status: "redeemed", residentAddress: address, txHash: issued?.hash, ledger: applied?.ledger });
     expect(relayer.jobs()).toMatchObject([
       {
@@ -119,7 +120,7 @@ describe("el canje con el esquema 2", () => {
         scope: "redeem-invite",
         state: "succeeded",
         idempotencyKey: `${id}:${address}`,
-        payload: JSON.stringify({ input: { address, inviteId: id } }),
+        payload: JSON.stringify({ input: { address, contract: config.contracts.governance, inviteId: id } }),
       },
     ]);
     expect(mintQuotaUsed(relayer)).toBe(1);
@@ -162,6 +163,28 @@ describe("el canje con el esquema 2", () => {
       [b, OTHER_TERRITORY],
     ]);
     expect(relayer.state.invites.get(third.ids[0])).toMatchObject({ status: "issued", residentAddress: null, txHash: null });
+  });
+
+  it("cada canje aplicado deja en `invite.redeemed` el Governance contra el que se emitió: es lo que `audit reconcile` usa para contarlo", async () => {
+    const { chain, config, relayer } = await v2Scene();
+    const {
+      codes: [code],
+      ids: [id],
+    } = issueCodes(relayer.state, 1, { territoryId: TERRITORY });
+    const address = freshAddr();
+    expect((await drive(redeem(relayer, code, address))).statusCode).toBe(200);
+    const [issued] = chain.issued;
+
+    const redeemed = relayer.state.audit.tail(1_000).filter((event) => event.kind === "invite.redeemed");
+    expect(redeemed).toMatchObject([{ actor: "relayer", subject: `invite:${id}` }]);
+    expect(redeemed[0]?.detail).toEqual({
+      jobId: relayer.jobs()[0]?.id,
+      address,
+      txHash: issued?.hash,
+      ledger: chain.get(issued?.hash ?? "")?.ledger,
+      contract: config.contracts.governance,
+    });
+    expect(relayer.state.audit.verify()).toMatchObject({ ok: true });
   });
 });
 

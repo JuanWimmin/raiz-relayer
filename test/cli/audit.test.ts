@@ -271,8 +271,8 @@ describe("raiz-relayer audit: uso y bases que no están listas", () => {
   it("uso incorrecto: sale con 2 y lo explica", () => {
     const { env } = database(threeEvents);
     const cases: Array<[string[], string]> = [
-      [["audit"], "audit recibe una acción: verify o tail."],
-      [["audit", "borrar"], "audit recibe una acción: verify o tail."],
+      [["audit"], "audit recibe una acción: verify, tail o reconcile."],
+      [["audit", "borrar"], "audit recibe una acción: verify, tail o reconcile."],
       [["audit", "verify", "sobra"], "audit verify no recibe argumentos."],
       [["audit", "tail", "5"], "audit tail no recibe argumentos."],
       [["audit", "verify", "--checkpoint", "3"], "--checkpoint tiene la forma"],

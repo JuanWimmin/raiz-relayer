@@ -12,8 +12,10 @@ import { REVOCATION_LIST_MAX, REVOKE_CREDENTIAL_JOB_KIND, credentialSubject, rev
 import { sqliteState } from "../../src/state.js";
 import { freshAddr } from "../helpers/app.js";
 import { freshDatabase } from "../helpers/db.js";
+import { newContract } from "../helpers/deployments.js";
 
 const TERRITORY = "cd".repeat(32);
+const GOVERNANCE = newContract();
 
 function scene() {
   const state = sqliteState(freshDatabase());
@@ -25,10 +27,10 @@ function scene() {
 }
 
 describe("lo que anota de cada tarea", () => {
-  it("una revocación que termina bien deja `credential.revoked` con la credencial y la transacción, en la misma unidad", () => {
+  it("una revocación que termina bien deja `credential.revoked` con la credencial, el Governance de la tarea y la transacción, en la misma unidad", () => {
     const { state, accept, revoked } = scene();
     const resident = freshAddr();
-    const credential = { resident, territoryId: TERRITORY, issuedAt: 1_796_000_000 };
+    const credential = { resident, territoryId: TERRITORY, issuedAt: 1_796_000_000, contract: GOVERNANCE };
     const jobId = accept(credential);
     expect(revoked()).toEqual([]);
     state.journal.succeed(jobId, { txHash: "ef".repeat(32), ledger: 77 });
@@ -38,7 +40,20 @@ describe("lo que anota de cada tarea", () => {
         actor: "relayer",
         subject: credentialSubject(resident),
         requestId: null,
-        detail: { jobId, resident, territoryId: TERRITORY, issuedAt: 1_796_000_000, txHash: "ef".repeat(32), ledger: 77 },
+        detail: { jobId, resident, territoryId: TERRITORY, issuedAt: 1_796_000_000, txHash: "ef".repeat(32), ledger: 77, contract: GOVERNANCE },
+      },
+    ]);
+    expect(state.revocations.listApplied()).toEqual([
+      {
+        auditId: revoked()[0]?.id,
+        at: revoked()[0]?.at,
+        jobId,
+        resident,
+        territoryId: TERRITORY,
+        issuedAt: 1_796_000_000,
+        txHash: "ef".repeat(32),
+        ledger: 77,
+        contract: GOVERNANCE,
       },
     ]);
     // Cerrarla otra vez no la cierra dos veces, ni anota otra.
@@ -84,11 +99,11 @@ describe("lo que anota de cada tarea", () => {
 
   it("si la tarea no trae lo que espera (no debería pasar), anota lo que haya y deja el resto en null, sin romper el cierre de la tarea", () => {
     const { state, accept } = scene();
-    const jobId = accept({ territoryId: 7 });
+    const jobId = accept({ territoryId: 7, contract: 3 });
     state.journal.succeed(jobId, null);
     expect(state.journal.get(jobId)?.state).toBe("succeeded");
     expect(state.revocations.listApplied()).toMatchObject([
-      { jobId, resident: null, territoryId: null, issuedAt: null, txHash: null, ledger: null },
+      { jobId, resident: null, territoryId: null, issuedAt: null, txHash: null, ledger: null, contract: null },
     ]);
     expect(state.audit.tail(1)[0]).toMatchObject({ kind: "credential.revoked", subject: null });
   });

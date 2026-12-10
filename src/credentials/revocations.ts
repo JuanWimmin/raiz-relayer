@@ -11,9 +11,9 @@
  *  - `credential.revoked`, al aplicarse: lo escribe este almacén, suscrito al
  *    diario, en la misma transacción en que la tarea termina bien (el
  *    residente, el territorio, cuándo se emitió la credencial revocada, la
- *    tarea y la transacción, con su hash y su ledger). Da igual quién cierre
- *    la tarea: la propia petición, la recuperación tras un corte o quien opera
- *    con `jobs settle`.
+ *    tarea, la transacción, con su hash y su ledger, y el Governance que
+ *    guardó la ruta en la tarea). Da igual quién cierre la tarea: la propia
+ *    petición, la recuperación tras un corte o quien opera con `jobs settle`.
  * Una revocación que no se aplicó no escribe nada más: en la cadena no pasó
  * nada, y su tarea consta como fallida mientras el diario la recuerde.
  *
@@ -58,6 +58,11 @@ export interface AppliedRevocation {
   issuedAt: number | null;
   txHash: string | null;
   ledger: number | null;
+  /**
+   * El Governance contra el que se revocó, tal como lo guardó la ruta en la
+   * tarea al aceptarla. `null` en las anteriores a que la ruta lo guardara.
+   */
+  contract: string | null;
 }
 
 const text = (value: unknown): string | null => (typeof value === "string" ? value : null);
@@ -75,6 +80,7 @@ function toRevocation(event: AuditEvent): AppliedRevocation {
     issuedAt: integer(d["issuedAt"]),
     txHash: text(d["txHash"]),
     ledger: integer(d["ledger"]),
+    contract: text(d["contract"]),
   };
 }
 
@@ -91,7 +97,8 @@ export class CredentialRevocations {
    */
   onJobClosed(job: Job): void {
     if (job.kind !== REVOKE_CREDENTIAL_JOB_KIND || job.state !== "succeeded") return;
-    // La tarea guarda la credencial que se revocó (`{ input }`) y su resultado (`{ txHash, ledger }`).
+    // La tarea guarda la credencial que se revocó y el Governance (`{ input }`), y su resultado
+    // (`{ txHash, ledger }`). El Governance sale de la tarea, nunca de la configuración de ahora.
     const input = record(record(JSON.parse(job.payload) as unknown)["input"]);
     const result = record(JSON.parse(job.result ?? "{}") as unknown);
     const resident = text(input["resident"]);
@@ -106,6 +113,7 @@ export class CredentialRevocations {
         issuedAt: integer(input["issuedAt"]),
         txHash: text(result["txHash"]),
         ledger: integer(result["ledger"]),
+        contract: text(input["contract"]),
       },
     });
   }
