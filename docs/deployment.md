@@ -303,13 +303,16 @@ Lo que hace esta versión con un archivo de esquema 2, y lo que todavía no:
   milésimas y un consentimiento de [`CONSENT_HASHES`](#la-lista-de-consentimientos-consent_hashes)) y
   los da de baja por petición del operador: `POST /v1/operator/merchants/deregister`, firmada con
   una llave `registry` ([cómo](operations.md#dar-de-baja-un-comercio-v2)).
+- El canje de una invitación emite la credencial con `Governance.issue_credential`, y
+  `POST /v1/operator/credentials/revoke`, firmada con una llave `credentials`, la revoca con
+  `revoke_credential` ([cómo](operations.md#revocar-una-credencial-v2)). Los dos solo en los
+  territorios sin admin propio, donde la autoridad es la cuenta del operador.
 - El [índice de eventos](operations.md#las-fuentes-de-v2) lee los contratos v2: los pagos del Pool,
   las ejecuciones del Treasury y las credenciales de Governance, con sus decodificadores de v2.
   `GET /v1/events` sirve los pagos y las ejecuciones, no las credenciales, y
   `GET /v1/metrics/contribution` da la métrica del aporte. Esas dos rutas y `GET /v1/health` llevan
   CORS.
-- Los demás endpoints que escriben (canje de invitaciones, bóveda) todavía llaman a los contratos
-  con la interfaz de v1.
+- Los endpoints de la bóveda todavía llaman a los contratos con la interfaz de v1.
 
 ### La lista de consentimientos (`CONSENT_HASHES`)
 

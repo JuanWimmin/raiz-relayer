@@ -14,7 +14,7 @@ fuera ha revisado este diseño ni este código.
 | Qué | Por qué importa |
 |---|---|
 | La firma por la cuenta firmante (`RELAYER_SIGNER_SECRET`): el admin en v1, el operador en v2 | Con ella se puede hacer todo lo que los contratos le dejan a esa cuenta: en v1, todo lo del admin; en v2, lo del operador, porque la clave del admin no entra en el relayer. Es lo único que este servicio guarda de verdad: existe para que no viaje en el APK |
-| La credencial de residente | Es intransferible y da voto en su barrio. El contrato v1 no tiene forma de retirarla |
+| La credencial de residente | Es intransferible y da voto en su barrio. El contrato v1 no tiene forma de retirarla; Governance de v2 deja revocarla a la autoridad de su territorio, que, en los territorios sin admin propio, es la cuenta por la que firma el relayer |
 | El saldo de la cuenta firmante | El activo del faucet (USDC de testnet) y XLM para las comisiones. No es dinero, pero sin él la demo se para |
 | El estado del relayer | Cupos, diario de tareas, invitaciones, auditoría e índice de eventos: de él depende que una operación no se aplique dos veces y que un código valga una sola vez |
 | Los datos de quien llama | Su IP y lo que manda en cada petición ([inventario de datos](data-inventory.md)) |
@@ -25,7 +25,7 @@ fuera ha revisado este diseño ni este código.
 |---|---|---|
 | Cualquiera en internet | Nada: los endpoints de la app no piden credenciales | Lo que dice [Qué puede hacer cualquiera](#qué-puede-hacer-cualquiera), dentro de los cupos |
 | Quien tiene un código de invitación | El código, que es al portador | Canjearlo una vez, para la dirección que quiera, en el territorio del código |
-| El operador | La clave secreta de una llave de `OPERATOR_KEYS`, en su máquina | Con una llave `invites`, emitir, consultar y revocar invitaciones; con una `registry` y un despliegue de esquema 2, dar de alta territorios, que el relayer registra firmando por la cuenta firmante ([propósitos](operations.md#llaves-del-operador-y-sus-propósitos)). No puede firmar transacciones ni leer la base |
+| El operador | La clave secreta de una llave de `OPERATOR_KEYS`, en su máquina | Con una llave `invites`, emitir, consultar y revocar invitaciones; con un despliegue de esquema 2, dar de alta territorios con una `registry` y revocar credenciales de residente con una `credentials`, operaciones que el relayer hace firmando por la cuenta firmante ([propósitos](operations.md#llaves-del-operador-y-sus-propósitos)). No puede firmar transacciones ni leer la base |
 | Quien opera el relayer | La máquina, el volumen y `RELAYER_SIGNER_SECRET` | Todo lo que puede el relayer, y firmar por la cuenta firmante sin pasar por él (en v1, la cuenta admin). Contra esta persona no hay defensa: lo que hay es registro, la [auditoría](operations.md#auditoría) encadenada, con su punto de control en `/v1/health` |
 | El RPC y Horizon de testnet | Lo que el relayer les pregunta | Se confía en lo que responden. El relayer no decide que un sobre «no se aplicó» sin una prueba suya ([cómo se decide](operations.md#cómo-se-decide-qué-pasó-con-un-sobre)) |
 | GitHub | Actions construye y firma la imagen; GHCR la guarda | Se confía en ellos para la procedencia. Lo que puede comprobar quien recibe una versión está en [`docs/build.md`](build.md) |
@@ -88,7 +88,7 @@ falla.
 | ID | Afirmación | Dónde se prueba |
 |---|---|---|
 | TM-INV-01 | Un código ya canjeado se rechaza y hubo una sola emisión | `test/invites/redeem.test.ts`, `test/invites/store.test.ts` |
-| TM-INV-02 | Un código revocado se rechaza | `test/adversarial/canje.test.ts`, `test/cli/invites.test.ts`, `test/invites/redeem.test.ts`, `test/invites/store.test.ts`, `test/operator/routes.test.ts` |
+| TM-INV-02 | Un código revocado se rechaza | `test/adversarial/canje.test.ts`, `test/cli/invites.test.ts`, `test/invites/redeem.test.ts`, `test/invites/redeemV2.test.ts`, `test/invites/store.test.ts`, `test/operator/routes.test.ts` |
 | TM-INV-03 | Un código vencido se rechaza | `test/invites/redeem.test.ts` |
 | TM-INV-04 | Un código mal formado se rechaza sin buscarlo en la base | `test/adversarial/canje.test.ts`, `test/invites/code.test.ts`, `test/invites/redeem.test.ts` |
 | TM-INV-05 | Un código bien formado pero inexistente se rechaza | `test/invites/redeem.test.ts` |
@@ -155,6 +155,11 @@ Estas tres (`TM-EVT-…`) no vienen del plan del SOW 2: se añadieron con el ín
 | TM-V2-13 | Los decodificadores de v2 solo aceptan la forma exacta de los vectores de los contratos; lo que no cuadra no se guarda y queda anotado como hueco, y los de v1 no se aplican a los eventos de v2 ni al revés | `test/events/schema2.test.ts`, `test/events/vectors.test.ts` |
 | TM-V2-14 | Aparte del contrato que lo emite, ningún evento que sirve la API lleva una dirección que no esté en sus temas o sus datos: tampoco la de quien pagó | `test/events/schema2.test.ts` |
 | TM-V2-15 | La métrica del aporte cuenta cada pago del Pool configurado una sola vez y solo dice `complete: true` si la fuente cubre todo el rango sin ningún hueco | `test/events/metric.test.ts`, `test/events/store.test.ts` |
+| TM-V2-21 | Revocar una credencial exige la firma de una llave `credentials` activa: sin firma, con una firma que no cuadra, con una llave retirada o que no consta, o con la de otro propósito, 401 sin leer la cadena ni firmar nada | `test/operator/credentials.test.ts` |
+| TM-V2-22 | Con un despliegue de esquema 2, el canje emite la credencial con `Governance.issue_credential` desde la cuenta del operador; un territorio que no está en el Pool o una dirección que ya tiene credencial se rechazan sin gastar el código ni el cupo | `test/invites/redeemV2.test.ts` |
+| TM-V2-23 | Donde el relayer no es la autoridad emisora (el territorio tiene admin propio, o el operador de Governance ya no es su cuenta), el canje y la revocación responden 403 `NOT_ISSUING_AUTHORITY` antes de firmar nada, el canje sin gastar el código, y si cambió el operador queda además un error en el log | `test/invites/redeemV2.test.ts`, `test/operator/credentials.test.ts` |
+| TM-V2-24 | Cada revocación aplicada queda una sola vez en la auditoría, con su transacción, la cierre la petición, la recuperación tras un corte o quien opera, y sigue en el listado de revocaciones aplicadas cuando el diario ya borró su tarea; una que no se aplica no consta | `test/credentials/revocations.test.ts`, `test/operator/credentials.test.ts` |
+| TM-V2-25 | Revocar una credencial no toca la invitación que la emitió: sigue canjeada, su código no vuelve a emitir y una credencial nueva exige otro código | `test/operator/credentials.test.ts` |
 
 Las tres primeras llegan con el bloque R3 de la sección 8 del plan del SOW 2, el registro y la baja
 de comercios:
@@ -188,6 +193,14 @@ decodificadores se prueban contra copias byte a byte de los vectores de los cont
 desplegados todavía no se ha leído de ninguna. Las credenciales se indexan para `audit reconcile` y no se sirven:
 juntas y decodificadas, legibles desde cualquier web, serían el censo de residentes de cada
 territorio. Las demás afirmaciones de la interfaz v2 llegan con los bloques que las implementan.
+
+Las cinco de las credenciales de v2 (de la TM-V2-21 a la TM-V2-25) llegan con el bloque R4 de la
+misma sección; tampoco son de su lista. Se prueban contra una red de mentira que reproduce lo que
+dice el código de Governance: quién es la autoridad de un territorio, el orden de sus comprobaciones
+y sus códigos de error. Ninguna se ha probado contra el contrato desplegado. La revocación misma —que
+borra la credencial y baja el censo, sin tocar los votos ya dados ni el censo de las propuestas ya
+creadas (D-22 del plan)— es del contrato, no del relayer
+([revocar una credencial](operations.md#revocar-una-credencial-v2)).
 
 ## Abuso: qué se puede hacer y qué lo acota
 
@@ -233,8 +246,9 @@ dinero.
     de faucet ni de registro;
   - por IP y hora: 10 canjes de invitación rechazados; la cuenta empieza de cero a las 00:00 UTC
     ([qué no impide](#qué-no-impide));
-  - por dirección: 1 faucet cada 10 min, un soulbound por dirección y para siempre
-    (`ALREADY_RESIDENT`, nunca se re-mintea) y un comercio por dirección (`MERCHANT_EXISTS`);
+  - por dirección: 1 faucet cada 10 min, un soulbound por dirección (`ALREADY_RESIDENT`; con v1,
+    para siempre: nunca se re-mintea; con v2, una credencial a la vez, y otra solo después de
+    revocada y con otro código) y un comercio por dirección (`MERCHANT_EXISTS`);
   - globales por día: faucet 50, registro 20, credenciales 20, vault 20. Son el techo de lo que el
     relayer firma en un día, lo pida quien lo pida: 1 000 USDC de faucet, 20 comercios, 20
     residentes.
@@ -247,6 +261,12 @@ dinero.
   - los códigos no están en reposo en ninguna parte del servidor: la base guarda su hash, y ni los
     logs ni la auditoría llevan el código;
   - emisión, revocación y canje quedan en un registro de solo inserción, encadenado.
+- **Con v2, revocar una credencial exige otra llave** ([Revocar una credencial](operations.md#revocar-una-credencial-v2)):
+  la firma de una llave `credentials`, que no sirve en ninguna otra ruta, y las de invitaciones o
+  registro no sirven en esta (TM-V2-21). El relayer solo emite y revoca donde Governance lo deja,
+  en los territorios sin admin propio; si el operador de Governance deja de ser su cuenta, no
+  emite ni revoca nada y lo dice (TM-V2-23). Cada revocación aceptada y cada una aplicada quedan
+  en la auditoría (TM-V2-24).
 - **La clave de IP no la elige el cliente.** De dónde sale es [configuración explícita](data-inventory.md#la-ip-del-cliente):
   la dirección de la conexión o, detrás de un proxy, una cabecera que solo se acepta si la conexión
   viene de ese proxy. Ninguna otra cabecera cuenta (`X-Forwarded-For` tampoco) y Fastify corre sin
@@ -307,12 +327,18 @@ dinero.
   ([runbook](operations.md#runbook-re-fondear-el-faucet)).
 - **Comercios falsos.** Hasta 20 al día.
 - **Un código en manos de otra persona.** El código es al portador: quien lo tenga —porque se lo
-  reenviaron, lo fotografió o lo encontró— lo canjea para su dirección, y el contrato no tiene forma
-  de retirar un soulbound. Tampoco se comprueba que la dirección sea de quien canjea.
+  reenviaron, lo fotografió o lo encontró— lo canjea para su dirección, y el contrato v1 no tiene
+  forma de retirar un soulbound. Con v2 el operador puede revocar esa credencial después, pero lo
+  que votó mientras tanto queda (D-22). Tampoco se comprueba que la dirección sea de quien canjea.
 - **Un operador que emite de más, o su llave en otras manos.** Quien tiene la clave secreta de una
   llave activa emite los códigos que quiera, hasta el cupo de credenciales del día. La auditoría lo
   deja escrito; no lo impide. Si la llave se compromete hay que
   [retirarla](operations.md#si-la-llave-del-operador-se-compromete).
+- **Una llave `credentials` en otras manos (v2).** Revoca las credenciales que quiera de los
+  territorios sin admin propio: las revocaciones no tienen cupo diario, como las altas de territorio. Cada
+  una queda en la auditoría con la llave que la firmó, y se deshace volviendo a emitir, con códigos
+  nuevos; los votos que esas personas ya dieron no se pierden, pero no votan en las propuestas
+  creadas antes de recibir la credencial nueva (D-22). Se retira como las demás.
 - **Repetir una petición del operador si el reloj del relayer retrocede.** El nonce de una petición
   aceptada se guarda al menos diez minutos, contados con el reloj del relayer. Con un reloj que
   solo avanza eso basta: cuando el nonce se borra, el timestamp firmado ya quedó fuera de la
@@ -322,7 +348,9 @@ dinero.
   más cuanto más tarde llegue la purga, que corre cada hora—, quien haya capturado esa petición
   entera puede presentarla otra vez, una por cada retroceso. Solo esa, tal cual: no puede cambiarle un byte ni firmar otra. Una revocación
   de todo (`--all`) o de lo que emitió una llave alcanzaría también lo emitido después; una emisión
-  repetida no emite dos veces; una consulta devuelve metadatos, nunca códigos.
+  repetida no emite dos veces; una consulta devuelve metadatos, nunca códigos. La revocación de una
+  credencial (v2) nombra una dirección, no una credencial: repetida, revocaría la que esa dirección
+  tenga entonces, también una que se le haya vuelto a emitir después.
 - **Bloquear los canjes de una red.** Diez canjes rechazados en una hora —códigos inventados, pero
   bien formados— dejan a esa IP, y a todos los que salen por ella, sin poder canjear hasta que pase
   la hora o den las 00:00 UTC.

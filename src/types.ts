@@ -39,6 +39,24 @@ export interface MintResidentInput {
   barrioId: string;
 }
 
+/** La emisión de una credencial de residente de v2 (`Governance.issue_credential`). */
+export interface IssueCredentialInput {
+  /** La dirección que la recibe: cuenta G… o contrato C…. */
+  address: string;
+  /** hex de 64 chars en minúsculas (BytesN<32>): el territorio de la invitación. */
+  territoryId: string;
+}
+
+/** Una credencial de residente de v2, como la guarda Governance (`Credential`). */
+export interface ResidentCredential {
+  /** Cuenta G… o contrato C…. */
+  resident: string;
+  /** hex de 64 chars en minúsculas (BytesN<32>). */
+  territoryId: string;
+  /** Cuándo se emitió: segundos Unix, la hora del ledger que la emitió. */
+  issuedAt: number;
+}
+
 /** El alta de un territorio en el Pool de v2 (`register_territory`). */
 export interface RegisterTerritoryInput {
   /** hex de 64 chars en minúsculas (BytesN<32>): `SHA-256("raiz/territory/<slug>")`. */
@@ -167,6 +185,22 @@ export interface StellarService {
   /** Solo con el esquema 2: el Pool de v1 no tiene territorios. Lo firma la cuenta del operador. */
   registerTerritory(input: RegisterTerritoryInput, hooks?: ServiceHooks): Promise<SubmitResult>;
   mintResident(input: MintResidentInput, hooks?: ServiceHooks): Promise<SubmitResult>;
+  /**
+   * Solo con el esquema 2: emite la credencial con `Governance.issue_credential`,
+   * firmada por la cuenta del operador. Lecturas previas: el territorio en el
+   * Pool (TERRITORY_NOT_FOUND), la autoridad del territorio
+   * (NOT_ISSUING_AUTHORITY) y que la dirección no la tenga ya (ALREADY_RESIDENT).
+   */
+  issueCredential(input: IssueCredentialInput, hooks?: ServiceHooks): Promise<SubmitResult>;
+  /** Solo con el esquema 2: la credencial de esa dirección en Governance, o `undefined` si no tiene. No firma nada. */
+  credentialOf(resident: string): Promise<ResidentCredential | undefined>;
+  /**
+   * Solo con el esquema 2: revoca esa credencial con `Governance.revoke_credential`,
+   * firmada por la cuenta del operador. Lectura previa: la misma llamada, que
+   * dice si la dirección la sigue teniendo (NOT_A_RESIDENT) y si el relayer es
+   * la autoridad de su territorio (NOT_ISSUING_AUTHORITY).
+   */
+  revokeCredential(credential: ResidentCredential, hooks?: ServiceHooks): Promise<SubmitResult>;
   faucet(input: FaucetInput, hooks?: ServiceHooks): Promise<FaucetResult>;
   vaultDeposit(input: VaultDepositInput, hooks?: ServiceHooks): Promise<SubmitResult>;
   vaultRedeem(input: VaultRedeemInput, hooks?: ServiceHooks): Promise<SubmitResult>;

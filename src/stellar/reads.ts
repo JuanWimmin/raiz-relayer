@@ -24,11 +24,12 @@
  * mismo con los dos esquemas aunque cambie su número (MerchantNotFound es el
  * #4 del Pool de v1 y el #104 del de v2).
  */
-import { BASE_FEE, Contract, Keypair, NotFoundError, TransactionBuilder, rpc as sdkRpc, xdr, type Horizon } from "@stellar/stellar-sdk";
+import { Address, BASE_FEE, Contract, Keypair, NotFoundError, StrKey, TransactionBuilder, rpc as sdkRpc, xdr, type Horizon } from "@stellar/stellar-sdk";
 import type { AssetConfig, Config } from "../config.js";
 import { RelayerError, errorContext, mapContractError, parseContractError, withErrorContext } from "../errors.js";
 import type { ChainHistory } from "../journal/resolve.js";
 import type { Logger } from "../logger.js";
+import type { ResidentCredential } from "../types.js";
 import { addressToScVal, bytes32FromHex, bytes32ToScVal } from "./encode.js";
 import { simulationErrorToRelayerError, type RpcLike } from "./submit.js";
 
@@ -339,6 +340,184 @@ export async function assertCanMintResident(
     const error = simulationErrorToRelayerError(sim, governance, config, logger, "mint_resident (lectura previa)");
     throw withErrorContext(error, errorContext(config));
   }
+}
+
+// ─── Credenciales de residente de v2 (Governance) ───────────────────────────
+//
+// En v2 la credencial se emite con `issue_credential(issuer, resident,
+// territory_id)` y se revoca con `revoke_credential(issuer, resident)`. Las dos
+// exigen que `issuer` sea la autoridad emisora del territorio: su admin propio,
+// si Governance le asignó uno (`set_territory_admin`), y si no, el operador de
+// Governance. El relayer pasa como `issuer` la cuenta con la que firma, la del
+// operador: emite y revoca en los territorios sin admin propio, mientras siga
+// siendo el operador. Si no lo es, Governance responde Unauthorized (#201), que
+// sale como NOT_ISSUING_AUTHORITY (src/errors.ts), y aquí se averigua por qué.
+
+/** Por qué el relayer no es la autoridad emisora del territorio. */
+export type NotIssuingReason = "territory_admin" | "operator_changed";
+
+/** El territorio tiene admin propio: emite y revoca él, con su propia cuenta. */
+export const TERRITORY_ADMIN_MESSAGE = "Las credenciales de este territorio las emite y las revoca su admin, no este relayer.";
+/** El operador de Governance ya no es la cuenta del relayer: está mal configurado. */
+export const OPERATOR_CHANGED_MESSAGE =
+  "El operador de Governance ya no es la cuenta de este relayer: no puede emitir ni revocar credenciales hasta que quien lo opera corrija su configuración.";
+
+const RESTORE_MESSAGE = "Alguna entrada del ledger que usa esta operación tiene el TTL vencido y debe restaurarse antes (ver runbook).";
+
+/** Governance devolvió algo que no tiene la forma de su contrato. No debería pasar: va al log como error. */
+function unexpectedReply(config: Config, method: string, logger: Logger | undefined): RelayerError {
+  const contractId = config.contracts.governance;
+  logger?.error({ contractId, method }, "governance: la respuesta no tiene la forma del contrato");
+  return new RelayerError("INTERNAL", `Governance devolvió una respuesta inesperada (${method}).`, { contractId, stage: method });
+}
+
+/** Los campos de un struct de Soroban (un mapa con claves símbolo), por nombre. `undefined` si no lo es. */
+function structFields(value: xdr.ScVal | undefined): Map<string, xdr.ScVal> | undefined {
+  if (value?.type !== "scvMap" || value.map === null) return undefined;
+  const fields = new Map<string, xdr.ScVal>();
+  for (const entry of value.map) {
+    if (entry.key.type !== "scvSymbol") return undefined;
+    fields.set(entry.key.sym.toString(), entry.val);
+  }
+  return fields;
+}
+
+/** Una cuenta G… o un contrato C…, lo único que puede ser un residente o un rol. `undefined` si el valor no es eso. */
+function accountOrContract(value: xdr.ScVal | undefined): string | undefined {
+  if (value?.type !== "scvAddress") return undefined;
+  try {
+    const strkey = Address.fromScVal(value).toString();
+    return StrKey.isValidEd25519PublicKey(strkey) || StrKey.isValidContract(strkey) ? strkey : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * `Credential { resident, territory_id, issued_at }` de Governance de v2, como
+ * la devuelve `get_credential`. `undefined` si el valor no tiene esa forma.
+ */
+export function credentialFromScVal(value: xdr.ScVal | undefined): ResidentCredential | undefined {
+  const fields = structFields(value);
+  const resident = accountOrContract(fields?.get("resident"));
+  const territory = fields?.get("territory_id");
+  const issuedAt = fields?.get("issued_at");
+  if (resident === undefined || territory?.type !== "scvBytes" || issuedAt?.type !== "scvU64") return undefined;
+  const bytes = territory.bytes.value;
+  const seconds = Number(issuedAt.u64);
+  if (bytes.length !== 32 || !Number.isSafeInteger(seconds)) return undefined;
+  return { resident, territoryId: Buffer.from(bytes).toString("hex"), issuedAt: seconds };
+}
+
+/**
+ * La credencial de esa dirección en Governance de v2: simula
+ * `get_credential(resident)`. NotAResident (#203) → `undefined`. Si la entrada
+ * está archivada (el host pide restaurarla), la credencial existe y la
+ * simulación la devuelve igual: es una lectura. Otro error → como el envío.
+ */
+export async function readCredential(rpc: RpcLike, config: Config, resident: string, logger?: Logger): Promise<ResidentCredential | undefined> {
+  const governance = config.contracts.governance;
+  const sim = await simulateCall(rpc, config, governance, "get_credential", [addressToScVal(resident)], logger);
+  if (sdkRpc.Api.isSimulationError(sim)) {
+    const parsed = parseContractError(sim, governance);
+    if (parsed === undefined) throw simulationErrorToRelayerError(sim, governance, config, logger, "get_credential");
+    const role = config.rolesByAddress[parsed.contractId] ?? "unknown";
+    const error = mapContractError(role, parsed.code, parsed.contractId, errorContext(config));
+    if (role === "governance" && error.details?.["name"] === "NotAResident") return undefined;
+    throw error;
+  }
+  if (sdkRpc.Api.isSimulationRestore(sim)) {
+    logger?.warn({ contractId: governance }, "get_credential: entrada archivada (TTL vencido); se lee igual");
+  }
+  const credential = credentialFromScVal(sim.result?.retval);
+  if (credential?.resident !== resident) throw unexpectedReply(config, "get_credential", logger);
+  return credential;
+}
+
+/** El operador de Governance de v2, de `config() -> GovernanceConfig { admin, operator, treasury }`. */
+async function governanceOperator(rpc: RpcLike, config: Config, logger: Logger | undefined): Promise<string> {
+  const governance = config.contracts.governance;
+  const sim = await simulateCall(rpc, config, governance, "config", [], logger);
+  if (sdkRpc.Api.isSimulationError(sim)) {
+    throw withErrorContext(simulationErrorToRelayerError(sim, governance, config, logger, "config"), errorContext(config));
+  }
+  const operator = accountOrContract(structFields(sim.result?.retval)?.get("operator"));
+  if (operator === undefined) throw unexpectedReply(config, "config", logger);
+  return operator;
+}
+
+/**
+ * Governance dijo que el relayer no es la autoridad emisora del territorio.
+ * ¿Por qué? Si el operador de Governance sigue siendo la cuenta del relayer, el
+ * territorio tiene admin propio, y emite y revoca él. Si no, el relayer está
+ * mal configurado (o el admin de Governance cambió el operador): además de
+ * responderlo, va al log como error.
+ */
+async function notIssuingAuthority(
+  rpc: RpcLike,
+  config: Config,
+  error: RelayerError,
+  territoryId: string,
+  logger: Logger | undefined,
+): Promise<RelayerError> {
+  const operator = await governanceOperator(rpc, config, logger);
+  const details = { ...error.details, territoryId };
+  if (operator === config.signerAccount) {
+    const reason: NotIssuingReason = "territory_admin";
+    return new RelayerError("NOT_ISSUING_AUTHORITY", TERRITORY_ADMIN_MESSAGE, { ...details, reason });
+  }
+  logger?.error(
+    { contractId: config.contracts.governance, signerAccount: config.signerAccount, operator, territoryId },
+    "el operador de Governance ya no es la cuenta del relayer: no puede emitir ni revocar credenciales",
+  );
+  const reason: NotIssuingReason = "operator_changed";
+  return new RelayerError("NOT_ISSUING_AUTHORITY", OPERATOR_CHANGED_MESSAGE, { ...details, reason });
+}
+
+/**
+ * Lectura previa de una emisión o una revocación: simula la MISMA llamada que
+ * después firmará la cola y, si Governance la rechazaría, lanza aquí el error
+ * que daría el envío (ALREADY_RESIDENT, NOT_A_RESIDENT…). Si el rechazo es que
+ * el relayer no es la autoridad del territorio, dice por qué (ver arriba).
+ * Como `assertCanMintResident`, no es una garantía: el envío vuelve a simular.
+ */
+async function assertCredentialCall(
+  rpc: RpcLike,
+  config: Config,
+  method: "issue_credential" | "revoke_credential",
+  args: xdr.ScVal[],
+  territoryId: string,
+  logger: Logger | undefined,
+): Promise<void> {
+  const governance = config.contracts.governance;
+  const sim = await simulateCall(rpc, config, governance, method, args, logger);
+  if (sdkRpc.Api.isSimulationRestore(sim)) {
+    logger?.warn({ contractId: governance }, `${method} (lectura previa): requiere restaurar entradas archivadas`);
+    throw new RelayerError("RESTORE_REQUIRED", RESTORE_MESSAGE, { contractId: governance });
+  }
+  if (!sdkRpc.Api.isSimulationError(sim)) return;
+  const error = withErrorContext(simulationErrorToRelayerError(sim, governance, config, logger, `${method} (lectura previa)`), errorContext(config));
+  throw error.code === "NOT_ISSUING_AUTHORITY" ? await notIssuingAuthority(rpc, config, error, territoryId, logger) : error;
+}
+
+/**
+ * Lectura previa de `Governance.issue_credential(issuer, resident, territory_id)`
+ * con sus mismos argumentos: NOT_ISSUING_AUTHORITY si el relayer no es la
+ * autoridad del territorio (el contrato lo mira primero) y ALREADY_RESIDENT si
+ * la dirección ya tiene credencial, de ese o de otro territorio.
+ */
+export function assertCanIssueCredential(rpc: RpcLike, config: Config, args: xdr.ScVal[], territoryId: string, logger?: Logger): Promise<void> {
+  return assertCredentialCall(rpc, config, "issue_credential", args, territoryId, logger);
+}
+
+/**
+ * Lectura previa de `Governance.revoke_credential(issuer, resident)` con sus
+ * mismos argumentos: NOT_A_RESIDENT si la dirección ya no tiene credencial (el
+ * contrato lo mira primero) y NOT_ISSUING_AUTHORITY si el relayer no es la
+ * autoridad del territorio de esa credencial, `territoryId`.
+ */
+export function assertCanRevokeCredential(rpc: RpcLike, config: Config, args: xdr.ScVal[], territoryId: string, logger?: Logger): Promise<void> {
+  return assertCredentialCall(rpc, config, "revoke_credential", args, territoryId, logger);
 }
 
 /**

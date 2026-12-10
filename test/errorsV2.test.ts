@@ -120,10 +120,11 @@ describe("la tabla de v2 y el archivo de vectores", () => {
       ["pool.TerritoryExists", "TERRITORY_EXISTS", 409],
       ["pool.MerchantNotFound", "MERCHANT_NOT_FOUND", 404],
       ["pool.MerchantExists", "MERCHANT_EXISTS", 409],
+      ["governance.Unauthorized", "NOT_ISSUING_AUTHORITY", 403],
       ["governance.AlreadyResident", "ALREADY_RESIDENT", 409],
       ["governance.NotAResident", "NOT_A_RESIDENT", 404],
     ]);
-    for (const code of ["TERRITORY_NOT_FOUND", "TERRITORY_EXISTS", "MERCHANT_NOT_FOUND", "NOT_A_RESIDENT"] as const) {
+    for (const code of ["TERRITORY_NOT_FOUND", "TERRITORY_EXISTS", "MERCHANT_NOT_FOUND", "NOT_A_RESIDENT", "NOT_ISSUING_AUTHORITY"] as const) {
       expect(new RelayerError(code, "x").retryable, code).toBe(false);
     }
   });

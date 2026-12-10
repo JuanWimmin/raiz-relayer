@@ -6,11 +6,13 @@
  * sobrevive al proceso.
  *
  * El diario de tareas, las invitaciones, las llaves del operador, la auditoría
- * y el índice de eventos no tienen una versión propia en memoria: en
+ * (con las revocaciones de credenciales que se leen de ella) y el índice de
+ * eventos no tienen una versión propia en memoria: en
  * `memoryState` corren sobre una base SQLite en memoria, con el mismo esquema.
  * Así sus reglas están escritas una sola vez.
  */
 import { AuditLog } from "./audit/log.js";
+import { CredentialRevocations } from "./credentials/revocations.js";
 import { migrate } from "./db/migrate.js";
 import { type Db, openMemoryDatabase } from "./db/open.js";
 import { transaction } from "./db/tx.js";
@@ -38,6 +40,8 @@ export interface RelayerState {
   invites: InviteStore;
   /** Índice de eventos de los contratos: fuentes, eventos decodificados y huecos. */
   events: EventStore;
+  /** Revocaciones de credenciales de v2. Está suscrito al diario: cada revocación aplicada queda en la auditoría. */
+  revocations: CredentialRevocations;
   /**
    * Corre `fn` como una sola unidad sobre todo el estado: si lanza, no queda
    * nada de lo que escribió (ni cupos consumidos ni tareas registradas). `fn`
@@ -52,7 +56,10 @@ export interface StateOptions {
 }
 
 /** Lo que vive siempre en una base SQLite, sea un archivo o esté en memoria. */
-function onDatabase(db: Db, opts: StateOptions): Pick<RelayerState, "journal" | "audit" | "operatorKeys" | "invites" | "events"> {
+function onDatabase(
+  db: Db,
+  opts: StateOptions,
+): Pick<RelayerState, "journal" | "audit" | "operatorKeys" | "invites" | "events" | "revocations"> {
   const journal = new Journal(db, { now: opts.now });
   const audit = new AuditLog(db, { now: opts.now });
   const operatorKeys = new OperatorKeys(db, { audit, now: opts.now });
@@ -60,7 +67,9 @@ function onDatabase(db: Db, opts: StateOptions): Pick<RelayerState, "journal" | 
   journal.subscribe((job) => invites.onJobClosed(job));
   // El sobre de un canje cuya invitación ya no se puede canjear no se reenvía.
   journal.guardResend((attempt) => invites.haltReason(attempt.jobId) === undefined);
-  return { journal, audit, operatorKeys, invites, events: new EventStore(db, { now: opts.now }) };
+  const revocations = new CredentialRevocations({ audit });
+  journal.subscribe((job) => revocations.onJobClosed(job));
+  return { journal, audit, operatorKeys, invites, events: new EventStore(db, { now: opts.now }), revocations };
 }
 
 export function sqliteState(db: Db, opts: StateOptions = {}): RelayerState {

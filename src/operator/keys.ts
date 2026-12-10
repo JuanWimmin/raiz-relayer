@@ -24,8 +24,8 @@
  *  - `invites`: emitir, consultar y revocar invitaciones (src/routes/operator.ts).
  *  - `registry`: el registro del Pool de v2: dar de alta territorios
  *    (src/routes/territories.ts) y, más adelante, dar de baja comercios.
- *  - `credentials`: revocar credenciales de residente de v2. Ninguna ruta lo
- *    usa todavía.
+ *  - `credentials`: revocar credenciales de residente de v2
+ *    (src/routes/credentials.ts).
  * Una llave con un propósito que ninguna ruta usa se guarda, pero no sirve
  * para nada. Como un id no cambia de propósito y una clave pública no cambia
  * de id, cada propósito lleva su propio par de claves.

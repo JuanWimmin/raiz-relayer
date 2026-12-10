@@ -217,6 +217,12 @@ export const deregisterMerchantBody = z.strictObject({
 });
 export type DeregisterMerchantBody = z.infer<typeof deregisterMerchantBody>;
 
+/** `POST /v1/operator/credentials/revoke`: la dirección que tiene la credencial, una cuenta G… o un contrato C…. Estricto. */
+export const revokeCredentialBody = z.strictObject({
+  resident: z.string().refine((s) => StrKey.isValidEd25519PublicKey(s) || StrKey.isValidContract(s), "debe ser una cuenta G… o un contrato C…"),
+});
+export type RevokeCredentialBody = z.infer<typeof revokeCredentialBody>;
+
 export const listInvitesQuery = z.strictObject({
   batchId: batchId.optional(),
   issuerKeyId: operatorKeyId.optional(),

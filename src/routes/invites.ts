@@ -17,11 +17,18 @@
  *  4. El mismo código con la misma dirección de un canje en curso o terminado
  *     recibe el resultado de ese canje: el par (código, dirección) es su propia
  *     llave de idempotencia, y la cabecera `idempotency-key` no se lee.
- *  5. Lectura previa (en el servicio): si la dirección ya es residente, 409
- *     `ALREADY_RESIDENT` y el código no se gasta.
+ *  5. Lecturas previas (en el servicio), que rechazan sin gastar el código ni
+ *     el cupo. Con el esquema 1: si la dirección ya es residente, 409
+ *     `ALREADY_RESIDENT`. Con el esquema 2: si el territorio de la invitación
+ *     no existe en el Pool, 404 `TERRITORY_NOT_FOUND`; si el relayer no es la
+ *     autoridad que emite en ese territorio (tiene admin propio, o el operador
+ *     de Governance ya no es la cuenta del relayer), 403
+ *     `NOT_ISSUING_AUTHORITY`; y si la dirección ya tiene credencial, 409
+ *     `ALREADY_RESIDENT` (src/stellar/reads.ts).
  *  6. En una sola transacción: cupo global del día, reserva del código con una
- *     sentencia condicional y registro de la tarea. Después, `mint_resident`
- *     por la cola.
+ *     sentencia condicional y registro de la tarea. Después, por la cola, la
+ *     emisión: `mint_resident` con el esquema 1 e `issue_credential(cuenta del
+ *     operador, dirección, territorio)` con el esquema 2.
  *  7. Cuando al canje le llega su turno y firma su sobre, antes de dejar
  *     constancia de él y de enviarlo, se relee la invitación: si la revocaron
  *     mientras esperaba (o se retiró la llave que la emitió), responde 410, el
@@ -37,7 +44,9 @@
  * Qué cuenta como canje rechazado (paso 2): todo rechazo de los pasos 3 y 7, es
  * decir, todo lo que se rechaza por el estado del CÓDIGO. No cuentan un código
  * mal formado (no dice nada de ningún código real), `ALREADY_RESIDENT` (el
- * problema es la dirección), ni un fallo de la red o de un cupo. Si el canje no
+ * problema es la dirección), `TERRITORY_NOT_FOUND` ni `NOT_ISSUING_AUTHORITY`
+ * (el problema es el territorio o el relayer), ni un fallo de la red o de un
+ * cupo. Si el canje no
  * se aplicó y la respuesta iba a ser «reintenta», pero entretanto revocaron el
  * código o se retiró su llave, lo que se responde, y se cuenta, es ese rechazo.
  *
@@ -60,7 +69,7 @@ import { hashInviteCode, normalizeInviteCode } from "../invites/code.js";
 import { InviteRejected, REDEEM_JOB_KIND } from "../invites/store.js";
 import { OPERATOR_PURPOSE_INVITES } from "../operator/keys.js";
 import { parseBody, redeemInviteBody } from "../schemas.js";
-import type { AttemptJournal } from "../types.js";
+import type { AttemptJournal, TaskDetails } from "../types.js";
 
 export const INVITE_MALFORMED_MESSAGE =
   "El código de invitación no tiene la forma esperada: son 20 letras y números, en cuatro grupos de cinco. Revisa que esté completo y bien escrito.";
@@ -68,6 +77,8 @@ export const INVITE_MALFORMED_MESSAGE =
 export function registerInviteRoutes(app: FastifyInstance, ctx: RouteContext): void {
   const { state, limits, service } = ctx;
   const invites = state.invites;
+  /* Con v2 la credencial se emite con `issue_credential`; el esquema no cambia sin reiniciar. */
+  const issuesV2Credential = ctx.config.deploymentsSchema === 2;
   /* ¿Consta alguna llave de operador para invitaciones, activa o retirada? Las
    * llaves solo cambian al arrancar (`OperatorKeys.sync`, antes de montar las
    * rutas), así que se pregunta aquí, una vez, y ninguna petición toca la base
@@ -166,16 +177,17 @@ export function registerInviteRoutes(app: FastifyInstance, ctx: RouteContext): v
           invites.reserve(invite.id, accepted, address, req.id);
           jobId = accepted;
         },
-        run: (hooks) =>
-          service.mintResident(
-            { address, barrioId: invite.territoryId },
-            {
-              afterPreflight: (task) => {
-                const attempts = hooks.afterPreflight?.(task);
-                return typeof attempts === "object" ? guarded(attempts) : attempts;
-              },
+        run: (hooks) => {
+          const guardedHooks = {
+            afterPreflight: (task?: TaskDetails) => {
+              const attempts = hooks.afterPreflight?.(task);
+              return typeof attempts === "object" ? guarded(attempts) : attempts;
             },
-          ),
+          };
+          return issuesV2Credential
+            ? service.issueCredential({ address, territoryId: invite.territoryId }, guardedHooks)
+            : service.mintResident({ address, barrioId: invite.territoryId }, guardedHooks);
+        },
       });
       return { ok: true, txHash: result.txHash, ledger: result.ledger, territoryId: invite.territoryId };
     } catch (e) {

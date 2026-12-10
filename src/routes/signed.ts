@@ -1,9 +1,9 @@
 /**
  * Lo común de las rutas firmadas por el operador (src/operator/auth.ts): las
- * de invitaciones (src/routes/operator.ts) y las de registro
- * (src/routes/territories.ts y src/routes/merchants.ts). Cada módulo de rutas
- * se registra en un contexto propio de Fastify y lo monta con
- * `mountSignedContext`, que deja en él:
+ * de invitaciones (src/routes/operator.ts), las de registro
+ * (src/routes/territories.ts y src/routes/merchants.ts) y la de credenciales
+ * (src/routes/credentials.ts). Cada módulo de rutas se registra en un contexto
+ * propio de Fastify y lo monta con `mountSignedContext`, que deja en él:
  *
  *  - el cuerpo en bytes: aquí no se interpreta al llegar. La firma cubre los
  *    bytes EXACTOS del cuerpo, así que se conservan tal cual, se verifica la

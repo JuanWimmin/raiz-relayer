@@ -71,6 +71,10 @@ export type ErrorCode =
   | "INVITE_IN_USE"
   | "INVITE_ALREADY_ISSUED"
   | "OPERATOR_UNAUTHORIZED"
+  // Con v2, el relayer no es la autoridad que emite y revoca las credenciales
+  // de ese territorio: su admin propio, o un operador de Governance que ya no
+  // es la cuenta del relayer. Reintentar no cambia nada.
+  | "NOT_ISSUING_AUTHORITY"
   | "INTERNAL";
 
 export const HTTP_BY_CODE: Record<ErrorCode, number> = {
@@ -113,6 +117,7 @@ export const HTTP_BY_CODE: Record<ErrorCode, number> = {
   INVITE_IN_USE: 409,
   INVITE_ALREADY_ISSUED: 409,
   OPERATOR_UNAUTHORIZED: 401,
+  NOT_ISSUING_AUTHORITY: 403,
   INTERNAL: 500,
 };
 
@@ -331,7 +336,10 @@ export interface V2ErrorSpec {
  * Tiene exactamente los nombres de ese archivo, ni uno más
  * (test/errorsV2.test.ts). Casi todos son CONTRACT_ERROR (422); tienen código
  * propio los que la API distingue: el territorio, el comercio y la credencial
- * que no existen o que ya existen.
+ * que no existen o que ya existen, y el `Unauthorized` de Governance, que solo
+ * sale de emitir o revocar una credencial sin ser la autoridad de su territorio
+ * (NOT_ISSUING_AUTHORITY, 403: el canje y la revocación lo dicen así, y
+ * reintentar no cambia nada).
  *
  * Los mensajes describen la condición que comprueba el contrato (el código de
  * contracts/<contrato>/src en el monorepo), no la operación del relayer que lo
@@ -363,7 +371,7 @@ export const V2_CONTRACT_ERRORS: Readonly<Record<V2Contract, Readonly<Record<str
   },
   governance: {
     Unauthorized: {
-      code: "CONTRACT_ERROR",
+      code: "NOT_ISSUING_AUTHORITY",
       message:
         "Governance rechazó la llamada: quien emite o revoca la credencial no es la autoridad del territorio (su admin, o el operador si no tiene).",
     },
