@@ -765,7 +765,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): {
       vaultPerIpDaily: e.VAULT_PER_IP_DAILY,
       redeemFailuresPerIpPerHour: e.REDEEM_FAILURES_PER_IP_PER_HOUR,
     },
-    vaultEndpointsEnabled: e.VAULT_ENDPOINTS_ENABLED ?? true,
+    // Apagados por defecto desde la 0.5.0 (D-47): `/v1/vault/*` hay que encenderlo.
+    vaultEndpointsEnabled: e.VAULT_ENDPOINTS_ENABLED ?? false,
     logLevel: e.LOG_LEVEL,
     rolesByAddress,
     contracts,

@@ -2,7 +2,7 @@
 
 > **Solo testnet, sin auditoría de seguridad, no apto para dinero real.**
 
-La API HTTP de la versión 0.4.0: rutas, respuestas, errores, idempotencia y cupos. Quien integra la
+La API HTTP de la versión 0.5.0: rutas, respuestas, errores, idempotencia y cupos. Quien integra la
 app Android tiene además [`docs/SESION_B_APP.md`](SESION_B_APP.md), con lo que afecta al
 código Kotlin.
 
@@ -16,7 +16,7 @@ código Kotlin.
 | [`POST /v1/invites/redeem`](#post-v1invitesredeem--mint_resident-esquema-1-o-issue_credential-esquema-2) | el código de invitación | Emite la credencial de residente |
 | [`POST /v1/mint-resident`](#post-v1mint-resident-retirado-en-la-040) | — | Retirado: responde siempre `403 INVITE_REQUIRED` |
 | [`POST /v1/faucet`](#post-v1faucet--20-unidades-del-activo-del-faucet-faucet_amount_stroops) | ninguna | Envía 20 unidades del activo del faucet (con el esquema 1, el USDC de Blend en testnet) a una cuenta |
-| [`POST /v1/vault/deposit` y `POST /v1/vault/redeem`](#post-v1vaultdeposit-y-post-v1vaultredeem-extensión-fuera-del-sow) | ninguna | Mueven el fondo ocioso de un barrio entre líquido y Blend |
+| [`POST /v1/vault/deposit` y `POST /v1/vault/redeem`](#post-v1vaultdeposit-y-post-v1vaultredeem-extensión-fuera-del-sow) | ninguna | Mueven el fondo ocioso de un barrio entre líquido y Blend. Apagadas por defecto desde la 0.5.0 (`VAULT_ENDPOINTS_ENABLED`) |
 | [`POST /v1/operator/invites`, `GET /v1/operator/invites` y `POST /v1/operator/invites/revoke`](#rutas-del-operador-firmadas) | firma del operador | Emiten, consultan y revocan invitaciones |
 | [`POST /v1/operator/territories`](#post-v1operatorterritories--poolregister_territoryid-name-esquema-2) | firma del operador (llave `registry`) | Da de alta un territorio en el Pool de v2. Solo con un despliegue de esquema 2 |
 | [`POST /v1/operator/merchants/deregister`](#post-v1operatormerchantsderegister--poolderegister_merchantcaller-merchant-esquema-2) | firma del operador (llave `registry`) | Da de baja un comercio del Pool de v2. Solo con un despliegue de esquema 2. La baja que pide el propio comercio no pasa por el relayer |
@@ -206,11 +206,11 @@ Es lo que sondean el `[[http_service.checks]]` de `fly.toml` y el `HEALTHCHECK` 
                   "adminUsdcStroops": "3412750000", "remainingToday": 50 },
       "limits": { "faucetPerAddressMinutes": 10, "faucetDaily": 50, "registerDaily": 20, "mintDaily": 20, "vaultDaily": 20,
                   "faucetPerIpDaily": 10, "registerPerIpDaily": 10, "vaultPerIpDaily": 20, "redeemFailuresPerIpPerHour": 10 },
-      "vaultEndpoints": true, "queue": { "pending": 0 }, "jobs": { "inFlight": 0, "needsReview": 0 },
+      "vaultEndpoints": false, "queue": { "pending": 0 }, "jobs": { "inFlight": 0, "needsReview": 0 },
       "invites": { "enabled": true, "audience": "testnet:GBLS7PL5…", "rejected": { "malformed": 0, "unknown": 0 } },
       "audit": { "count": 42, "head": "<hex64>" },
       "events": { "enabled": true, "throughLedger": 6155229, "gaps": 0 },
-      "version": "0.4.0", "uptimeSeconds": 123 }
+      "version": "0.5.0", "uptimeSeconds": 123 }
 
 // Con un archivo de despliegue v2 (esquema 2): lo que cambia
 200 { …, "deploymentsSchema": 2, "release": "v0.5.0-alpha.1",
@@ -992,7 +992,12 @@ Cupo: 1 por address cada 10 min · 10/día por IP · 50/día global.
 ### `POST /v1/vault/deposit` y `POST /v1/vault/redeem` (extensión fuera del SOW)
 
 Necesarios para la pantalla Yield (`YieldViewModel`), que también firmaba como admin.
-`VAULT_ENDPOINTS_ENABLED=true` por defecto; con `false` responden `404 NOT_FOUND`.
+**Apagadas por defecto desde la 0.5.0** (`VAULT_ENDPOINTS_ENABLED`, D-47 del plan del SOW 2): sin
+`VAULT_ENDPOINTS_ENABLED=true` responden `404 NOT_FOUND` ("vault endpoints deshabilitados") sin
+gastar cupo, y `/v1/health` dice `vaultEndpoints: false`. La app 0.4.0 lo lee de ahí y deja "Mover
+fondos" en modo lectura; el APY y las posiciones los lee de la cadena y no dependen del relayer. La
+app de Fly `raiz-relayer` sigue en la 0.3.1, con la bóveda encendida. Encendidas con un despliegue
+de esquema 2, llaman a los contratos con la interfaz de v1, que con v2 no se ha probado.
 
 ```jsonc
 deposit req { "barrioId": "<hex64>", "amountStroops": "20000000" }  → Pool.deposit_idle_to_vault(admin, barrio_id, amount)
@@ -1052,7 +1057,7 @@ Aclaraciones:
   también con códigos buenos, hasta una hora después de su primer rechazo o hasta las 00:00 UTC, lo
   que llegue antes: la cuenta va por el seudónimo del día de la IP y a esa hora empieza de cero,
   aunque el `Retry-After` haya anunciado más ([qué no impide](threat-model.md#qué-no-impide)).
-- **Vault:** por defecto el cupo por IP (20) es igual al global (20), así que ahí una sola IP sí
+- **Vault** (si está encendida): por defecto el cupo por IP (20) es igual al global (20), así que ahí una sola IP sí
   puede gastar el cupo del día. Baja `VAULT_PER_IP_DAILY` si quieres el mismo reparto que en los
   demás.
 - El SOW dice "20/día global" para register/mint; se implementa como **20 por endpoint**

@@ -258,6 +258,9 @@ describe("SHA256SUMS y las notas", () => {
     expect(notes).toContain("El reporte de tests del que sale ese informe: los 3 tests pasan, y ninguno está saltado |");
     expect(notes).not.toMatch(/fallan/);
     expect(notes).toContain(`[la transacción](https://stellar.expert/explorer/testnet/tx/${TX})`);
+    // Dónde están las notas de la versión, con comillas dobles: en las notas no hay comillas angulares.
+    expect(notes).toContain(`Qué trae esta versión: "Notas de versión", en [\`README.md\`](https://github.com/alguien/raiz-relayer/blob/${TAG}/README.md).`);
+    expect(notes).not.toMatch(/[«»]/);
     expect(notes.endsWith("Lo generó este run: https://github.com/alguien/raiz-relayer/actions/runs/77\n")).toBe(true);
     // Cada adjunto tiene su fila, y no se nombra ninguno que no se adjunte.
     const rows = [...notes.matchAll(/^\| `([^`]+)` \|/gm)].map((m) => m[1]);
