@@ -88,13 +88,14 @@ Base `/v1`, todo en JSON. Ninguna ruta de la app pide credenciales; las del oper
 | `GET /v1/health` | la app y quien opera | Estado: red, cuenta y firmante, contratos, cupos, cola, invitaciones, auditoría e índice de eventos |
 | `GET /v1/events` | cualquiera | Los pagos y las ejecuciones que el relayer ha indexado, con los tramos en los que puede faltar algo |
 | `GET /v1/metrics/contribution` | cualquiera (el panel de la métrica) | La métrica del aporte en un tramo de ledgers, con sus dos conteos y si el índice lo cubre entero. Solo con un despliegue v2 |
-| `POST /v1/register-merchant` | la app | Registra un comercio en un barrio (`Pool.register_merchant`) |
+| `POST /v1/register-merchant` | la app | Registra un comercio en un barrio (`Pool.register_merchant`). Con un despliegue de esquema 2, en un territorio, con coordenadas en milésimas y un consentimiento de la lista `CONSENT_HASHES` |
 | `POST /v1/invites/redeem` | la app | Canjea un código de invitación por la credencial de residente (`Governance.mint_resident`) |
 | `POST /v1/mint-resident` | nadie | Retirado: responde siempre `403 INVITE_REQUIRED` |
 | `POST /v1/faucet` | la app | Envía 20 unidades del activo del faucet (con el esquema 1, el USDC de Blend en testnet) a una cuenta |
 | `POST /v1/vault/deposit` y `POST /v1/vault/redeem` | la app | Mueven el fondo ocioso de un barrio entre líquido y Blend |
 | `POST /v1/operator/invites`, `GET /v1/operator/invites` y `POST /v1/operator/invites/revoke` | el operador, con su llave `invites` | Emiten, consultan y revocan invitaciones |
 | `POST /v1/operator/territories` | el operador, con su llave `registry` | Da de alta un territorio en el Pool de v2 (`Pool.register_territory`). Solo con un despliegue de esquema 2 |
+| `POST /v1/operator/merchants/deregister` | el operador, con su llave `registry` | Da de baja un comercio del Pool de v2 (`Pool.deregister_merchant`). Solo con un despliegue de esquema 2. La baja que pide el propio comercio la firma su billetera en la app y no pasa por el relayer |
 
 Cuerpos, respuestas, códigos de error, idempotencia y cupos: [`docs/api.md`](docs/api.md).
 

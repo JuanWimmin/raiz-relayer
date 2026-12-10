@@ -304,12 +304,16 @@ o reemplazo de una fila— y cada fila encadena la anterior:
 | Rechazo de un código que existe (revocado, vencido, ya canjeado…) | la invitación y el motivo; **no** la dirección que lo intentó |
 | Petición de operador rechazada | solo si nombra una llave que consta, y hasta 20 por llave y hora; también con una llave de otro propósito |
 | Alta de un territorio aceptada (`territory.registration_accepted`, v2) | la llave que firmó, la petición, el territorio y su tarea; **no** el nombre, que queda en la tarea y en la cadena |
+| Registro de un comercio aceptado (`merchant.registration_accepted`, v2) | `client` como actor, la petición, la dirección del comercio, su territorio, el hash del consentimiento y la tarea; **nunca** el nombre ni las coordenadas |
+| Baja de un comercio aceptada (`merchant.deregistration_accepted`, v2) | la llave que firmó, la petición, la dirección del comercio y la tarea |
 | Cierre manual de una tarea (`jobs settle`) | la tarea, su hash y lo que se decidió |
 
 Los intentos con códigos mal formados o que nadie emitió **no** dejan evento: solo se cuentan
 (`invites.rejected` en `/v1/health`), para que desde fuera no se pueda inflar la tabla. El sujeto
-de un evento es el id de una invitación, de un lote, de una llave, de una tarea o de un territorio;
-nunca un código ni su hash.
+de un evento es el id de una invitación, de un lote, de una llave, de una tarea o de un territorio,
+o la dirección de un comercio; nunca un código ni su hash. Un evento de registro o de baja de un
+comercio dice que se aceptó y se puso en la cola, no que se aplicó: lo que pasó en la cadena lo
+dice su tarea (`jobs list`).
 
 ```bash
 node dist/cli.js audit verify                          # recorre la cadena
@@ -351,7 +355,7 @@ propósito: responden `401`, como sin firma, y el motivo (`wrong_purpose`) queda
 | Propósito | Para qué | Rutas |
 |---|---|---|
 | `invites` | Emitir, consultar y revocar invitaciones | `POST /v1/operator/invites`, `GET /v1/operator/invites`, `POST /v1/operator/invites/revoke` |
-| `registry` | El registro del Pool de v2: dar de alta territorios y, más adelante, dar de baja comercios | `POST /v1/operator/territories` (solo con un despliegue de esquema 2) |
+| `registry` | El registro del Pool de v2: dar de alta territorios y dar de baja comercios | `POST /v1/operator/territories` y `POST /v1/operator/merchants/deregister` (solo con un despliegue de esquema 2) |
 | `credentials` | Revocar credenciales de residente de v2 | ninguna todavía |
 
 Se declaran todas en la misma variable, una entrada por llave:
@@ -372,7 +376,8 @@ OPERATOR_KEYS='[
   cámbialo por `"registry"`. El propósito lo decide la entrada del relayer, no el par de claves.
 - **Retirar y comprometer** funcionan igual que con las de invitaciones
   ([si la llave del operador se compromete](#si-la-llave-del-operador-se-compromete)): una llave
-  retirada no vuelve. Retirar una llave `registry` no deshace los territorios que dio de alta.
+  retirada no vuelve. Retirar una llave `registry` no deshace los territorios que dio de alta ni
+  devuelve los comercios que dio de baja.
 - `invites.enabled` en `/v1/health` habla solo de las llaves `invites`. La audiencia
   (`invites.audience`) es la misma para todas las rutas firmadas.
 
@@ -442,6 +447,71 @@ Cada ejecución firma de nuevo (otro nonce), así que repetirla es seguro:
 
 Cada alta aceptada deja en la [auditoría](#auditoría) un evento `territory.registration_accepted`,
 con la llave, la petición, el territorio y la tarea.
+
+## Dar de baja un comercio (v2)
+
+Con un despliegue de esquema 2 un comercio sale del Pool de dos maneras:
+
+- **Lo pide el propio comercio**, desde la app: su billetera firma `deregister_merchant` con el
+  comercio como `caller`. Esa baja no pasa por el relayer, y aquí no hay nada que hacer.
+- **Lo decide el operador**: con una petición firmada por una llave `registry`
+  ([arriba](#llaves-del-operador-y-sus-propósitos)) a `POST /v1/operator/merchants/deregister`.
+  El relayer la envía como `Pool.deregister_merchant(caller, merchant)`, con `caller` = la cuenta
+  del operador, y el Pool emite `merchant_removed` con `by_merchant: false`. Con el esquema 1 la ruta
+  no existe (`404`).
+
+Un comercio dado de baja puede registrarse otra vez con `POST /v1/register-merchant`. Es también
+la forma de cambiar sus datos: el Pool no sobrescribe un comercio que existe.
+
+**Enviar la baja.** Todavía no hay una orden del CLI para esto. Como en el
+[alta de un territorio](#dar-de-alta-un-territorio-v2), desde el clon donde corre el CLI y con las
+variables de la [puesta en marcha](#puesta-en-marcha-una-vez) apuntando a la llave `registry`:
+
+```bash
+export RAIZ_OPERATOR_KEY_ID=op-registro-2026-12
+export RAIZ_OPERATOR_SECRET_FILE=~/raiz-registro.secret
+node --input-type=module -e '
+import { readFileSync } from "node:fs";
+import { Keypair } from "@stellar/stellar-sdk";
+import { signOperatorRequest } from "./dist/operator/auth.js";
+const [merchant] = process.argv.slice(1);
+const body = JSON.stringify({ merchant });
+const path = "/v1/operator/merchants/deregister";
+const keypair = Keypair.fromSecret(readFileSync(process.env.RAIZ_OPERATOR_SECRET_FILE, "utf8").trim());
+const headers = signOperatorRequest(keypair, {
+  keyId: process.env.RAIZ_OPERATOR_KEY_ID, audience: process.env.RAIZ_OPERATOR_AUDIENCE,
+  method: "POST", path, body: Buffer.from(body, "utf8"),
+});
+const res = await fetch(process.env.RAIZ_RELAYER_URL + path, {
+  method: "POST", headers: { ...headers, "content-type": "application/json" }, body, redirect: "error",
+});
+console.log(res.status, await res.text());
+' GABC…comercio
+# 200 {"ok":true,"txHash":"…","ledger":…,"merchant":{"address":"GABC…comercio"}}
+```
+
+Cada ejecución firma de nuevo (otro nonce), así que repetirla es seguro:
+
+- **`200`**: baja hecha.
+- **`404 MERCHANT_NOT_FOUND`**: el comercio **no está** en el Pool: ya se había dado de baja —por un
+  envío anterior cuya respuesta no llegó, o por el propio comercio— o nunca se registró. No hay que
+  hacer nada más. Antes de responder así no se firma nada.
+- **`503 TX_TIMEOUT`**: un sobre está en vuelo. Repite al cabo de unos segundos; el relayer no firma
+  otro mientras no sepa qué pasó con ese. Si era esta misma baja y se aplicó, la repetición responde
+  `404`.
+- **`401`**: la llave no es `registry`, no está activa, la audiencia no es la del relayer o el reloj
+  de la máquina se desvió más de 120 s.
+- **`400 VALIDATION_ERROR`**: el cuerpo no es `{ "merchant": "G…|C…" }`.
+- **`422 CONTRACT_ERROR`** con `details.name` `Unauthorized`: la cuenta con la que firma el relayer
+  ya no es la del operador del Pool (por ejemplo, tras [rotar la cuenta del operador](#runbook-rotar-la-cuenta-del-operador-v2)
+  sin actualizar el relayer).
+
+La ruta no lee la cabecera `idempotency-key` ni guarda una llave: cada petición es una baja nueva, y
+la que llega cuando el comercio ya no está responde `404`
+([por qué](api.md#post-v1operatormerchantsderegister--poolderegister_merchantcaller-merchant-esquema-2)).
+Cada baja aceptada deja en la [auditoría](#auditoría) un evento `merchant.deregistration_accepted`,
+con la llave, la petición, el comercio y la tarea. Si dos bajas del mismo comercio se aceptaron a
+la vez, quedan dos eventos y una sola baja en la cadena: la otra tarea termina en `404`.
 
 ## Índice de eventos
 

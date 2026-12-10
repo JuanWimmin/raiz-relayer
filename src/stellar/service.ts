@@ -42,11 +42,13 @@ import type { Journal } from "../journal/store.js";
 import type { Logger } from "../logger.js";
 import { SerialQueue } from "../queue.js";
 import type {
+  DeregisterMerchantInput,
   FaucetInput,
   FaucetResult,
   HealthSnapshot,
   MintResidentInput,
   RegisterMerchantInput,
+  RegisterMerchantV2Input,
   RegisterTerritoryInput,
   ServiceHooks,
   StellarService,
@@ -60,9 +62,11 @@ import {
   bytes32FromHex,
   bytes32ToScVal,
   i128ToScVal,
+  i32ToScVal,
   merchantDataToScVal,
   stringToScVal,
   stroopsToDecimal,
+  symbolToScVal,
 } from "./encode.js";
 import {
   VERIFIED_PROTOCOL,
@@ -227,6 +231,51 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
         });
       }
       return run(sorobanSpec(config.contracts.pool, "register_merchant", [data]), hooks);
+    },
+
+    // ─── Comercios con el esquema 2 (R3) ─────────────────────────────────────
+
+    async registerMerchantV2(input: RegisterMerchantV2Input, hooks?: ServiceHooks): Promise<SubmitResult> {
+      // `register_merchant(merchant, territory_id, name, category, lat_e3,
+      // lng_e3, consent)` de v2: la autoriza `require_operator`, que mira la
+      // cuenta del operador, el origen de la transacción.
+      const args = [
+        addressToScVal(input.address),
+        bytes32ToScVal(bytes32FromHex(input.territoryId)),
+        stringToScVal(input.name),
+        symbolToScVal(input.category),
+        i32ToScVal(input.latE3),
+        i32ToScVal(input.lngE3),
+        bytes32ToScVal(bytes32FromHex(input.consent)),
+      ];
+      // Lecturas previas, fuera de la cola y en el orden del contrato: primero
+      // el territorio, después el comercio. Se responden aquí, sin registrar la
+      // tarea, sin gastar cupo y sin firmar nada.
+      if (!(await territoryExists(clients.rpc, config, input.territoryId, logger))) {
+        throw new RelayerError("TERRITORY_NOT_FOUND", "El territorio no existe en el Pool.", { territoryId: input.territoryId });
+      }
+      if (await merchantExists(clients.rpc, config, input.address, logger)) {
+        throw new RelayerError(
+          "MERCHANT_EXISTS",
+          "El comercio ya está registrado en el Pool. Para cambiar sus datos hay que darlo de baja y registrarlo de nuevo.",
+          { address: input.address },
+        );
+      }
+      return run(sorobanSpec(config.contracts.pool, "register_merchant", args), hooks);
+    },
+
+    async deregisterMerchant(input: DeregisterMerchantInput, hooks?: ServiceHooks): Promise<SubmitResult> {
+      // `deregister_merchant(caller, merchant)` de v2: la pide la cuenta firmante,
+      // que es la del operador (`require_operator_or`), y la autoriza el origen
+      // de la transacción. La baja que pide el propio comercio la firma su
+      // billetera en la app: no pasa por aquí.
+      const args = [addressToScVal(signerAccount), addressToScVal(input.merchant)];
+      // Lectura previa, fuera de la cola: un comercio que no está se responde
+      // aquí, sin registrar la tarea ni firmar nada.
+      if (!(await merchantExists(clients.rpc, config, input.merchant, logger))) {
+        throw new RelayerError("MERCHANT_NOT_FOUND", "El comercio no está registrado en el Pool.", { merchant: input.merchant });
+      }
+      return run(sorobanSpec(config.contracts.pool, "deregister_merchant", args), hooks);
     },
 
     async registerTerritory(input: RegisterTerritoryInput, hooks?: ServiceHooks): Promise<SubmitResult> {

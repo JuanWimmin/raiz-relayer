@@ -68,6 +68,8 @@ export function fakeService(overrides: Partial<StellarService> = {}): StellarSer
   const health: HealthSnapshot = { protocolVersion: 28, latestLedger: 100, signerAssetStroops: "3412750000", signerAuthorized: true };
   return {
     registerMerchant: vi.fn(okWith(TX)),
+    registerMerchantV2: vi.fn(okWith(TX)),
+    deregisterMerchant: vi.fn(okWith(TX)),
     registerTerritory: vi.fn(okWith(TX)),
     mintResident: vi.fn(okWith(TX)),
     faucet: vi.fn(okWith(FAUCET_TX)),

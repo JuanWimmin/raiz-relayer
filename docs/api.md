@@ -12,13 +12,14 @@ código Kotlin.
 | [`GET /v1/health`](#get-v1health-público-cache-10-s) | ninguna | Estado del relayer y de su cuenta en la red |
 | [`GET /v1/events`](#get-v1events-público-sin-red) | ninguna | Los pagos y las ejecuciones indexados, con los tramos en los que puede faltar algo |
 | [`GET /v1/metrics/contribution`](#get-v1metricscontribution-público-sin-red) | ninguna | La métrica del aporte en un tramo de ledgers: los pagos, los que llevaban el aporte encendido y la proporción. Solo con un despliegue v2 |
-| [`POST /v1/register-merchant`](#post-v1register-merchant--poolregister_merchantmerchantdata) | ninguna | Registra un comercio en un barrio |
+| [`POST /v1/register-merchant`](#post-v1register-merchant--poolregister_merchantmerchantdata) | ninguna | Registra un comercio en un barrio. Con un despliegue de esquema 2, [otro cuerpo](#post-v1register-merchant--poolregister_merchantmerchant-territory_id-name-category-lat_e3-lng_e3-consent-esquema-2): territorio, coordenadas en milésimas y consentimiento |
 | [`POST /v1/invites/redeem`](#post-v1invitesredeem--governancemint_residentbarrio_admin-resident-territorio) | el código de invitación | Emite la credencial de residente |
 | [`POST /v1/mint-resident`](#post-v1mint-resident-retirado-en-la-040) | — | Retirado: responde siempre `403 INVITE_REQUIRED` |
 | [`POST /v1/faucet`](#post-v1faucet--20-unidades-del-activo-del-faucet-faucet_amount_stroops) | ninguna | Envía 20 unidades del activo del faucet (con el esquema 1, el USDC de Blend en testnet) a una cuenta |
 | [`POST /v1/vault/deposit` y `POST /v1/vault/redeem`](#post-v1vaultdeposit-y-post-v1vaultredeem-extensión-fuera-del-sow) | ninguna | Mueven el fondo ocioso de un barrio entre líquido y Blend |
 | [`POST /v1/operator/invites`, `GET /v1/operator/invites` y `POST /v1/operator/invites/revoke`](#rutas-del-operador-firmadas) | firma del operador | Emiten, consultan y revocan invitaciones |
 | [`POST /v1/operator/territories`](#post-v1operatorterritories--poolregister_territoryid-name-esquema-2) | firma del operador (llave `registry`) | Da de alta un territorio en el Pool de v2. Solo con un despliegue de esquema 2 |
+| [`POST /v1/operator/merchants/deregister`](#post-v1operatormerchantsderegister--poolderegister_merchantcaller-merchant-esquema-2) | firma del operador (llave `registry`) | Da de baja un comercio del Pool de v2. Solo con un despliegue de esquema 2. La baja que pide el propio comercio no pasa por el relayer |
 
 **CORS solo en tres lecturas, y solo con un despliegue v2.** `GET /v1/events`,
 `GET /v1/metrics/contribution` y `GET /v1/health` llevan `Access-Control-Allow-Origin: *`: una
@@ -76,6 +77,9 @@ el hash.
 y repetirlo devuelve siempre lo que pasó con ese canje. `POST /v1/operator/territories` tampoco: va
 firmada y la firma no cubre la cabecera, así que su llave es el alta misma, el territorio y su nombre
 ([cómo se reenvía](#post-v1operatorterritories--poolregister_territoryid-name-esquema-2)).
+`POST /v1/operator/merchants/deregister` tampoco la lee, y no tiene llave: cada petición es una
+baja nueva, y repetir una que ya se aplicó responde `404 MERCHANT_NOT_FOUND`
+([cómo se reenvía](#post-v1operatormerchantsderegister--poolderegister_merchantcaller-merchant-esquema-2)).
 
 ### Envelope
 
@@ -90,7 +94,7 @@ firmada y la firma no cubre la cabecera, así que su llave es el alta misma, el 
 
 | HTTP | `error.code` | Cuándo |
 |---|---|---|
-| 400 | `VALIDATION_ERROR` | body inválido (`details` con el campo) |
+| 400 | `VALIDATION_ERROR` | body inválido (`details` con el campo). Con el esquema 2, también un `latE6` o un `lngE6` en el registro de un comercio, con un mensaje que lo dice |
 | 400 | `INVITE_MALFORMED` | el código de invitación no tiene la forma de uno o su símbolo de control no cuadra (un error de tecleo). No se busca ni cuenta como intento |
 | 401 | `OPERATOR_UNAUTHORIZED` | una ruta `/v1/operator/*` sin firma válida. Siempre con el mismo mensaje; el motivo va al log |
 | 403 | `INVITE_REQUIRED` | `POST /v1/mint-resident`: desde la 0.4.0 la credencial solo se emite canjeando una invitación |
@@ -98,12 +102,12 @@ firmada y la firma no cubre la cabecera, así que su llave es el alta misma, el 
 | 404 | `BARRIO_NOT_FOUND` | Pool #6 |
 | 404 | `BARRIO_ADMIN_NOT_SET` | Governance #4 |
 | 404 | `ACCOUNT_NOT_FOUND` | faucet a G… sin crear (Horizon 404 / SAC #6) → "usa friendbot primero"; faucet a C… cuyo contrato no está desplegado |
-| 404 | `NOT_FOUND` | ruta inexistente (o `/v1/vault/*` con `VAULT_ENDPOINTS_ENABLED=false`, o `/v1/operator/territories` con el esquema 1) |
-| 404 | `TERRITORY_NOT_FOUND` | (esquema 2) Pool `TerritoryNotFound` (#102): el territorio no existe |
-| 404 | `MERCHANT_NOT_FOUND` | (esquema 2) Pool `MerchantNotFound` (#104): el comercio no está registrado |
+| 404 | `NOT_FOUND` | ruta inexistente (o `/v1/vault/*` con `VAULT_ENDPOINTS_ENABLED=false`, o `/v1/operator/territories` y `/v1/operator/merchants/deregister` con el esquema 1). Con el esquema 2 y `CONSENT_HASHES` vacía, también `POST /v1/register-merchant`, con un mensaje propio: el registro de comercios está apagado |
+| 404 | `TERRITORY_NOT_FOUND` | (esquema 2) Pool `TerritoryNotFound` (#102): el territorio no existe. En el registro de un comercio lo dice la lectura previa `get_territory`, sin firmar nada |
+| 404 | `MERCHANT_NOT_FOUND` | (esquema 2) Pool `MerchantNotFound` (#104): el comercio no está registrado. En la baja lo dice la lectura previa `get_merchant`, sin firmar nada; en un reenvío de la baja es la señal de que [ya estaba hecha](#post-v1operatormerchantsderegister--poolderegister_merchantcaller-merchant-esquema-2) |
 | 404 | `NOT_A_RESIDENT` | (esquema 2) Governance `NotAResident` (#203): la dirección no tiene credencial, o la tiene de otro territorio |
 | 409 | `ALREADY_RESIDENT` | Governance #5 (en v2, `AlreadyResident`, #202): la dirección ya tiene credencial. En el canje lo detecta la lectura previa, y el código no se gasta |
-| 409 | `MERCHANT_EXISTS` | preflight `get_merchant`: ya registrado, no se sobrescribe. En v2 también Pool `MerchantExists` (#105) |
+| 409 | `MERCHANT_EXISTS` | preflight `get_merchant`: ya registrado, no se sobrescribe. En v2 también Pool `MerchantExists` (#105); para cambiar los datos de un comercio hay que darlo de baja y registrarlo otra vez |
 | 409 | `TERRITORY_EXISTS` | (esquema 2) el territorio ya está registrado: la lectura previa `get_territory` en el alta, o Pool `TerritoryExists` (#103). En un reenvío del alta es la señal de que [ya estaba](#post-v1operatorterritories--poolregister_territoryid-name-esquema-2) |
 | 409 | `INVITE_ALREADY_REDEEMED` | el código ya lo canjeó otra dirección |
 | 409 | `INVITE_IN_USE` | otra dirección lo está canjeando ahora mismo. **Reintentable**: si ese canje no se completa, el código vuelve a quedar libre |
@@ -115,6 +119,7 @@ firmada y la firma no cubre la cabecera, así que su llave es el alta misma, el 
 | 422 | `NO_TRUSTLINE` | G… sin trustline al activo del faucet (preflight Horizon / `op_no_trust` / SAC #13). El mensaje nombra el activo (`USDC`, `EURC`…) |
 | 422 | `TRUSTLINE_DEAUTHORIZED` | SAC #11 / `op_not_authorized`: la trustline al activo del faucet está desautorizada |
 | 422 | `IDEMPOTENCY_MISMATCH` | misma `idempotency-key`, body distinto |
+| 422 | `CONSENT_NOT_ALLOWED` | (esquema 2) `POST /v1/register-merchant`: el `consent` no está en la lista `CONSENT_HASHES` del relayer (`details.consent`). No se lee la cadena, no se gasta cupo y no se firma nada |
 | 422 | `CONTRACT_ERROR` | otro error de contrato; `details.contract`, `details.contractCode`, `details.name?` ([con el esquema 2](#errores-de-los-contratos-de-v2)) |
 | 429 | `RATE_LIMITED` | `details.retryAfterSeconds` + header **`Retry-After`**. En los cupos de los `POST`, `details.limit` (y el mensaje) dicen cuál se agotó: `… de esta red/IP` (el diario de tu IP), `… global` (el diario de todos), `faucet por address` o `canjes rechazados desde esta red/IP` |
 | 502 | `UNAUTHORIZED_ADMIN` | El relayer no puede actuar como admin (mal configurado): #3 en Pool/Governance/adapter (esquema 1), o la red rechaza su firma (`txBadAuth` / `opBadAuth`) porque la clave del relayer (`RELAYER_SIGNER_SECRET`) no está autorizada para firmar por la cuenta firmante (`details.txResult`, `details.admin` —la cuenta firmante: en v2, la del operador—, `details.signer`) → [rotación](operations.md#runbook-rotación-de-la-clave-del-admin) |
@@ -568,6 +573,70 @@ req  { "address": "G…|C…", "name": "Cafe Don Aurelio" /* 2..40 */, "barrioId
 existencia, por eso el preflight `get_merchant` devuelve `409` (re-registrar = intervención manual
 del admin). Cupo: 10/día por IP · 20/día global.
 
+Este es el cuerpo con un despliegue de esquema 1, el de la 0.4.0. Con el esquema 2 la misma ruta
+pide [otro](#post-v1register-merchant--poolregister_merchantmerchant-territory_id-name-category-lat_e3-lng_e3-consent-esquema-2),
+y este responde `400`.
+
+### `POST /v1/register-merchant` → `Pool.register_merchant(merchant, territory_id, name, category, lat_e3, lng_e3, consent)` (esquema 2)
+
+Nueva en la 0.5.0. Con un despliegue de esquema 2, el registro de un comercio lleva el territorio,
+las coordenadas en milésimas de grado y el hash del consentimiento que aceptó. Lo firma la cuenta
+firmante (el operador), que es la que el contrato exige.
+
+```jsonc
+req  { "address": "G…|C…", "territoryId": "<hex64>", "name": "Panadería La Esquina" /* opcional: "" o 2..40 */,
+       "category": "panaderia" /* Symbol: 1..32 de [A-Za-z0-9_] */,
+       "latE3": 4597 /* [-90000, 90000] */, "lngE3": -74072 /* [-180000, 180000] */,
+       "consent": "<hex64: SHA-256 del manifiesto de consentimiento>" }
+200  { "ok": true, "txHash": "…", "ledger": n, "merchant": { "address": "…", "territoryId": "<hex64>" } }
+400  VALIDATION_ERROR                 un campo que falta, de más o mal formado; un latE6 o un lngE6; una coordenada con decimales
+404  NOT_FOUND                        CONSENT_HASHES vacía: el registro de comercios está apagado
+404  TERRITORY_NOT_FOUND              el territorio no existe (details.territoryId); no se firma nada
+409  MERCHANT_EXISTS                  el comercio ya está registrado (details.address); no se firma nada
+422  CONSENT_NOT_ALLOWED              el consent no está en CONSENT_HASHES (details.consent); no se firma nada
+422  CONTRACT_ERROR                   lo rechazó el Pool (details.name)
+429  RATE_LIMITED · 502 UNAUTHORIZED_ADMIN · TX_FAILED · 503 TX_TIMEOUT · TX_EXPIRED · RPC_UNREACHABLE · QUEUE_FULL · TX_OUTCOME_UNKNOWN
+```
+
+- **El cuerpo es estricto**: un campo de más o que falta es `400`, sin leer la cadena ni gastar
+  cupo. `territoryId` y `consent` son hex de 64 caracteres, en mayúsculas o minúsculas (al contrato
+  van los mismos 32 bytes).
+- **Las coordenadas van en milésimas de grado**, enteras: `latE3` en [−90 000, 90 000] y `lngE3`
+  en [−180 000, 180 000]. Una milésima de grado son unos 110 m. Una coordenada con decimales es
+  `400`, y también un `latE6` o un `lngE6` —las coordenadas de v1, en millonésimas—, aunque vengan
+  además `latE3` y `lngE3`, con un mensaje que lo dice: con el esquema 2 el relayer nunca recibe ni
+  reenvía una coordenada más precisa que la milésima (TM-V2-01, en el
+  [modelo de amenazas](threat-model.md#interfaz-v2)).
+- **El nombre es opcional.** Sin él, o vacío, al contrato va la cadena vacía. Si viene, de 2 a 40
+  caracteres, contados como caracteres (puntos de código) y no como bytes, sin recortar espacios y
+  en texto Unicode bien formado: las reglas del Pool.
+- **La categoría** es un `Symbol` de Soroban: de 1 a 32 letras sin tilde, cifras o guiones bajos.
+  El Pool no tiene una lista de categorías. La vacía, que el contrato aceptaría, el relayer no la
+  admite.
+- **El consentimiento** es el SHA-256 de los bytes del manifiesto de consentimiento que la app le
+  mostró al comercio. Tiene que estar en la lista `CONSENT_HASHES` del relayer
+  ([despliegue](deployment.md#variables-de-entorno)): si no, `422 CONSENT_NOT_ALLOWED`, sin leer la
+  cadena ni gastar cupo (TM-V2-03). Un hash a cero no es un consentimiento: `400`. **Con la lista
+  vacía la ruta está apagada**: responde `404 NOT_FOUND` con un mensaje que nombra
+  `CONSENT_HASHES`, lleve lo que lleve el cuerpo, y el resto del relayer funciona.
+- **Antes de firmar**, dos lecturas, en el orden del contrato: `get_territory` (si el territorio no
+  existe, `404 TERRITORY_NOT_FOUND`) y `get_merchant` (si el comercio ya existe, `409
+  MERCHANT_EXISTS`). Ninguna gasta cupo ni deja tarea. Nada se sobrescribe: para cambiar los datos
+  de un comercio hay que [darlo de baja](#post-v1operatormerchantsderegister--poolderegister_merchantcaller-merchant-esquema-2)
+  y registrarlo de nuevo.
+- **Cupos**: los de v1, 10 al día por IP y 20 al día en total ([Límites y cupos](#límites-y-cupos)).
+- **`idempotency-key`**, como en las demás rutas de la app. Con la misma llave, otro nombre u otras
+  coordenadas son otro cuerpo: `422 IDEMPOTENCY_MISMATCH`.
+- **El nombre y las coordenadas no quedan en el relayer** (TM-V2-02): ni en el log ni en la
+  auditoría. De la tarea, el diario guarda la dirección, el territorio, la categoría y el
+  consentimiento, y la huella de la petición, que es un hash del cuerpo entero. El sobre firmado sí
+  los lleva, porque son los argumentos de la llamada, y se borra con su tarea
+  ([inventario de datos](data-inventory.md#lo-que-queda-en-la-base)). En la cadena quedan
+  públicos: el nombre en los datos del comercio y las coordenadas en el evento
+  `merchant_registered`.
+- El relayer comprueba que el hash del consentimiento esté en la lista, no que el comercio lo haya
+  aceptado: eso lo declara quien llama, como el resto del cuerpo.
+
 ### `POST /v1/invites/redeem` → `Governance.mint_resident(barrio_admin, resident, territorio)`
 
 ```jsonc
@@ -614,7 +683,8 @@ credenciales está cerrada.
 ### Rutas del operador (firmadas)
 
 Van firmadas por el operador, cada grupo con las llaves de un **propósito**: las de invitaciones,
-con una llave `invites`; el [alta de territorios](#post-v1operatorterritories--poolregister_territoryid-name-esquema-2),
+con una llave `invites`; el [alta de territorios](#post-v1operatorterritories--poolregister_territoryid-name-esquema-2)
+y la [baja de comercios](#post-v1operatormerchantsderegister--poolderegister_merchantcaller-merchant-esquema-2),
 con una `registry`. Una llave de un propósito no sirve en las rutas de otro: responden `401`, como
 sin firma. Cómo se declara cada llave: [Llaves del operador](operations.md#llaves-del-operador-y-sus-propósitos).
 
@@ -752,6 +822,56 @@ El cuerpo que se envía tiene que ser, byte a byte, el que se firmó (`--data-bi
 puede quitar saltos de línea). Cómo firmarlo en la práctica:
 [Dar de alta un territorio](operations.md#dar-de-alta-un-territorio-v2).
 
+### `POST /v1/operator/merchants/deregister` → `Pool.deregister_merchant(caller, merchant)` (esquema 2)
+
+Nueva en la 0.5.0. Da de baja un comercio del Pool de v2, firmada con una llave del operador de
+propósito `registry`, la misma del alta de territorios. **Solo existe con un despliegue de esquema
+2**: con el 1 responde `404 NOT_FOUND`, como cualquier ruta que no existe, y no mira la firma.
+
+**La baja que pide el propio comercio no pasa por el relayer.** El Pool deja darse de baja al
+propio comercio: esa transacción la firma su billetera en la app (`deregister_merchant` con el
+comercio como `caller`), y el relayer no la ve. Esta ruta es la baja que decide el operador.
+
+```jsonc
+req  { "merchant": "G…|C…" }
+200  { "ok": true, "txHash": "…", "ledger": n, "merchant": { "address": "G…|C…" } }
+400  VALIDATION_ERROR                 un campo de más o que falta, o un merchant que no es una dirección; no se firma nada
+401  OPERATOR_UNAUTHORIZED            sin firma válida, o con una llave que no es de `registry`
+404  MERCHANT_NOT_FOUND               el comercio no está registrado (details.merchant); no se firma nada
+422  CONTRACT_ERROR                   lo rechazó el Pool (details.name); `Unauthorized` si la cuenta firmante ya no es la del operador
+502  UNAUTHORIZED_ADMIN · TX_FAILED · 503 TX_TIMEOUT · TX_EXPIRED · RPC_UNREACHABLE · QUEUE_FULL · TX_OUTCOME_UNKNOWN   como en cualquier envío
+```
+
+- **Antes de firmar**, una lectura de `get_merchant`: si el comercio no está, `404
+  MERCHANT_NOT_FOUND` sin firmar ni dejar tarea. Después, `deregister_merchant(caller, merchant)`
+  por la cola y el [diario de tareas](operations.md#diario-de-tareas), con `caller` = la cuenta
+  firmante (el operador), que es quien la autoriza.
+- **Lo que queda**: el Pool borra el comercio y emite `merchant_removed` con `by_merchant: false`.
+  En la [auditoría](operations.md#auditoría), un evento `merchant.deregistration_accepted` con la
+  llave que firmó, la petición, el comercio y la tarea.
+- **Sin cupos propios.** Va firmada; queda solo bajo el limitador por IP y minuto.
+
+**Sin llave de idempotencia, y repetir es seguro.** La cabecera `idempotency-key` no se lee (la
+firma no la cubre) y cada petición es una baja nueva. No hace falta más: una baja no se aplica dos
+veces, porque la segunda encuentra que el comercio ya no está. La firma lleva un nonce de un solo
+uso: reenviar la misma petición, byte a byte, responde `401`. Si la respuesta se perdió, se firma
+**otra vez el mismo cuerpo** (otro nonce, otro timestamp) y se envía:
+
+| Lo que pasó con la primera | Lo que responde el reenvío |
+|---|---|
+| Se aplicó | `404 MERCHANT_NOT_FOUND`: el comercio ya está de baja. No hay que hacer nada más |
+| Sigue en vuelo | un `503` reintentable (`TX_TIMEOUT`): el relayer no firma otro sobre mientras el primero pueda aplicarse. Se vuelve a enviar al cabo de unos segundos |
+| Falló sin aplicarse | la baja se hace ahora |
+
+Dos bajas a la vez del mismo comercio acaban en un solo sobre: la segunda responde `404
+MERCHANT_NOT_FOUND` al simular el suyo. Una llave natural, la del comercio, no serviría: si el
+comercio vuelve a registrarse, el reenvío de una baja antigua devolvería el `200` de la anterior
+sin hacer nada.
+
+Se firma igual que el [alta de un territorio](#post-v1operatorterritories--poolregister_territoryid-name-esquema-2),
+con la ruta `/v1/operator/merchants/deregister` en la cuarta línea. Paso a paso:
+[Dar de baja un comercio](operations.md#dar-de-baja-un-comercio-v2).
+
 ### `POST /v1/faucet` → 20 unidades del activo del faucet (`FAUCET_AMOUNT_STROOPS`)
 
 ```jsonc
@@ -799,8 +919,8 @@ Montos como **string decimal** (i128, stroops con 7 decimales). Solo mueven fond
 | `POST /v1/faucet` | 1 cada 10 min | por `address` |
 | `POST /v1/faucet` | 10/día (UTC) | por IP |
 | `POST /v1/faucet` | 50/día (UTC) | global |
-| `POST /v1/register-merchant` | 10/día (UTC) | por IP |
-| `POST /v1/register-merchant` | 20/día (UTC) | global |
+| `POST /v1/register-merchant` (los dos esquemas) | 10/día (UTC) | por IP |
+| `POST /v1/register-merchant` (los dos esquemas) | 20/día (UTC) | global |
 | `POST /v1/invites/redeem` | 20 credenciales/día (UTC) | global |
 | `POST /v1/invites/redeem` | 10 canjes rechazados/hora | por IP; los canjes que salen bien no cuentan |
 | `POST /v1/vault/*` | 20/día (UTC) conjunto | por IP |

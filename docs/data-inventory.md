@@ -23,7 +23,9 @@ contratos por su cuenta no está aquí.
 | Ruta | Qué manda el cliente | Qué queda en el relayer | Qué va a la cadena |
 |---|---|---|---|
 | `POST /v1/faucet` | una dirección | la dirección, en la tarea y en su cupo | un pago del activo del faucet (USDC con el esquema 1) a esa dirección |
-| `POST /v1/register-merchant` | dirección, barrio, nombre, categoría y coordenadas del comercio | todo eso, en la tarea y en su sobre firmado, hasta que la tarea se borra | todo eso, en el contrato Pool: público |
+| `POST /v1/register-merchant` (esquema 1) | dirección, barrio, nombre, categoría y coordenadas del comercio | todo eso, en la tarea y en su sobre firmado, hasta que la tarea se borra | todo eso, en el contrato Pool: público |
+| `POST /v1/register-merchant` (esquema 2) | dirección, territorio, nombre (opcional), categoría, coordenadas en milésimas y el hash del consentimiento | en la tarea, la dirección, el territorio, la categoría y el consentimiento, y un hash del cuerpo entero; el nombre y las coordenadas, **solo** en su sobre firmado, hasta que la tarea se borra. El evento de auditoría, con la dirección, el territorio, el consentimiento y la tarea, **sin** el nombre ni las coordenadas | todo eso, en el contrato Pool: público. Las coordenadas y el consentimiento, también en el evento `merchant_registered` |
+| `POST /v1/operator/merchants/deregister` (esquema 2) | la dirección de un comercio; la firma del operador | la dirección, en la tarea y en su sobre firmado, hasta que la tarea se borra; el evento de auditoría, con el id de la llave | la baja del comercio y el evento `merchant_removed`: público |
 | `POST /v1/invites/redeem` | un código y una dirección | el hash del código (ya estaba), la dirección, el territorio y la transacción; **no** el código | la credencial de residente de esa dirección en ese territorio: pública |
 | `POST /v1/vault/deposit` y `POST /v1/vault/redeem` | un barrio y un monto, o las participaciones que se rescatan | eso mismo, en la tarea | el movimiento del fondo de ese barrio |
 | `/v1/operator/invites*` | hashes de códigos, un territorio, un vencimiento; la firma del operador | las invitaciones y el evento de auditoría, con el id de la llave que firmó | nada |
@@ -42,12 +44,12 @@ esa máquina o a un respaldo.
 |---|---|---|---|
 | `quota_windows` | Un contador por cupo y por a quién se le cuenta | La dirección de Stellar (cupo del faucet por dirección) o el seudónimo del día de una IP. Los contadores globales y los de una llave del operador no llevan nada de nadie | Hasta que vence su ventana: diez minutos, una hora o el día UTC, más la hora que puede tardar la purga |
 | `daily_salts` | La sal con la que se calculan los seudónimos de cada día | Con ella se puede deshacer un seudónimo de ese día | Dos días: la de hoy y la de ayer |
-| `jobs` | Una fila por operación aceptada: el tipo, la entrada ya validada, la `idempotency-key`, el estado y el resultado | La dirección; en el registro de un comercio, su nombre, categoría y coordenadas; en un canje, el id de la invitación y la dirección, nunca el código. En el alta de un territorio, su id y su nombre (no son de personas) | 24 h desde que la tarea termina (`IDEMPOTENCY_TTL_MS`). Las abiertas y las que están en revisión no se borran solas |
-| `job_attempts` | Cada sobre firmado, con su hash y su número de secuencia | Lo mismo que su tarea: el sobre lleva los argumentos de la operación | Se borra con su tarea |
+| `jobs` | Una fila por operación aceptada: el tipo, la entrada ya validada, la huella de la petición (un hash), la `idempotency-key`, el estado y el resultado | La dirección; en el registro de un comercio con el esquema 1, su nombre, categoría y coordenadas; con el esquema 2, la categoría, el territorio y el consentimiento, **sin** el nombre ni las coordenadas; en un canje, el id de la invitación y la dirección, nunca el código. En el alta de un territorio, su id y su nombre (no son de personas) | 24 h desde que la tarea termina (`IDEMPOTENCY_TTL_MS`). Las abiertas y las que están en revisión no se borran solas |
+| `job_attempts` | Cada sobre firmado, con su hash y su número de secuencia | Lo mismo que su tarea: el sobre lleva los argumentos de la operación. En el registro de un comercio con el esquema 2, también el nombre y las coordenadas, que la tarea no guarda | Se borra con su tarea |
 | `invites` | Por invitación: el hash del código, el territorio, el lote, la llave que la emitió, sus fechas y su estado; si se canjeó, la dirección, la transacción y el ledger | Que una dirección canjeó una invitación de un territorio (lo mismo que dice la cadena) | No se borra |
 | `operator_keys` | El id y la clave pública de cada llave del operador, y si está retirada | Nada: son claves públicas | No se borra |
 | `operator_nonces` | El nonce de cada petición del operador que se aceptó | Nada | Diez minutos |
-| `audit_events` | Altas y retiros de llaves del operador, emisiones, revocaciones, reservas, canjes, liberaciones, rechazos de códigos que existen, peticiones del operador rechazadas, altas de territorios aceptadas y cierres manuales de tareas, encadenados | El id de la llave que firmó; en un canje, la dirección y la transacción. De un rechazo, **no** la dirección que lo intentó. Nunca un código ni su hash | No se borra, y la tabla no admite `UPDATE` ni `DELETE` |
+| `audit_events` | Altas y retiros de llaves del operador, emisiones, revocaciones, reservas, canjes, liberaciones, rechazos de códigos que existen, peticiones del operador rechazadas, altas de territorios aceptadas, registros y bajas de comercios aceptados (v2) y cierres manuales de tareas, encadenados | El id de la llave que firmó; en un canje, la dirección y la transacción; en un registro o una baja de un comercio, su dirección (y en el registro, el territorio y el hash del consentimiento). De un rechazo, **no** la dirección que lo intentó. Nunca un código ni su hash, ni el nombre ni las coordenadas de un comercio | No se borra, y la tabla no admite `UPDATE` ni `DELETE` |
 | `event_sources`, `events`, `event_gaps` | Los pagos del Pool y las ejecuciones del Treasury, tal como están en la red, y los tramos que no se pudieron leer. Con un despliegue v2, también las credenciales que emite y revoca Governance | De un pago: el comercio, el monto (en v2, el precio, el aporte y si estaba encendido), la propina en v1, el territorio y el hash de la transacción, **sin la dirección de quien pagó** (en la red, una transacción v1 sí la dice). De una ejecución: la propuesta, el monto y el destinatario. De una credencial: la dirección del residente, su territorio y la fecha de emisión; no sale por ninguna ruta | No se borra |
 | `schema_migrations` | Qué migraciones se aplicaron, con su checksum | Nada | No se borra |
 
@@ -106,7 +108,8 @@ el archivo y en el WAL después de purgarla.
 
 Las líneas del envío (`submit`, `send`, `poll`) llevan el nombre de la operación, el hash y el
 resultado, no sus argumentos. Un test registra un comercio de punta a punta con el log en `trace` y
-falla si en lo escrito aparece la IP, el nombre o una coordenada.
+falla si en lo escrito aparece la IP, el nombre o una coordenada. Con el esquema 2 lo hace otro, que
+busca además en la auditoría y en la base (TM-V2-02, en el [modelo de amenazas](threat-model.md#interfaz-v2)).
 
 ### Lo que esto no es
 

@@ -47,6 +47,30 @@ export interface RegisterTerritoryInput {
   name: string;
 }
 
+/** El registro de un comercio en el Pool de v2 (`register_merchant`, R3). */
+export interface RegisterMerchantV2Input {
+  /** G… o C…: la dirección del comercio. */
+  address: string;
+  /** hex de 64 chars en minúsculas (BytesN<32>). */
+  territoryId: string;
+  /** Vacío, o de 2 a 40 caracteres (puntos de código). Sin nombre, va vacío. */
+  name: string;
+  /** Un `Symbol` de Soroban. */
+  category: string;
+  /** Milésimas de grado, en [−90 000, 90 000]. */
+  latE3: number;
+  /** Milésimas de grado, en [−180 000, 180 000]. */
+  lngE3: number;
+  /** hex de 64 chars en minúsculas: el SHA-256 del manifiesto de consentimiento. */
+  consent: string;
+}
+
+/** La baja de un comercio del Pool de v2 que pide el operador (`deregister_merchant`, R3). */
+export interface DeregisterMerchantInput {
+  /** G… o C…: la dirección del comercio. */
+  merchant: string;
+}
+
 export interface FaucetInput {
   address: string;
 }
@@ -129,6 +153,17 @@ export interface ServiceHooks {
 
 export interface StellarService {
   registerMerchant(input: RegisterMerchantInput, hooks?: ServiceHooks): Promise<SubmitResult>;
+  /**
+   * Solo con el esquema 2: `register_merchant` del Pool de v2. Antes lee que el
+   * territorio exista (si no, TERRITORY_NOT_FOUND) y que el comercio no
+   * (si no, MERCHANT_EXISTS). Lo firma la cuenta del operador.
+   */
+  registerMerchantV2(input: RegisterMerchantV2Input, hooks?: ServiceHooks): Promise<SubmitResult>;
+  /**
+   * Solo con el esquema 2: `deregister_merchant(cuenta firmante, comercio)` del
+   * Pool de v2. Antes lee que el comercio exista (si no, MERCHANT_NOT_FOUND).
+   */
+  deregisterMerchant(input: DeregisterMerchantInput, hooks?: ServiceHooks): Promise<SubmitResult>;
   /** Solo con el esquema 2: el Pool de v1 no tiene territorios. Lo firma la cuenta del operador. */
   registerTerritory(input: RegisterTerritoryInput, hooks?: ServiceHooks): Promise<SubmitResult>;
   mintResident(input: MintResidentInput, hooks?: ServiceHooks): Promise<SubmitResult>;

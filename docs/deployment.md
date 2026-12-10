@@ -216,6 +216,7 @@ Opcionales (default entre paréntesis):
 | `EVENT_INDEX_ENABLED` | `true` | `false` → este proceso no lee eventos de la red. `GET /v1/events` sigue sirviendo lo que ya está guardado. Si pasa apagado más de lo que conserva el RPC (unos 7 días), al encenderlo queda un [hueco](operations.md#huecos) |
 | `EVENT_INDEX_POLL_MS` | `10000` | Cada cuánto se le pregunta al RPC por eventos nuevos, contado desde que termina la pasada anterior. Mínimo, 1000 |
 | `EVENT_INDEX_START_LEDGER` | — | Desde qué ledger responde el [índice de eventos](operations.md#índice-de-eventos): por ejemplo, el del despliegue de los contratos. Solo vale para una fuente que todavía no existe en la base. Sin ella, una fuente nueva empieza en lo más antiguo que conserve el RPC. Ver [Desde dónde empieza](operations.md#desde-dónde-empieza) |
+| `CONSENT_HASHES` | — | Solo con el esquema 2: los consentimientos que acepta el [registro de comercios](api.md#post-v1register-merchant--poolregister_merchantmerchant-territory_id-name-category-lat_e3-lng_e3-consent-esquema-2). Cada uno es el SHA-256, en 64 caracteres hexadecimales, de los bytes del manifiesto de consentimiento que muestra la app; el manifiesto lo publica el E3. Separados por comas o espacios. **Sin ninguno, el registro de comercios está apagado**: responde `404` y el resto del relayer funciona. Ver [La lista de consentimientos](#la-lista-de-consentimientos-consent_hashes) |
 | `CLIENT_IP_SOURCE` | `socket` | De dónde sale [la IP del cliente](data-inventory.md#la-ip-del-cliente): `socket` (la dirección de la conexión; las cabeceras se ignoran) o `header` (una cabecera que escribe tu proxy). **Detrás de un proxy hay que poner `header`**: con `socket` todos los clientes comparten cupo |
 | `CLIENT_IP_HEADER` | — | Con `header`: la cabecera que escribe el proxy (en Fly, `fly-client-ip`). Obligatoria en ese modo |
 | `TRUSTED_PROXY_CIDRS` | — | Con `header`: bloques CIDR, separados por comas, desde los que se acepta la cabecera (en Fly, `172.16.0.0/12`). Obligatoria en ese modo. Desde cualquier otra dirección la cabecera se ignora |
@@ -298,13 +299,45 @@ Lo que hace esta versión con un archivo de esquema 2, y lo que todavía no:
   monte otro `config/` encima tiene que llevarla.
 - Da de alta territorios en el Pool: `POST /v1/operator/territories`, firmada con una llave
   `registry` ([cómo](operations.md#dar-de-alta-un-territorio-v2)).
+- Registra comercios con la interfaz de v2 (`POST /v1/register-merchant`, con coordenadas en
+  milésimas y un consentimiento de [`CONSENT_HASHES`](#la-lista-de-consentimientos-consent_hashes)) y
+  los da de baja por petición del operador: `POST /v1/operator/merchants/deregister`, firmada con
+  una llave `registry` ([cómo](operations.md#dar-de-baja-un-comercio-v2)).
 - El [índice de eventos](operations.md#las-fuentes-de-v2) lee los contratos v2: los pagos del Pool,
   las ejecuciones del Treasury y las credenciales de Governance, con sus decodificadores de v2.
   `GET /v1/events` sirve los pagos y las ejecuciones, no las credenciales, y
   `GET /v1/metrics/contribution` da la métrica del aporte. Esas dos rutas y `GET /v1/health` llevan
   CORS.
-- Los demás endpoints que escriben (comercios, canje de invitaciones, bóveda) todavía llaman a los
-  contratos con la interfaz de v1.
+- Los demás endpoints que escriben (canje de invitaciones, bóveda) todavía llaman a los contratos
+  con la interfaz de v1.
+
+### La lista de consentimientos (`CONSENT_HASHES`)
+
+Con el esquema 2, un comercio se registra con el hash del manifiesto de consentimiento que aceptó
+en la app, y el relayer solo acepta los de esta lista: un `consent` que no está en ella responde
+`422 CONSENT_NOT_ALLOWED` sin tocar la red (TM-V2-03, en el
+[modelo de amenazas](threat-model.md#interfaz-v2)).
+
+- **Qué es cada hash.** El SHA-256 de los bytes exactos del manifiesto de consentimiento que muestra
+  la app, en 64 caracteres hexadecimales. El manifiesto lo publica el E3; con cada versión nueva hay
+  un hash nuevo. Si el archivo publicado es el que muestra la app, el hash se calcula así:
+
+  ```bash
+  sha256sum manifiesto-consentimiento-v1.txt   # la primera columna es el hash
+  ```
+
+- **El formato.** Los hashes van separados por comas o por espacios; se aceptan en mayúsculas o
+  minúsculas y uno repetido cuenta una vez. Si una entrada no es un hash de 64 caracteres
+  hexadecimales, o es el hash a cero (el que el Pool rechaza: `ConsentRequired`), el relayer **no
+  arranca**, y el mensaje dice qué entrada es (la 1.ª, la 2.ª…) sin repetir su valor.
+- **Sin ninguno, el registro está apagado.** Sin la variable, vacía o con solo separadores, el
+  relayer arranca y `POST /v1/register-merchant` responde `404 NOT_FOUND` con un mensaje que nombra
+  `CONSENT_HASHES`, sin leer el cuerpo ni la red. Se eligió así y no negarse a arrancar: el resto del
+  relayer —el canje, el faucet, las lecturas— no depende de la lista, y se puede desplegar antes de
+  que el E3 publique su manifiesto.
+- **Un manifiesto nuevo.** Se añade su hash a la lista y se reinicia el relayer. Quitar el hash de
+  una versión anterior deja de aceptar registros con ella; los comercios ya registrados no cambian.
+- Con el esquema 1 la lista se valida igual, pero no se usa: el registro es el de la 0.4.0.
 
 ### Verificación del firmante al arrancar
 

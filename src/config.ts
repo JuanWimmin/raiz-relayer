@@ -195,6 +195,8 @@ const envSchema = z.object({
     .refine((n) => n === undefined || n <= MAX_LEDGER, {
       message: `EVENT_INDEX_START_LEDGER debe ser un número de ledger: un entero entre 1 y ${MAX_LEDGER}.`,
     }),
+  // Los consentimientos que acepta el registro de comercios con el esquema 2. Los lee `parseConsentHashes`.
+  CONSENT_HASHES: z.string().optional(),
 });
 
 /** Esquema 1: el archivo de v1, sin `schema`. Se lee exactamente como en la 0.4.0. */
@@ -474,6 +476,14 @@ export interface Config {
   operatorKeys: OperatorKeyConfig[];
   /** Índice de eventos de los contratos (src/events). */
   eventIndex: EventIndexConfig;
+  /**
+   * Los consentimientos que acepta el registro de comercios con el esquema 2
+   * (`CONSENT_HASHES`): el SHA-256 de cada manifiesto de consentimiento que
+   * muestra la app, en hex de 64 caracteres en minúsculas, sin repetir. Vacía,
+   * esa ruta no registra nada y responde 404 (src/routes/registerMerchant.ts).
+   * Con el esquema 1 no se usa.
+   */
+  consentHashes: readonly string[];
 }
 
 export interface EventIndexConfig {
@@ -584,6 +594,38 @@ export function loadDeployments(path: string): Deployments {
   };
 }
 
+const CONSENT_HASH_RE = /^[0-9a-fA-F]{64}$/;
+
+/**
+ * `CONSENT_HASHES`: hashes de 64 caracteres hexadecimales, separados por comas
+ * o por espacios. Salen en minúsculas, sin repetir y en el orden en que llegan;
+ * sin la variable, o sin ningún hash, la lista queda vacía. El hash a cero no
+ * puede estar: es el que el Pool rechaza (`ConsentRequired`). Si una entrada
+ * falla, el mensaje dice cuál, no su valor: si alguien pegó ahí una clave por
+ * error, acabaría en el log de arranque.
+ */
+function parseConsentHashes(raw: string | undefined): string[] {
+  const entries = (raw ?? "").split(/[\s,]+/).filter((entry) => entry !== "");
+  const hashes: string[] = [];
+  for (const [i, entry] of entries.entries()) {
+    const which = `la ${i + 1}.ª entrada`;
+    if (!CONSENT_HASH_RE.test(entry)) {
+      throw new ConfigError(
+        `Configuración inválida:\n  - CONSENT_HASHES: ${which} no es un hash. Cada una es el SHA-256 de un manifiesto de ` +
+          "consentimiento, en 64 caracteres hexadecimales, y van separadas por comas o espacios (el valor no se repite aquí).",
+      );
+    }
+    const hash = entry.toLowerCase();
+    if (/^0+$/.test(hash)) {
+      throw new ConfigError(
+        `Configuración inválida:\n  - CONSENT_HASHES: ${which} es el hash a cero, el que el Pool rechaza (ConsentRequired): no puede estar en la lista.`,
+      );
+    }
+    if (!hashes.includes(hash)) hashes.push(hash);
+  }
+  return hashes;
+}
+
 /** Qué falla en el par de variables de la clave, sin mirar ni repetir sus valores; `undefined` si nada. */
 function signerSecretProblem(env: NodeJS.ProcessEnv): string | undefined {
   const current = env.RELAYER_SIGNER_SECRET;
@@ -669,6 +711,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): {
     }
   }
 
+  // Los consentimientos del registro de comercios de v2. Con el esquema 1 no se
+  // usan, pero se validan igual: un valor que no se entiende no se ignora.
+  const consentHashes = parseConsentHashes(e.CONSENT_HASHES);
+
   // La clave que firma. NO tiene por qué derivar a la cuenta firmante (puede
   // ser un firmante de esa cuenta); su autoridad se verifica on-chain al arrancar.
   const signerKeypair = Keypair.fromSecret(secret);
@@ -739,6 +785,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): {
       pollMs: e.EVENT_INDEX_POLL_MS,
       startLedger: e.EVENT_INDEX_START_LEDGER,
     },
+    consentHashes,
   };
   if (config.faucetAmountStroops <= 0n) throw new ConfigError("FAUCET_AMOUNT_STROOPS debe ser > 0.");
   // submit.ts solo inicia una llamada RPC si quedan > rpcRequestTimeoutMs de
