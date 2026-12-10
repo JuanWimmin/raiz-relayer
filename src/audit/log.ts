@@ -22,9 +22,9 @@
  * acepta un punto de control anterior.
  *
  * El sujeto de un evento es el id de una invitación, de un lote, de una llave,
- * de una tarea o de un territorio, o la dirección de un comercio. Aquí no entra
- * nunca un código de invitación, ni su hash; ni el nombre ni las coordenadas
- * de un comercio (TM-V2-02).
+ * de una tarea o de un territorio, o la dirección de un comercio o de una
+ * credencial de v2. Aquí no entra nunca un código de invitación, ni su hash; ni
+ * el nombre ni las coordenadas de un comercio (TM-V2-02).
  */
 import { createHash } from "node:crypto";
 import type { Db, Statement } from "../db/open.js";
@@ -45,7 +45,9 @@ export type AuditKind =
   | "merchant.registration_accepted"
   | "merchant.deregistration_accepted"
   | "job.settled"
-  | "territory.registration_accepted";
+  | "territory.registration_accepted"
+  | "credential.revocation_accepted"
+  | "credential.revoked";
 
 export type AuditDetail = Record<string, unknown>;
 
@@ -53,7 +55,7 @@ export interface NewAuditEvent {
   kind: AuditKind;
   /** Quién: `operator:<id de llave>`, `client` (una petición pública) o `relayer` (el propio servicio). */
   actor: string;
-  /** Sobre qué: `invite:<id>`, `batch:<id>`, `key:<id de llave>`, `job:<id>`, `territory:<id en hex>` o `merchant:<dirección>`. */
+  /** Sobre qué: `invite:<id>`, `batch:<id>`, `key:<id de llave>`, `job:<id>`, `territory:<id en hex>`, `merchant:<dirección>` o `credential:<dirección G… o C…>`. */
   subject?: string | undefined;
   /** El id de la petición HTTP, para cruzarlo con los logs. */
   requestId?: string | undefined;
@@ -179,6 +181,7 @@ export class AuditLog {
   private readonly qChain: Statement<ChainRow>;
   private readonly qOutside: Statement<{ n: number; first: string | null }>;
   private readonly qTail: Statement<AuditRow>;
+  private readonly qOfKind: Statement<AuditRow>;
 
   constructor(db: Db, opts: { now?: (() => number) | undefined } = {}) {
     this.db = db;
@@ -197,6 +200,7 @@ export class AuditLog {
       "SELECT count(*) AS n, CAST(min(id) AS TEXT) AS first FROM audit_events WHERE id < 1",
     );
     this.qTail = db.prepare<AuditRow>("SELECT * FROM audit_events ORDER BY id DESC LIMIT ?");
+    this.qOfKind = db.prepare<AuditRow>("SELECT * FROM audit_events WHERE kind = ? AND id > ? ORDER BY id LIMIT ?");
   }
 
   /**
@@ -234,6 +238,16 @@ export class AuditLog {
   /** Los últimos `limit` eventos, del más antiguo al más reciente. */
   tail(limit: number): AuditEvent[] {
     return this.qTail.all([limit]).map(toEvent).reverse();
+  }
+
+  /**
+   * Los eventos de un tipo, del más antiguo al más reciente, desde el id
+   * `after` (sin incluirlo): una página de `limit` como mucho. La tabla no
+   * tiene índice por tipo, así que la recorre; es pequeña (un evento por
+   * operación del operador o por canje) y esto no lo usa ninguna ruta pública.
+   */
+  ofKind(kind: AuditKind, page: { after: number; limit: number }): AuditEvent[] {
+    return this.qOfKind.all([kind, page.after, page.limit]).map(toEvent);
   }
 
   /**

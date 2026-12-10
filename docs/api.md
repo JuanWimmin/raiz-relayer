@@ -13,13 +13,14 @@ código Kotlin.
 | [`GET /v1/events`](#get-v1events-público-sin-red) | ninguna | Los pagos y las ejecuciones indexados, con los tramos en los que puede faltar algo |
 | [`GET /v1/metrics/contribution`](#get-v1metricscontribution-público-sin-red) | ninguna | La métrica del aporte en un tramo de ledgers: los pagos, los que llevaban el aporte encendido y la proporción. Solo con un despliegue v2 |
 | [`POST /v1/register-merchant`](#post-v1register-merchant--poolregister_merchantmerchantdata) | ninguna | Registra un comercio en un barrio. Con un despliegue de esquema 2, [otro cuerpo](#post-v1register-merchant--poolregister_merchantmerchant-territory_id-name-category-lat_e3-lng_e3-consent-esquema-2): territorio, coordenadas en milésimas y consentimiento |
-| [`POST /v1/invites/redeem`](#post-v1invitesredeem--governancemint_residentbarrio_admin-resident-territorio) | el código de invitación | Emite la credencial de residente |
+| [`POST /v1/invites/redeem`](#post-v1invitesredeem--mint_resident-esquema-1-o-issue_credential-esquema-2) | el código de invitación | Emite la credencial de residente |
 | [`POST /v1/mint-resident`](#post-v1mint-resident-retirado-en-la-040) | — | Retirado: responde siempre `403 INVITE_REQUIRED` |
 | [`POST /v1/faucet`](#post-v1faucet--20-unidades-del-activo-del-faucet-faucet_amount_stroops) | ninguna | Envía 20 unidades del activo del faucet (con el esquema 1, el USDC de Blend en testnet) a una cuenta |
 | [`POST /v1/vault/deposit` y `POST /v1/vault/redeem`](#post-v1vaultdeposit-y-post-v1vaultredeem-extensión-fuera-del-sow) | ninguna | Mueven el fondo ocioso de un barrio entre líquido y Blend |
 | [`POST /v1/operator/invites`, `GET /v1/operator/invites` y `POST /v1/operator/invites/revoke`](#rutas-del-operador-firmadas) | firma del operador | Emiten, consultan y revocan invitaciones |
 | [`POST /v1/operator/territories`](#post-v1operatorterritories--poolregister_territoryid-name-esquema-2) | firma del operador (llave `registry`) | Da de alta un territorio en el Pool de v2. Solo con un despliegue de esquema 2 |
 | [`POST /v1/operator/merchants/deregister`](#post-v1operatormerchantsderegister--poolderegister_merchantcaller-merchant-esquema-2) | firma del operador (llave `registry`) | Da de baja un comercio del Pool de v2. Solo con un despliegue de esquema 2. La baja que pide el propio comercio no pasa por el relayer |
+| [`POST /v1/operator/credentials/revoke`](#post-v1operatorcredentialsrevoke--governancerevoke_credentialissuer-resident-esquema-2) | firma del operador (llave `credentials`) | Revoca la credencial de residente de una dirección en Governance de v2. Solo con un despliegue de esquema 2 |
 
 **CORS solo en tres lecturas, y solo con un despliegue v2.** `GET /v1/events`,
 `GET /v1/metrics/contribution` y `GET /v1/health` llevan `Access-Control-Allow-Origin: *`: una
@@ -76,7 +77,9 @@ el hash.
 `POST /v1/invites/redeem` no lee esta cabecera: la llave de un canje es el par (código, dirección),
 y repetirlo devuelve siempre lo que pasó con ese canje. `POST /v1/operator/territories` tampoco: va
 firmada y la firma no cubre la cabecera, así que su llave es el alta misma, el territorio y su nombre
-([cómo se reenvía](#post-v1operatorterritories--poolregister_territoryid-name-esquema-2)).
+([cómo se reenvía](#post-v1operatorterritories--poolregister_territoryid-name-esquema-2)). Ni
+`POST /v1/operator/credentials/revoke`, cuya llave es la credencial que revoca
+([cómo se reenvía](#post-v1operatorcredentialsrevoke--governancerevoke_credentialissuer-resident-esquema-2)).
 `POST /v1/operator/merchants/deregister` tampoco la lee, y no tiene llave: cada petición es una
 baja nueva, y repetir una que ya se aplicó responde `404 MERCHANT_NOT_FOUND`
 ([cómo se reenvía](#post-v1operatormerchantsderegister--poolderegister_merchantcaller-merchant-esquema-2)).
@@ -98,14 +101,15 @@ baja nueva, y repetir una que ya se aplicó responde `404 MERCHANT_NOT_FOUND`
 | 400 | `INVITE_MALFORMED` | el código de invitación no tiene la forma de uno o su símbolo de control no cuadra (un error de tecleo). No se busca ni cuenta como intento |
 | 401 | `OPERATOR_UNAUTHORIZED` | una ruta `/v1/operator/*` sin firma válida. Siempre con el mismo mensaje; el motivo va al log |
 | 403 | `INVITE_REQUIRED` | `POST /v1/mint-resident`: desde la 0.4.0 la credencial solo se emite canjeando una invitación |
+| 403 | `NOT_ISSUING_AUTHORITY` | (esquema 2) Governance `Unauthorized` (#201): el relayer no es la autoridad que emite y revoca las credenciales de ese territorio. `details.reason` dice por qué: `territory_admin` (el territorio tiene admin propio, y emite y revoca él) o `operator_changed` (el operador de Governance ya no es la cuenta del relayer: está mal configurado, y va al log como error). En el canje y en la revocación lo detecta la lectura previa: no se gasta el código ni se firma nada. No reintentable |
 | 404 | `INVITE_NOT_FOUND` | código bien formado que nadie emitió |
 | 404 | `BARRIO_NOT_FOUND` | Pool #6 |
 | 404 | `BARRIO_ADMIN_NOT_SET` | Governance #4 |
 | 404 | `ACCOUNT_NOT_FOUND` | faucet a G… sin crear (Horizon 404 / SAC #6) → "usa friendbot primero"; faucet a C… cuyo contrato no está desplegado |
-| 404 | `NOT_FOUND` | ruta inexistente (o `/v1/vault/*` con `VAULT_ENDPOINTS_ENABLED=false`, o `/v1/operator/territories` y `/v1/operator/merchants/deregister` con el esquema 1). Con el esquema 2 y `CONSENT_HASHES` vacía, también `POST /v1/register-merchant`, con un mensaje propio: el registro de comercios está apagado |
-| 404 | `TERRITORY_NOT_FOUND` | (esquema 2) Pool `TerritoryNotFound` (#102): el territorio no existe. En el registro de un comercio lo dice la lectura previa `get_territory`, sin firmar nada |
+| 404 | `NOT_FOUND` | ruta inexistente (o `/v1/vault/*` con `VAULT_ENDPOINTS_ENABLED=false`, o `/v1/operator/territories`, `/v1/operator/merchants/deregister` y `/v1/operator/credentials/revoke` con el esquema 1). Con el esquema 2 y `CONSENT_HASHES` vacía, también `POST /v1/register-merchant`, con un mensaje propio: el registro de comercios está apagado |
+| 404 | `TERRITORY_NOT_FOUND` | (esquema 2) Pool `TerritoryNotFound` (#102): el territorio no existe. En el registro de un comercio lo dice la lectura previa `get_territory`, sin firmar nada; en el canje, la misma lectura (el territorio de la invitación no está en el Pool), y el código no se gasta |
 | 404 | `MERCHANT_NOT_FOUND` | (esquema 2) Pool `MerchantNotFound` (#104): el comercio no está registrado. En la baja lo dice la lectura previa `get_merchant`, sin firmar nada; en un reenvío de la baja es la señal de que [ya estaba hecha](#post-v1operatormerchantsderegister--poolderegister_merchantcaller-merchant-esquema-2) |
-| 404 | `NOT_A_RESIDENT` | (esquema 2) Governance `NotAResident` (#203): la dirección no tiene credencial, o la tiene de otro territorio |
+| 404 | `NOT_A_RESIDENT` | (esquema 2) Governance `NotAResident` (#203): la dirección no tiene credencial, o la tiene de otro territorio. En la revocación, la lectura previa `get_credential`: no hay nada que revocar (`details.resident`) |
 | 409 | `ALREADY_RESIDENT` | Governance #5 (en v2, `AlreadyResident`, #202): la dirección ya tiene credencial. En el canje lo detecta la lectura previa, y el código no se gasta |
 | 409 | `MERCHANT_EXISTS` | preflight `get_merchant`: ya registrado, no se sobrescribe. En v2 también Pool `MerchantExists` (#105); para cambiar los datos de un comercio hay que darlo de baja y registrarlo otra vez |
 | 409 | `TERRITORY_EXISTS` | (esquema 2) el territorio ya está registrado: la lectura previa `get_territory` en el alta, o Pool `TerritoryExists` (#103). En un reenvío del alta es la señal de que [ya estaba](#post-v1operatorterritories--poolregister_territoryid-name-esquema-2) |
@@ -160,9 +164,10 @@ tablas de v1 de siempre, y los errores del SAC del activo son los mismos con los
 | Pool | `MerchantNotFound` (104) | `MERCHANT_NOT_FOUND` (404) |
 | Pool | `MerchantExists` (105) | `MERCHANT_EXISTS` (409) |
 | Pool | `Unauthorized` (101), `InvalidAmount` (106), `InvalidName` (107), `InvalidCoordinates` (108), `ConsentRequired` (109), `InsufficientLiquidity` (110), `InvalidBps` (111), `InvalidPage` (112), `InvalidOperator` (113), `NotAContract` (114) | `CONTRACT_ERROR` (422) |
+| Governance | `Unauthorized` (201) | `NOT_ISSUING_AUTHORITY` (403) |
 | Governance | `AlreadyResident` (202) | `ALREADY_RESIDENT` (409) |
 | Governance | `NotAResident` (203) | `NOT_A_RESIDENT` (404) |
-| Governance | `Unauthorized` (201), `NotEligible` (204), `ProposalNotFound` (205), `InvalidDuration` (206), `InvalidAmount` (207), `AlreadyVoted` (208), `ProposalClosed` (209), `ProposalNotActive` (210), `InvalidOperator` (211), `NotAContract` (212) | `CONTRACT_ERROR` (422) |
+| Governance | `NotEligible` (204), `ProposalNotFound` (205), `InvalidDuration` (206), `InvalidAmount` (207), `AlreadyVoted` (208), `ProposalClosed` (209), `ProposalNotActive` (210), `InvalidOperator` (211), `NotAContract` (212) | `CONTRACT_ERROR` (422) |
 | Treasury | `ProposalNotPassed` (301), `NotAContract` (302) | `CONTRACT_ERROR` (422) |
 | Rewards | `Unauthorized` (401), `RewardNotFound` (402), `InsufficientPoints` (403), `OutOfStock` (404), `RedemptionNotFound` (405), `AlreadyClaimed` (406), `InvalidParams` (407), `InvalidOperator` (408), `NotAContract` (409) | `CONTRACT_ERROR` (422) |
 | yield_adapter | `InvalidAmount` (501), `InsufficientShares` (502), `NotAContract` (503) | `CONTRACT_ERROR` (422) |
@@ -171,8 +176,10 @@ tablas de v1 de siempre, y los errores del SAC del activo son los mismos con los
   traduce un número sin saber de qué contrato viene: un número que ese contrato no tiene —o uno de
   un contrato que el relayer no conoce, como el pool de Blend— sale como `CONTRACT_ERROR` con
   `details.contractCode` y sin `details.name`.
-- **Dos diferencias con v1.** `Unauthorized` es `CONTRACT_ERROR` y no `UNAUTHORIZED_ADMIN`, y
-  `ProposalNotFound` es `CONTRACT_ERROR` y no `NOT_FOUND`, que queda para las rutas que no existen.
+- **Dos diferencias con v1.** `Unauthorized` no es `UNAUTHORIZED_ADMIN`: el del Pool y el de
+  Rewards son `CONTRACT_ERROR`, y el de Governance, que solo sale de emitir o revocar una credencial
+  sin ser la autoridad de su territorio, `NOT_ISSUING_AUTHORITY`. Y `ProposalNotFound` es
+  `CONTRACT_ERROR` y no `NOT_FOUND`, que queda para las rutas que no existen.
 - **Sin la tabla no arranca.** Con el esquema 2 el relayer lee y comprueba el archivo al arrancar
   (su SHA-256 va en `src/errorVectors.ts`): si falta o es otro, no arranca y lo dice. Los mensajes
   de cada nombre están en `V2_CONTRACT_ERRORS` (`src/errors.ts`).
@@ -637,7 +644,7 @@ req  { "address": "G…|C…", "territoryId": "<hex64>", "name": "Panadería La 
 - El relayer comprueba que el hash del consentimiento esté en la lista, no que el comercio lo haya
   aceptado: eso lo declara quien llama, como el resto del cuerpo.
 
-### `POST /v1/invites/redeem` → `Governance.mint_resident(barrio_admin, resident, territorio)`
+### `POST /v1/invites/redeem` → `mint_resident` (esquema 1) o `issue_credential` (esquema 2)
 
 ```jsonc
 req  { "code": "04HMA-SW9NF-6YY09-38NKM", "address": "G…|C…" }
@@ -645,12 +652,28 @@ req  { "code": "04HMA-SW9NF-6YY09-38NKM", "address": "G…|C…" }
 400  INVITE_MALFORMED · 404 INVITE_NOT_FOUND · 410 INVITE_REVOKED | INVITE_EXPIRED | INVITE_ISSUER_RETIRED
 409  INVITE_ALREADY_REDEEMED | INVITE_IN_USE (reintentable) | ALREADY_RESIDENT
 404  BARRIO_ADMIN_NOT_SET · 502 UNAUTHORIZED_ADMIN · 429 RATE_LIMITED
+     (esquema 2) 404 TERRITORY_NOT_FOUND · 403 NOT_ISSUING_AUTHORITY
 ```
 
 Desde la 0.4.0 es la única forma de obtener la credencial de residente. **El territorio sale de la
-invitación**, no de la petición: quien canjea no elige barrio. El relayer actúa como
-`barrio_admin = GBLS7PL5…` (la cuenta admin; el seed la configura como admin de los 3 barrios).
-Soulbound: nunca hay `transfer`.
+invitación**, no de la petición: quien canjea no elige barrio. Soulbound: nunca hay `transfer`. La
+llamada que emite depende del despliegue; el resto del canje (los pasos, los códigos de error, el
+diario, la reserva y la liberación del código) es el mismo:
+
+- **Esquema 1 (v1).** `Governance.mint_resident(barrio_admin, resident, territorio)`. El relayer
+  actúa como `barrio_admin = GBLS7PL5…` (la cuenta admin; el seed la configura como admin de los 3
+  barrios). Es el canje de la 0.4.0, sin cambios.
+- **Esquema 2 (v2).** `Governance.issue_credential(issuer, resident, territory_id)`, firmada por la
+  cuenta del operador, que va como `issuer`. Governance solo deja emitir a la autoridad del
+  territorio: su admin propio si lo tiene y, si no, el operador. Antes de reservar el código, tres
+  lecturas previas que rechazan **sin gastar el código ni el cupo del día**: que el territorio de la
+  invitación exista en el Pool (`404 TERRITORY_NOT_FOUND`; Governance no conoce el Pool y emitiría
+  igual); que el relayer sea la autoridad de ese territorio (`403 NOT_ISSUING_AUTHORITY`, con
+  `details.reason`: `territory_admin` si el territorio tiene admin propio, que es quien emite ahí, u
+  `operator_changed` si el operador de Governance ya no es la cuenta del relayer); y que la dirección
+  no tenga ya una credencial, de ese territorio o de otro (`409 ALREADY_RESIDENT`). Como en el
+  contrato, la autoridad se mira antes: una dirección que ya es residente de un territorio con admin
+  propio recibe `403`. Ninguna de estas respuestas cuenta como canje rechazado.
 
 - **El código se acepta como lo teclea una persona**: con o sin guiones y espacios, en mayúsculas o
   minúsculas, y con `I` o `L` por `1` y `O` por `0` ([formato](invite-code.md)). Si no tiene la forma
@@ -664,6 +687,11 @@ Soulbound: nunca hay `transfer`.
   la red.
 - **Si la dirección ya es residente**, responde `409 ALREADY_RESIDENT` antes de reservar nada: el
   código no se gasta y sirve para otra persona.
+- **Revocar la credencial no toca la invitación** (esquema 2, [revocación](#post-v1operatorcredentialsrevoke--governancerevoke_credentialissuer-resident-esquema-2)).
+  La invitación sigue canjeada, con la transacción de su canje, y su código no vuelve a servir: con
+  la misma dirección, el canje responde lo que pasó entonces (el mismo `200`, que habla de ese canje
+  y no de si la credencial sigue vigente), y con otra, `409 INVITE_ALREADY_REDEEMED`. Volver a
+  emitir es otro canje, con otro código: la dirección revocada ya no es residente y puede recibirlo.
 - **El código es al portador.** Quien lo tiene elige la dirección. El relayer no comprueba que quien
   canjea controle esa dirección, ni que sea la persona a quien se le dio el código.
 - **Sin llaves de operador.** En un relayer que nunca tuvo una llave en `OPERATOR_KEYS` esta ruta
@@ -685,7 +713,8 @@ credenciales está cerrada.
 Van firmadas por el operador, cada grupo con las llaves de un **propósito**: las de invitaciones,
 con una llave `invites`; el [alta de territorios](#post-v1operatorterritories--poolregister_territoryid-name-esquema-2)
 y la [baja de comercios](#post-v1operatormerchantsderegister--poolderegister_merchantcaller-merchant-esquema-2),
-con una `registry`. Una llave de un propósito no sirve en las rutas de otro: responden `401`, como
+con una `registry`; la [revocación de credenciales](#post-v1operatorcredentialsrevoke--governancerevoke_credentialissuer-resident-esquema-2),
+con una `credentials`. Una llave de un propósito no sirve en las rutas de otro: responden `401`, como
 sin firma. Cómo se declara cada llave: [Llaves del operador](operations.md#llaves-del-operador-y-sus-propósitos).
 
 ```jsonc
@@ -872,6 +901,74 @@ Se firma igual que el [alta de un territorio](#post-v1operatorterritories--poolr
 con la ruta `/v1/operator/merchants/deregister` en la cuarta línea. Paso a paso:
 [Dar de baja un comercio](operations.md#dar-de-baja-un-comercio-v2).
 
+### `POST /v1/operator/credentials/revoke` → `Governance.revoke_credential(issuer, resident)` (esquema 2)
+
+Nueva en la 0.5.0. Revoca la credencial de residente de una dirección en Governance de v2, firmada
+con una llave del operador de propósito `credentials`. **Solo existe con un despliegue de esquema
+2**: con el 1 responde `404 NOT_FOUND`, como cualquier ruta que no existe, y no mira la firma
+(Governance de v1 no tiene forma de retirar una credencial).
+
+```jsonc
+req  { "resident": "G…|C…" }
+200  { "ok": true, "txHash": "…", "ledger": n,
+       "credential": { "resident": "G…|C…", "territoryId": "<hex64>", "issuedAt": 1796000000 } }
+400  VALIDATION_ERROR                 un campo de más o que falta, o un resident que no es una cuenta G… ni un contrato C…; no se firma nada
+401  OPERATOR_UNAUTHORIZED            sin firma válida, o con una llave que no es de `credentials`
+403  NOT_ISSUING_AUTHORITY            el relayer no es la autoridad del territorio de la credencial (details.reason); no se firma nada
+404  NOT_A_RESIDENT                   la dirección no tiene credencial (details.resident); no se firma nada
+422  CONTRACT_ERROR                   lo rechazó Governance (details.name)
+502  UNAUTHORIZED_ADMIN · TX_FAILED · 503 TX_TIMEOUT · TX_EXPIRED · RPC_UNREACHABLE · QUEUE_FULL · RESTORE_REQUIRED · TX_OUTCOME_UNKNOWN   como en cualquier envío
+```
+
+- **Lo que se revoca** es la credencial que la dirección tiene ahora. Una lectura de
+  `get_credential` dice de qué territorio es y cuándo se emitió (`issuedAt`, segundos Unix: la hora
+  del ledger que la emitió), y eso es lo que devuelve `credential`. Sin credencial, `404
+  NOT_A_RESIDENT`.
+- **Antes de firmar**, la misma llamada que se va a enviar, simulada. Governance solo deja revocar a
+  la autoridad del territorio de la credencial: su admin propio y, si no tiene, el operador. Si no
+  es el relayer, `403 NOT_ISSUING_AUTHORITY` con `details.reason`: `territory_admin` (la revoca su
+  admin, con su propia cuenta) u `operator_changed` (el operador de Governance ya no es la cuenta del
+  relayer; además, error en el log). Después, `revoke_credential(cuenta del operador, resident)` por
+  la cola y el [diario de tareas](operations.md#diario-de-tareas).
+- **Qué hace en la cadena** (D-22): borra la credencial, baja en uno el censo de su territorio y
+  emite `credential_revoked`. Los votos que esa dirección ya dio cuentan, y una propuesta ya creada
+  usa el censo guardado al crearla.
+- **La invitación no cambia.** La que se canjeó para emitir esa credencial sigue canjeada, con la
+  transacción de su canje, y su código no vuelve a servir: ni para otra dirección ni para volver a
+  emitir a esta ([canje](#post-v1invitesredeem--mint_resident-esquema-1-o-issue_credential-esquema-2)).
+  Para que la dirección vuelva a ser residente hace falta otro canje, con otro código.
+- **Sin cupos propios.** Va firmada; queda solo bajo el limitador por IP y minuto.
+- **Auditoría.** Un evento `credential.revocation_accepted` al aceptarla (la llave que firmó, la
+  petición, el residente, el territorio y la tarea) y otro `credential.revoked` cuando se aplica,
+  con la transacción. Cómo listar las aplicadas:
+  [Revocar una credencial](operations.md#revocar-una-credencial-v2).
+
+**Reenviar tras un corte.** Reenviar la misma petición, byte a byte, responde `401` (el nonce es de
+un solo uso). Si la respuesta se perdió, se firma **otra vez el mismo cuerpo** y se envía. La llave
+de la tarea es la credencial misma (la dirección, el territorio y `issuedAt`), no la cabecera
+`idempotency-key`, que esta ruta no lee:
+
+| Lo que pasó con la primera | Lo que responde el reenvío |
+|---|---|
+| Se aplicó (lo sepa ya el relayer o no) | `404 NOT_A_RESIDENT`: la credencial ya no existe |
+| Su sobre sigue en vuelo, sin aplicarse | lo que diga la red sobre ese sobre; mientras no se sepa, `503 TX_TIMEOUT` con su `details.txHash`. No se firma otro |
+| Falló sin aplicarse | se vuelve a intentar |
+
+**Un `404 NOT_A_RESIDENT` en un reenvío es la señal de que la revocación ya está hecha**: la hizo la
+primera petición (o alguien antes), y si fue la primera consta en la auditoría con su transacción.
+Dos envíos a la vez por la misma credencial comparten una sola tarea. Si a esa dirección se le
+emite después otra credencial, revocarla es otra revocación, con su propia tarea, aunque el diario
+recuerde todavía la primera.
+
+Lo que esta ruta no cubre: si entre la lectura de la credencial y el envío alguien la revocara y la
+volviera a emitir, el sobre revocaría la nueva, y la respuesta y la auditoría dirían la que se leyó.
+En los territorios del relayer la única autoridad es el operador, así que eso solo pasa si el propio
+operador lo hace a la vez.
+
+La firma es la de las [rutas del operador](#rutas-del-operador-firmadas), con la llave
+`credentials`; cómo firmar en la práctica:
+[Revocar una credencial](operations.md#revocar-una-credencial-v2).
+
 ### `POST /v1/faucet` → 20 unidades del activo del faucet (`FAUCET_AMOUNT_STROOPS`)
 
 ```jsonc
@@ -950,7 +1047,8 @@ Aclaraciones:
   **rechazos**: 10 por hora (`REDEEM_FAILURES_PER_IP_PER_HOUR`). Cuenta todo rechazo por el estado
   del código —no existe, revocado, vencido, de una llave retirada, ya canjeado o en uso por otra
   dirección—. No cuentan un código mal formado (un error de tecleo: `400`), `ALREADY_RESIDENT` (el
-  problema es la dirección), un fallo de la red ni un cupo. Agotado el límite, esa IP recibe `429`
+  problema es la dirección), `TERRITORY_NOT_FOUND` ni `NOT_ISSUING_AUTHORITY` (el problema es el
+  territorio o el relayer), un fallo de la red ni un cupo. Agotado el límite, esa IP recibe `429`
   también con códigos buenos, hasta una hora después de su primer rechazo o hasta las 00:00 UTC, lo
   que llegue antes: la cuenta va por el seudónimo del día de la IP y a esa hora empieza de cero,
   aunque el `Retry-After` haya anunciado más ([qué no impide](threat-model.md#qué-no-impide)).

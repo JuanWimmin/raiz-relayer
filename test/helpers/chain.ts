@@ -69,8 +69,20 @@
  * simular `deregister_merchant` de uno que no está responde el #104. Un sobre
  * que llegara a aplicarse en cualquiera de esos casos se aplica con fallo. No
  * mira quién da de baja: eso lo comprueba cada test en los argumentos.
+ *
+ * Y las credenciales de Governance de v2 (contracts/governance/src/lib.rs). La
+ * autoridad emisora de un territorio es su admin propio (`territoryAdmins`) si
+ * lo tiene y, si no, el operador de Governance (`governanceOperator`; sin él, la
+ * cuenta que firma, es decir, la del relayer). `issue_credential` comprueba
+ * primero la autoridad (#201, Unauthorized) y después que la dirección no tenga
+ * ya una credencial (#202, AlreadyResident); `revoke_credential`, primero que la
+ * tenga (#203, NotAResident) y después la autoridad del territorio de esa
+ * credencial. `get_credential` devuelve la credencial o el #203, y `config()`
+ * los roles. Recuerda las credenciales vigentes (`credentials`) y las que
+ * emitió o revocó un sobre aplicado en esta red (`issued`, `revoked`); un sobre
+ * que el contrato rechazaría se aplica con fallo.
  */
-import { Account, Address, type Transaction, rpc as sdkRpc, xdr } from "@stellar/stellar-sdk";
+import { Account, Address, Keypair, StrKey, type Transaction, rpc as sdkRpc, scvSortedMap, xdr } from "@stellar/stellar-sdk";
 import { simFailed, simOk } from "./sim.js";
 
 export type Behavior = "ok" | "fail" | "never" | "expire";
@@ -135,8 +147,32 @@ export interface ChainTx {
   territory: TerritoryCall | undefined;
   /** Si el sobre llama a `register_merchant` o a `deregister_merchant`, con qué argumentos. */
   merchant: MerchantCall | undefined;
+  /** Si el sobre llama a `issue_credential` o a `revoke_credential` (Governance de v2), con qué argumentos. */
+  credential: CredentialCall | undefined;
   /** El sobre tal como llegó. */
   envelope: Transaction;
+}
+
+/** Una llamada a Governance de v2 sobre una credencial. */
+export interface CredentialCall {
+  fn: "issue_credential" | "revoke_credential" | "get_credential";
+  /** Quien emite o revoca: el primer argumento. `undefined` en `get_credential`. */
+  issuer: string | undefined;
+  resident: string;
+  /** 64 caracteres hex: el territorio de `issue_credential`. */
+  territoryId: string | undefined;
+}
+
+/** Una credencial de v2: de quién, de qué territorio y cuándo se emitió (unix s). */
+export interface HeldCredential {
+  territoryId: string;
+  issuedAt: number;
+}
+
+/** Lo que hizo con una credencial un sobre aplicado. */
+export interface CredentialChange extends HeldCredential {
+  resident: string;
+  hash: string;
 }
 
 export interface FakeChainOptions {
@@ -250,6 +286,84 @@ function merchantChangeOf(tx: Transaction): MerchantCall | undefined {
   return call?.fn === "get_merchant" ? undefined : call;
 }
 
+/** Lo que responde Governance de v2 cuando quien emite o revoca no es la autoridad del territorio (#201, Unauthorized). */
+export const SIM_NOT_ISSUING_AUTHORITY = "HostError: Error(Contract, #201)\n\nEvent log (newest first):\n";
+/** Lo que responde Governance de v2 cuando la dirección ya tiene credencial (#202, AlreadyResident). */
+export const SIM_ALREADY_RESIDENT_V2 = "HostError: Error(Contract, #202)\n\nEvent log (newest first):\n";
+/** Lo que responde Governance de v2 cuando la dirección no tiene credencial (#203, NotAResident). */
+export const SIM_NOT_A_RESIDENT = "HostError: Error(Contract, #203)\n\nEvent log (newest first):\n";
+
+/** El nombre de la función y los argumentos de la llamada a un contrato que hace la transacción. */
+function invocationOf(tx: Transaction): { fn: string; args: xdr.ScVal[] } | undefined {
+  const op = tx.operations[0];
+  if (op?.type !== "invokeHostFunction" || op.func.type !== "hostFunctionTypeInvokeContract") return undefined;
+  const call = op.func.invokeContract;
+  return { fn: call.functionName.toString(), args: call.args };
+}
+
+const hexOf = (value: xdr.ScVal | undefined): string | undefined =>
+  value?.type === "scvBytes" ? Buffer.from(value.bytes.value).toString("hex") : undefined;
+
+/** Si la transacción llama a `issue_credential`, `revoke_credential` o `get_credential` de Governance de v2, cuál y con qué argumentos. */
+export function credentialCallOf(tx: Transaction): CredentialCall | undefined {
+  const call = invocationOf(tx);
+  if (call === undefined) return undefined;
+  const [first, second, third] = call.args;
+  switch (call.fn) {
+    case "get_credential":
+      return first === undefined ? undefined : { fn: call.fn, issuer: undefined, resident: Address.fromScVal(first).toString(), territoryId: undefined };
+    case "issue_credential":
+    case "revoke_credential":
+      if (first === undefined || second === undefined) return undefined;
+      return {
+        fn: call.fn,
+        issuer: Address.fromScVal(first).toString(),
+        resident: Address.fromScVal(second).toString(),
+        territoryId: hexOf(third),
+      };
+    default:
+      return undefined;
+  }
+}
+
+/** Si la transacción emite o revoca una credencial (no si solo la lee), con qué argumentos. */
+function credentialWriteOf(tx: Transaction): CredentialCall | undefined {
+  const call = credentialCallOf(tx);
+  return call?.fn === "get_credential" ? undefined : call;
+}
+
+/** ¿La transacción llama a `config()`? El relayer solo lee la de Governance. */
+export const isConfigCall = (tx: Transaction): boolean => invocationOf(tx)?.fn === "config";
+
+/** El nombre de la función a la que llama la transacción (para comprobar el orden de las lecturas). */
+export const functionOf = (tx: Transaction): string | undefined => invocationOf(tx)?.fn;
+
+const field = (key: string, val: xdr.ScVal): xdr.ScMapEntry => new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol(key), val });
+
+/** `Credential { resident, territory_id, issued_at }` de Governance de v2, como lo devuelve `get_credential`. */
+export function credentialScVal(resident: string, held: HeldCredential): xdr.ScVal {
+  return scvSortedMap([
+    field("issued_at", xdr.ScVal.scvU64(BigInt(held.issuedAt))),
+    field("resident", Address.fromString(resident).toScVal()),
+    field("territory_id", xdr.ScVal.scvBytes(Buffer.from(held.territoryId, "hex"))),
+  ]);
+}
+
+/** `GovernanceConfig { admin, operator, treasury }`, como lo devuelve `config()`. */
+export function governanceConfigScVal(roles: { admin: string; operator: string; treasury: string }): xdr.ScVal {
+  return scvSortedMap([
+    field("admin", Address.fromString(roles.admin).toScVal()),
+    field("operator", Address.fromString(roles.operator).toScVal()),
+    field("treasury", Address.fromString(roles.treasury).toScVal()),
+  ]);
+}
+
+/** Una simulación con éxito que devuelve `retval`. */
+const simReturning = (retval: xdr.ScVal): sdkRpc.Api.SimulateTransactionResponse => {
+  const ok = simOk() as sdkRpc.Api.SimulateTransactionSuccessResponse;
+  return { ...ok, result: { auth: [], retval } };
+};
+
 /** Lo que lanza Horizon cuando no conoce algo. */
 function notFound(): Error {
   return Object.assign(new Error("Not Found"), { response: { status: 404 } });
@@ -304,6 +418,18 @@ export class FakeChain {
   readonly merchantsRegistered: Array<Extract<MerchantCall, { fn: "register_merchant" }> & { hash: string }> = [];
   /** Comercios dados de baja por un sobre aplicado en esta red, en orden. */
   readonly merchantsRemoved: Array<Extract<MerchantCall, { fn: "deregister_merchant" }> & { hash: string }> = [];
+  /** Credenciales de v2 vigentes en Governance: dirección → territorio y emisión. Un test puede añadir las que "ya estaban". */
+  readonly credentials = new Map<string, HeldCredential>();
+  /** Territorios con admin propio en Governance (`set_territory_admin`): territorio (hex) → su admin. */
+  readonly territoryAdmins = new Map<string, string>();
+  /** El operador de Governance (`config().operator`). `undefined`: la cuenta que firma cada llamada, la del relayer. */
+  governanceOperator: string | undefined;
+  /** Credenciales emitidas y revocadas por un sobre aplicado en esta red, en orden. */
+  readonly issued: CredentialChange[] = [];
+  readonly revoked: CredentialChange[] = [];
+  /** El admin y el Treasury que devuelve `config()`: nadie los usa, pero la respuesta los lleva. */
+  private readonly governanceAdmin = Keypair.random().publicKey();
+  private readonly treasury = StrKey.encodeContract(Buffer.alloc(32, 7));
   /** Simulaciones atendidas. */
   simulations = 0;
   /** Las transacciones que se simularon, en orden. */
@@ -331,6 +457,24 @@ export class FakeChain {
     return Math.floor(Date.now() / 1000);
   }
 
+  /** ¿Puede `issuer` emitir y revocar en ese territorio? Su admin propio si lo tiene; si no, el operador. */
+  private mayIssue(issuer: string | undefined, territoryId: string | undefined): boolean {
+    const authority = (territoryId === undefined ? undefined : this.territoryAdmins.get(territoryId)) ?? this.governanceOperator ?? issuer;
+    return issuer !== undefined && issuer === authority;
+  }
+
+  /** Lo que respondería Governance de v2 a esa llamada ahora: `undefined` si la acepta. */
+  private credentialRefusal(call: CredentialCall): string | undefined {
+    const held = this.credentials.get(call.resident);
+    if (call.fn === "issue_credential") {
+      if (!this.mayIssue(call.issuer, call.territoryId)) return SIM_NOT_ISSUING_AUTHORITY;
+      return held === undefined ? undefined : SIM_ALREADY_RESIDENT_V2;
+    }
+    if (held === undefined) return SIM_NOT_A_RESIDENT;
+    if (call.fn === "revoke_credential" && !this.mayIssue(call.issuer, held.territoryId)) return SIM_NOT_ISSUING_AUTHORITY;
+    return undefined;
+  }
+
   /** Cierra un ledger: aplica, descarta o deja en espera cada sobre, según `behavior`. */
   closeLedger(): void {
     this.ledger += 1;
@@ -346,7 +490,8 @@ export class FakeChain {
       // El contrato no emite dos credenciales a la misma dirección, ni registra dos veces un territorio.
       const repeated =
         (tx.mint !== undefined && this.residents.has(tx.mint.address)) ||
-        (tx.territory !== undefined && this.territories.has(tx.territory.id));
+        (tx.territory !== undefined && this.territories.has(tx.territory.id)) ||
+        (tx.credential !== undefined && this.credentialRefusal(tx.credential) !== undefined);
       tx.state = this.behavior === "fail" || repeated ? "applied_fail" : "applied_ok";
       tx.ledger = this.ledger;
       tx.closedAt = this.closeTime;
@@ -371,6 +516,16 @@ export class FakeChain {
       if (tx.state === "applied_ok" && tx.merchant?.fn === "deregister_merchant") {
         this.merchants.delete(tx.merchant.merchant);
         this.merchantsRemoved.push({ ...tx.merchant, hash: tx.hash });
+      }
+      if (tx.state === "applied_ok" && tx.credential?.fn === "issue_credential" && tx.credential.territoryId !== undefined) {
+        const held = { territoryId: tx.credential.territoryId, issuedAt: this.closeTime };
+        this.credentials.set(tx.credential.resident, held);
+        this.issued.push({ resident: tx.credential.resident, ...held, hash: tx.hash });
+      }
+      if (tx.state === "applied_ok" && tx.credential?.fn === "revoke_credential") {
+        const held = this.credentials.get(tx.credential.resident);
+        this.credentials.delete(tx.credential.resident);
+        if (held !== undefined) this.revoked.push({ resident: tx.credential.resident, ...held, hash: tx.hash });
       }
     }
   }
@@ -462,6 +617,17 @@ export class FakeChain {
     const merchant = merchantCallOf(tx);
     const rejection = merchant === undefined ? undefined : this.merchantRejection(merchant);
     if (rejection !== undefined) return simFailed(rejection);
+    const credential = credentialCallOf(tx);
+    if (credential !== undefined) {
+      const refusal = this.credentialRefusal(credential);
+      if (refusal !== undefined) return simFailed(refusal);
+      const held = this.credentials.get(credential.resident);
+      if (credential.fn === "get_credential" && held !== undefined) return simReturning(credentialScVal(credential.resident, held));
+    }
+    if (isConfigCall(tx)) {
+      // Sin operador propio, el de Governance es la cuenta desde la que se lee: la del relayer.
+      return simReturning(governanceConfigScVal({ admin: this.governanceAdmin, operator: this.governanceOperator ?? tx.source, treasury: this.treasury }));
+    }
     return simOk();
   }
 
@@ -499,6 +665,7 @@ export class FakeChain {
         mint: mintOf(tx),
         territory: registrationOf(tx),
         merchant: merchantChangeOf(tx),
+        credential: credentialWriteOf(tx),
         envelope: tx,
       };
       this.txs.set(hash, known);

@@ -24,6 +24,8 @@ export default defineConfig({
         "src/invites/**/*.ts": { branches: 90, functions: 90, lines: 90, statements: 90 },
         "src/operator/**/*.ts": { branches: 90, functions: 90, lines: 90, statements: 90 },
         "src/audit/**/*.ts": { branches: 90, functions: 90, lines: 90, statements: 90 },
+        // Y qué queda en la base de cada credencial de v2 que se revoca.
+        "src/credentials/**/*.ts": { branches: 90, functions: 90, lines: 90, statements: 90 },
         // El índice de eventos: qué se guarda de la cadena, una sola vez, y qué consta que falta.
         "src/events/**/*.ts": { branches: 90, functions: 90, lines: 90, statements: 90 },
         // Lo mismo para los cupos, el seudónimo y el origen de la IP, la purga, las

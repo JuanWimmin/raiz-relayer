@@ -284,7 +284,10 @@ Las invitaciones no se borran nunca.
 
 Una llave retirada no vuelve: si `OPERATOR_KEYS` la trae otra vez como activa, o con otra clave
 pública bajo el mismo id, el relayer se niega a arrancar. Lo que ya se canjeó con sus códigos no
-se deshace: el contrato v1 no tiene forma de retirar una credencial.
+se deshace al retirarla: el contrato v1 no tiene forma de retirar una credencial. Con v2, cada
+credencial que se emitió con esos códigos se puede revocar una a una
+([Revocar una credencial](#revocar-una-credencial-v2)); `invites list --issuer <id de la vieja>
+--status redeemed` dice cuáles son.
 
 Cambiar de llave sin que se haya filtrado, y sin invalidar los códigos que ya están repartidos,
 es otro procedimiento: [rotación de la llave del operador](deployment.md#rotación-de-la-llave-del-operador).
@@ -306,14 +309,16 @@ o reemplazo de una fila— y cada fila encadena la anterior:
 | Alta de un territorio aceptada (`territory.registration_accepted`, v2) | la llave que firmó, la petición, el territorio y su tarea; **no** el nombre, que queda en la tarea y en la cadena |
 | Registro de un comercio aceptado (`merchant.registration_accepted`, v2) | `client` como actor, la petición, la dirección del comercio, su territorio, el hash del consentimiento y la tarea; **nunca** el nombre ni las coordenadas |
 | Baja de un comercio aceptada (`merchant.deregistration_accepted`, v2) | la llave que firmó, la petición, la dirección del comercio y la tarea |
+| Revocación de una credencial aceptada (`credential.revocation_accepted`, v2) | la llave que firmó, la petición, el residente (en el sujeto), el territorio de su credencial y la tarea |
+| Revocación de una credencial aplicada (`credential.revoked`, v2) | el residente, el territorio, cuándo se emitió la credencial, la tarea y la transacción (hash y ledger). La escribe el relayer cuando la tarea termina bien, la cierre quien la cierre |
 | Cierre manual de una tarea (`jobs settle`) | la tarea, su hash y lo que se decidió |
 
 Los intentos con códigos mal formados o que nadie emitió **no** dejan evento: solo se cuentan
 (`invites.rejected` en `/v1/health`), para que desde fuera no se pueda inflar la tabla. El sujeto
 de un evento es el id de una invitación, de un lote, de una llave, de una tarea o de un territorio,
-o la dirección de un comercio; nunca un código ni su hash. Un evento de registro o de baja de un
-comercio dice que se aceptó y se puso en la cola, no que se aplicó: lo que pasó en la cadena lo
-dice su tarea (`jobs list`).
+o la dirección de un comercio o de una credencial (`credential:G…`); nunca un código ni su hash. Un
+evento de registro o de baja de un comercio dice que se aceptó y se puso en la cola, no que se
+aplicó: lo que pasó en la cadena lo dice su tarea (`jobs list`).
 
 ```bash
 node dist/cli.js audit verify                          # recorre la cadena
@@ -333,8 +338,13 @@ publica `audit.count` y `audit.head`. Guárdalos de vez en cuando en otro sitio.
   operador. Lo demás —a quién se le da cada código— ocurre fuera del relayer.
 - **El código es al portador.** Quien lo tenga lo canjea para la dirección que quiera: un código
   fotografiado o reenviado vale igual. No hay prueba de control de la dirección.
-- **Una credencial emitida no se retira.** Revocar actúa sobre códigos sin canjear. Una dirección
-  solo puede ser residente una vez y de un solo territorio; eso lo impone el contrato.
+- **Revocar una invitación no retira la credencial que emitió.** `invites revoke` actúa sobre
+  códigos sin canjear. Con v1 una credencial emitida no se retira, y una dirección solo puede ser
+  residente una vez y de un solo territorio; eso lo impone el contrato. Con v2 el operador puede
+  revocar la credencial misma, con otra ruta y otra llave
+  ([Revocar una credencial](#revocar-una-credencial-v2)); la dirección sigue teniendo como mucho una
+  credencial a la vez, de un solo territorio, y después de revocada puede recibir otra con otro
+  código.
 - **No limita al operador.** Quien tiene la clave secreta de una llave activa emite los códigos que
   quiera. La auditoría lo deja escrito; no lo impide. El techo es `RATE_MINT_DAILY`, las
   credenciales que el relayer emite en un día.
@@ -356,14 +366,15 @@ propósito: responden `401`, como sin firma, y el motivo (`wrong_purpose`) queda
 |---|---|---|
 | `invites` | Emitir, consultar y revocar invitaciones | `POST /v1/operator/invites`, `GET /v1/operator/invites`, `POST /v1/operator/invites/revoke` |
 | `registry` | El registro del Pool de v2: dar de alta territorios y dar de baja comercios | `POST /v1/operator/territories` y `POST /v1/operator/merchants/deregister` (solo con un despliegue de esquema 2) |
-| `credentials` | Revocar credenciales de residente de v2 | ninguna todavía |
+| `credentials` | Revocar credenciales de residente de v2 | `POST /v1/operator/credentials/revoke` (solo con un despliegue de esquema 2) |
 
 Se declaran todas en la misma variable, una entrada por llave:
 
 ```bash
 OPERATOR_KEYS='[
   {"id":"op-2026-12","publicKey":"G…invitaciones","purpose":"invites","status":"active"},
-  {"id":"op-registro-2026-12","publicKey":"G…registro","purpose":"registry","status":"active"}
+  {"id":"op-registro-2026-12","publicKey":"G…registro","purpose":"registry","status":"active"},
+  {"id":"op-credenciales-2026-12","publicKey":"G…credenciales","purpose":"credentials","status":"active"}
 ]'
 ```
 
@@ -373,11 +384,13 @@ OPERATOR_KEYS='[
 - **Cómo se crea una llave `registry`.** Igual que una de invitaciones, con otro archivo y otro id:
   `node dist/cli.js invites keygen --out ~/raiz-registro.secret --key-id op-registro-2026-12`.
   `keygen` imprime la entrada con `"purpose": "invites"`; antes de ponerla en `OPERATOR_KEYS`,
-  cámbialo por `"registry"`. El propósito lo decide la entrada del relayer, no el par de claves.
+  cámbialo por `"registry"`. El propósito lo decide la entrada del relayer, no el par de claves. Una
+  llave `credentials` se crea igual (`--out ~/raiz-credenciales.secret --key-id
+  op-credenciales-2026-12`, y `"credentials"` en la entrada).
 - **Retirar y comprometer** funcionan igual que con las de invitaciones
   ([si la llave del operador se compromete](#si-la-llave-del-operador-se-compromete)): una llave
   retirada no vuelve. Retirar una llave `registry` no deshace los territorios que dio de alta ni
-  devuelve los comercios que dio de baja.
+  devuelve los comercios que dio de baja, ni retirar una `credentials` las revocaciones que hizo.
 - `invites.enabled` en `/v1/health` habla solo de las llaves `invites`. La audiencia
   (`invites.audience`) es la misma para todas las rutas firmadas.
 
@@ -512,6 +525,97 @@ la que llega cuando el comercio ya no está responde `404`
 Cada baja aceptada deja en la [auditoría](#auditoría) un evento `merchant.deregistration_accepted`,
 con la llave, la petición, el comercio y la tarea. Si dos bajas del mismo comercio se aceptaron a
 la vez, quedan dos eventos y una sola baja en la cadena: la otra tarea termina en `404`.
+
+## Revocar una credencial (v2)
+
+Con un despliegue de esquema 2, el canje de una invitación emite la credencial con
+`Governance.issue_credential(issuer, resident, territory_id)`, firmada por la cuenta del operador, y
+el operador puede revocarla después con `POST /v1/operator/credentials/revoke`, que el relayer
+envía como `Governance.revoke_credential(issuer, resident)`. Governance solo deja emitir y revocar a
+la **autoridad del territorio**: su admin propio, si le asignó uno, y si no, el operador. El relayer
+firma con la cuenta del operador, así que emite y revoca en los territorios sin admin propio. Con
+el esquema 1 no hay revocación: la ruta no existe (`404`) y Governance de v1 no tiene forma de
+retirar una credencial.
+
+**Antes de repartir códigos de un territorio, dalo de alta** ([arriba](#dar-de-alta-un-territorio-v2)).
+Governance no conoce el Pool: el relayer lo comprueba antes de emitir, y el canje de un código cuyo
+territorio no existe responde `404 TERRITORY_NOT_FOUND` sin gastar el código. Dos respuestas más
+del canje que hablan del territorio o del relayer, no del código, y tampoco lo gastan:
+
+- `403 NOT_ISSUING_AUTHORITY` con `details.reason: "territory_admin"`: el territorio tiene admin
+  propio, y ahí emite y revoca él, con su cuenta.
+- `403 NOT_ISSUING_AUTHORITY` con `"operator_changed"`: el operador de Governance ya no es la cuenta
+  del relayer (lo cambió el admin con `set_operator`, o el relayer firma con otra cuenta). Queda
+  además un error en el log, `el operador de Governance ya no es la cuenta del relayer…`, con las
+  dos cuentas, y no se emite ni se revoca nada hasta corregirlo
+  ([rotar la cuenta del operador](#runbook-rotar-la-cuenta-del-operador-v2)).
+
+**Revocar.** La firma una llave `credentials` ([arriba](#llaves-del-operador-y-sus-propósitos)).
+Todavía no hay una orden del CLI: como en el alta de un territorio, desde el clon donde corre el
+CLI y con las variables de la [puesta en marcha](#puesta-en-marcha-una-vez) apuntando a esa llave:
+
+```bash
+export RAIZ_OPERATOR_KEY_ID=op-credenciales-2026-12
+export RAIZ_OPERATOR_SECRET_FILE=~/raiz-credenciales.secret
+node --input-type=module -e '
+import { readFileSync } from "node:fs";
+import { Keypair } from "@stellar/stellar-sdk";
+import { signOperatorRequest } from "./dist/operator/auth.js";
+const [resident] = process.argv.slice(1);
+const body = JSON.stringify({ resident });
+const path = "/v1/operator/credentials/revoke";
+const keypair = Keypair.fromSecret(readFileSync(process.env.RAIZ_OPERATOR_SECRET_FILE, "utf8").trim());
+const headers = signOperatorRequest(keypair, {
+  keyId: process.env.RAIZ_OPERATOR_KEY_ID, audience: process.env.RAIZ_OPERATOR_AUDIENCE,
+  method: "POST", path, body: Buffer.from(body, "utf8"),
+});
+const res = await fetch(process.env.RAIZ_RELAYER_URL + path, {
+  method: "POST", headers: { ...headers, "content-type": "application/json" }, body, redirect: "error",
+});
+console.log(res.status, await res.text());
+' G…residente
+# 200 {"ok":true,"txHash":"…","ledger":…,"credential":{"resident":"G…","territoryId":"32371b84…71c8","issuedAt":…}}
+```
+
+Cada ejecución firma de nuevo (otro nonce), así que repetirla es seguro:
+
+- **`200`**: revocada. `credential` dice cuál: su territorio y cuándo se emitió (segundos Unix).
+- **`404 NOT_A_RESIDENT`**: esa dirección no tiene credencial. En un reenvío, es que **la revocación
+  ya está hecha**: por el envío anterior, cuya respuesta no llegó, o por alguien antes. Si la hizo
+  este relayer, está en el listado de abajo.
+- **`403 NOT_ISSUING_AUTHORITY`**: el relayer no es la autoridad de su territorio (ver arriba).
+- **`503 TX_TIMEOUT`** con `details.txHash`: el sobre está en vuelo. Repite al cabo de unos
+  segundos; el relayer no firma otro mientras no sepa qué pasó con ese.
+- **`401`**: la llave no es `credentials`, no está activa, la audiencia no es la del relayer o el
+  reloj de la máquina se desvió más de 120 s.
+- **`400 VALIDATION_ERROR`**: la dirección no es una cuenta G… ni un contrato C….
+
+**Qué cambia en la cadena (D-22).** Governance borra la credencial, baja en uno el censo de su
+territorio y emite `credential_revoked`. No toca los votos que esa dirección ya dio ni el censo de
+las propuestas ya creadas: el quórum de una propuesta se calcula sobre el censo guardado al crearla.
+Y en una propuesta solo vota una credencial emitida antes de crearla: si a una dirección se le
+revoca la credencial y se le vuelve a emitir mientras una propuesta está abierta, no vota en esa.
+
+**La invitación no cambia.** La invitación cuyo canje emitió la credencial sigue `redeemed`, con la
+transacción de su canje, y su código no vuelve a servir. Para que esa dirección vuelva a ser
+residente hace falta otro canje, con otro código (`invites issue`).
+
+**Lo que queda en la base.** Cada revocación aceptada y cada una aplicada dejan su evento en la
+[auditoría](#auditoría), que no se borra nunca: `credential.revocation_accepted` y
+`credential.revoked`. La tarea del diario (`revoke-credential`) se borra a las 24 h
+(`IDEMPOTENCY_TTL_MS`). De ahí salen dos listados estables, los que `audit reconcile` cruza con las
+credenciales emitidas y revocadas en la cadena:
+
+| Listado | De dónde sale | Qué trae |
+|---|---|---|
+| Revocaciones aplicadas | los eventos `credential.revoked` de la auditoría (`CredentialRevocations.listApplied`, en `src/credentials/revocations.ts`), en orden y con el id del evento como cursor | `resident`, `territoryId`, `issuedAt` de la credencial revocada, `txHash`, `ledger` y `jobId` |
+| Canjes aplicados | la tabla de invitaciones, las `redeemed` (`invites list --status redeemed`) | la dirección (`residentAddress`), el territorio, `txHash` y `ledger` |
+
+Una revocación que no llegó a aplicarse no está en el primero: en la cadena no pasó nada. El evento
+`credential.revoked` lo escribe el relayer en la misma transacción en que la tarea termina bien, la
+cierre quien la cierre: la propia petición, la recuperación tras una caída o `jobs settle
+--applied` ([runbook](#runbook-una-tarea-en-revisión)). Mientras no haya orden para listarlas,
+`audit tail` las muestra.
 
 ## Índice de eventos
 
@@ -970,7 +1074,10 @@ Si la tarea era el canje de una invitación (`redeem-invite`), cerrarla cierra t
 invitación, en la misma transacción: con `--applied` queda canjeada con ese hash; con
 `--not-applied` vuelve a quedar libre (o revocada, si la revocaron mientras tanto). Mientras la
 tarea siga en revisión la invitación sigue reservada y nadie más puede usarla. El cierre queda en
-la [auditoría](#auditoría) como `job.settled`.
+la [auditoría](#auditoría) como `job.settled`. Si era la revocación de una credencial
+(`revoke-credential`, v2), cerrarla con `--applied` deja además, en la misma transacción, su
+`credential.revoked` con ese hash, y la revocación entra en el
+[listado de las aplicadas](#revocar-una-credencial-v2).
 
 **Si no puedes comprobarlo, no la cierres.** Mientras siga en revisión la operación no se repite;
 cerrarla como «no aplicada» sin saberlo es lo único que puede acabar en una doble ejecución.

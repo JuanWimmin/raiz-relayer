@@ -26,7 +26,8 @@
  * de residente, que solo se emite al canjear un código de invitación
  * (src/routes/invites.ts), y las rutas del operador, que van firmadas
  * (src/routes/signed.ts): las de invitaciones (src/routes/operator.ts) y, con
- * un despliegue de esquema 2, el alta de territorios (src/routes/territories.ts).
+ * un despliegue de esquema 2, el alta de territorios (src/routes/territories.ts)
+ * y la revocación de credenciales (src/routes/credentials.ts).
  *
  * La IP del cliente no se guarda ni se escribe en un log. De dónde sale lo
  * decide la configuración (src/clientIp.ts) y lo único que se usa de ella es su
@@ -59,8 +60,10 @@
  * En el canje de una invitación la llave no la manda el cliente: es el par
  * (invitación, dirección), y la pone la ruta (`RelayOptions.idempotencyKey`).
  * Tampoco en el alta de un territorio, que va firmada y cuya llave es el alta
- * misma (src/routes/territories.ts). Y la baja de un comercio no tiene llave
- * (`null`): cada petición es su propia tarea (src/routes/merchants.ts).
+ * misma (src/routes/territories.ts), ni en la revocación de una credencial, cuya
+ * llave es la credencial que se revoca (src/routes/credentials.ts). Y la baja de
+ * un comercio no tiene llave (`null`): cada petición es su propia tarea
+ * (src/routes/merchants.ts).
  */
 import Fastify, {
   type FastifyBaseLogger,
@@ -80,6 +83,7 @@ import type { Logger } from "./logger.js";
 import { ClientPseudonyms } from "./pseudonym.js";
 import { OperatorAuth, operatorAudience } from "./operator/auth.js";
 import { makeLimits, RateLimiter, type LimitHandle, type Limits } from "./rateLimit.js";
+import { registerCredentialRoutes } from "./routes/credentials.js";
 import { registerEventRoutes } from "./routes/events.js";
 import { registerFaucetRoute } from "./routes/faucet.js";
 import { registerHealthRoute } from "./routes/health.js";
@@ -395,6 +399,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   /* La baja de comercios que pide el operador (R3), con su propio contexto
    * firmado: tampoco existe con el esquema 1. */
   if (config.deploymentsSchema === 2) await app.register(async (scope) => registerMerchantOperatorRoutes(scope, ctx));
+  /* Governance de v1 no puede retirar una credencial: lo mismo con la revocación. */
+  if (config.deploymentsSchema === 2) await app.register(async (scope) => registerCredentialRoutes(scope, ctx));
 
   return app;
 }

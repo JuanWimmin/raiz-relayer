@@ -46,10 +46,12 @@ import type {
   FaucetInput,
   FaucetResult,
   HealthSnapshot,
+  IssueCredentialInput,
   MintResidentInput,
   RegisterMerchantInput,
   RegisterMerchantV2Input,
   RegisterTerritoryInput,
+  ResidentCredential,
   ServiceHooks,
   StellarService,
   SubmitResult,
@@ -70,12 +72,15 @@ import {
 } from "./encode.js";
 import {
   VERIFIED_PROTOCOL,
+  assertCanIssueCredential,
   assertCanMintResident,
+  assertCanRevokeCredential,
   chainHistory,
   contractExists,
   loadHorizonAccount,
   merchantExists,
   networkInfo,
+  readCredential,
   signerAssetBalanceStroops,
   territoryExists,
 } from "./reads.js";
@@ -300,6 +305,32 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
       // El canje no llega a reservar su código ni a consumir cupo.
       await assertCanMintResident(clients.rpc, config, args, logger);
       return run(sorobanSpec(config.contracts.governance, "mint_resident", args), hooks);
+    },
+
+    async issueCredential(input: IssueCredentialInput, hooks?: ServiceHooks): Promise<SubmitResult> {
+      // `issue_credential(issuer, resident, territory_id)` de v2: `issuer` es la
+      // cuenta del operador, la que firma. Governance exige que sea la autoridad
+      // emisora del territorio (src/stellar/reads.ts).
+      const args = [addressToScVal(signerAccount), addressToScVal(input.address), bytes32ToScVal(bytes32FromHex(input.territoryId))];
+      // Lecturas previas, fuera de la cola y antes de `afterPreflight`: un canje
+      // que no puede salir no reserva su código ni consume cupo. Primero el Pool:
+      // Governance no lo conoce, y emitiría para un territorio que no existe.
+      if (!(await territoryExists(clients.rpc, config, input.territoryId, logger))) {
+        throw new RelayerError("TERRITORY_NOT_FOUND", "El territorio no existe en el Pool.", { territoryId: input.territoryId });
+      }
+      await assertCanIssueCredential(clients.rpc, config, args, input.territoryId, logger);
+      return run(sorobanSpec(config.contracts.governance, "issue_credential", args), hooks);
+    },
+
+    credentialOf(resident: string): Promise<ResidentCredential | undefined> {
+      return readCredential(clients.rpc, config, resident, logger);
+    },
+
+    async revokeCredential(credential: ResidentCredential, hooks?: ServiceHooks): Promise<SubmitResult> {
+      // `revoke_credential(issuer, resident)` de v2, con la misma autoridad que la emisión.
+      const args = [addressToScVal(signerAccount), addressToScVal(credential.resident)];
+      await assertCanRevokeCredential(clients.rpc, config, args, credential.territoryId, logger);
+      return run(sorobanSpec(config.contracts.governance, "revoke_credential", args), hooks);
     },
 
     async faucet(input: FaucetInput, hooks?: ServiceHooks): Promise<FaucetResult> {
