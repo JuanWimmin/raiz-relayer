@@ -392,6 +392,98 @@ describe("la lista de eventos", () => {
     expect(ids(store.list({ throughLedger: 1_299, limit: 100 }))).toEqual([eventId(1_100), eventId(1_200)]);
     expect(store.list({ throughLedger: 1_099, limit: 100 })).toEqual([]);
   });
+
+  it("el tipo puede ser una lista: en la lista, en las fuentes y en los huecos; una lista vacía no trae nada", () => {
+    const { store, payments } = populated();
+    const credentials = store.createSource({ contractId: TREASURY, kind: "credential_issued", schemaVersion: 2, topic: "credential_issued" }, 1_000);
+    store.commit(credentials.id, {
+      expectedCursor: null,
+      cursor: endOfLedger(3_000),
+      lastLedger: 3_000,
+      events: [payment(1_250, 0, 0, { payload: { resident: MERCHANT, issuedAt: "1800000000" } })],
+      gaps: [{ fromLedger: 1_260, toLedger: 1_260, reason: "undecodable" }],
+    });
+    store.commit(payments.id, { expectedCursor: endOfLedger(3_000), cursor: endOfLedger(3_100), lastLedger: 3_100, events: [], gaps: [{ fromLedger: 3_050, toLedger: 3_050, reason: "undecodable" }] });
+
+    const visible = ["payment", "execution"] as const;
+    expect(store.list({ ...ALL, kind: visible }).map((e) => e.kind)).not.toContain("credential_issued");
+    expect(store.list({ ...ALL, kind: visible })).toHaveLength(7);
+    expect(store.list(ALL)).toHaveLength(8);
+    expect(ids(store.list({ ...ALL, kind: ["credential_issued"] }))).toEqual([eventId(1_250)]);
+    expect(ids(store.list({ ...ALL, kind: ["execution", "credential_issued"] }))).toEqual([eventId(1_200), eventId(1_250), eventId(1_300, 1, 0), eventId(1_900)]);
+    expect(store.list({ ...ALL, kind: [] })).toEqual([]);
+
+    expect(store.sources(visible).map((s) => s.kind)).toEqual(["payment", "execution"]);
+    expect(store.sources().map((s) => s.kind)).toEqual(["payment", "execution", "credential_issued"]);
+    expect(store.sources([])).toEqual([]);
+    expect(store.gaps(visible).map((g) => [g.kind, g.fromLedger])).toEqual([["payment", 3_050]]);
+    expect(store.gapCount(visible)).toBe(1);
+    expect(store.gapCount()).toBe(2);
+    expect(store.gapCount(["credential_issued"])).toBe(1);
+    expect(store.gapCount([])).toBe(0);
+  });
+});
+
+describe("la métrica del aporte, en el almacén", () => {
+  /** Un pago de v2: con el interruptor encendido o apagado. */
+  const paymentV2 = (ledger: number, contribute: boolean, tx = 0, index = 0): NewEvent =>
+    payment(ledger, tx, index, { payload: { merchant: MERCHANT, asset: TREASURY, price: "100", contribution: contribute ? "2" : "0", contribute } });
+
+  it("[TM-V2-15] cuenta los pagos de una fuente en un tramo, los dos extremos incluidos, y cuántos con el interruptor encendido", () => {
+    const { store, payments, executions } = setup();
+    store.commit(payments.id, {
+      expectedCursor: null,
+      cursor: endOfLedger(3_000),
+      lastLedger: 3_000,
+      events: [
+        paymentV2(1_999, true),
+        paymentV2(2_000, true),
+        paymentV2(2_000, false, 3, 1),
+        // El último evento posible del ledger 2100.
+        paymentV2(2_100, true, 1_048_575, 4_294_967_294),
+        paymentV2(2_101, false),
+        // Un pago de v1, sin interruptor: cuenta en el total y no como encendido.
+        payment(2_050),
+      ],
+    });
+    // Los de otra fuente no cuentan.
+    store.commit(executions.id, { expectedCursor: null, cursor: endOfLedger(3_000), lastLedger: 3_000, events: [paymentV2(2_010, true, 9)] });
+
+    expect(store.contributionCounts(payments.id, 2_000, 2_100)).toEqual({ total: 4, contributeOn: 2 });
+    expect(store.contributionCounts(payments.id, 2_100, 2_100)).toEqual({ total: 1, contributeOn: 1 });
+    expect(store.contributionCounts(payments.id, 1_999, 2_101)).toEqual({ total: 6, contributeOn: 3 });
+    expect(store.contributionCounts(payments.id, 2_001, 2_049)).toEqual({ total: 0, contributeOn: 0 });
+    expect(store.contributionCounts(executions.id, 2_000, 2_100)).toEqual({ total: 1, contributeOn: 1 });
+    expect(store.contributionCounts(999, 0, 2_147_483_647)).toEqual({ total: 0, contributeOn: 0 });
+  });
+
+  it("los huecos de una fuente que tocan un tramo: los que empiezan, acaban o lo cubren, y solo esos", () => {
+    const { store, payments, executions } = setup();
+    const gap = (fromLedger: number, toLedger: number) => ({ fromLedger, toLedger, reason: "undecodable" as const });
+    store.commit(payments.id, {
+      expectedCursor: null,
+      cursor: endOfLedger(9_000),
+      lastLedger: 9_000,
+      events: [],
+      gaps: [gap(1_000, 1_999), gap(1_500, 2_000), gap(2_500, 2_500), gap(3_000, 3_100), gap(1_000, 5_000), gap(3_001, 3_001)],
+    });
+    store.commit(executions.id, { expectedCursor: null, cursor: endOfLedger(9_000), lastLedger: 9_000, events: [], gaps: [gap(2_500, 2_500)] });
+
+    const touching = (from: number, to: number) => store.gapsTouching(payments.id, from, to).map((g) => [g.fromLedger, g.toLedger]);
+    expect(touching(2_000, 3_000)).toEqual([
+      [1_000, 5_000],
+      [1_500, 2_000],
+      [2_500, 2_500],
+      [3_000, 3_100],
+    ]);
+    expect(store.gapCountTouching(payments.id, 2_000, 3_000)).toBe(4);
+    expect(touching(2_001, 2_499)).toEqual([[1_000, 5_000]]);
+    expect(touching(5_001, 9_000)).toEqual([]);
+    expect(store.gapCountTouching(payments.id, 5_001, 9_000)).toBe(0);
+    expect(store.gapsTouching(payments.id, 0, 9_000, 2).map((g) => g.fromLedger)).toEqual([1_000, 1_000]);
+    expect(store.gapsTouching(payments.id, 2_500, 2_500)[0]).toMatchObject({ kind: "payment", contractId: POOL, reason: "undecodable", detectedAt: T0 });
+    expect(store.gapCountTouching(executions.id, 0, 9_000)).toBe(1);
+  });
 });
 
 describe("readThrough: hasta qué ledger están leídas todas las fuentes", () => {

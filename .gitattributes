@@ -7,5 +7,8 @@ Dockerfile text eol=lf
 # Sin esto, la normalización de fin de línea podría tocar una base de SQLite versionada.
 *.db binary
 *.sha256 text eol=lf
+# Los vectores de los contratos se copian byte a byte del monorepo y un test compara su SHA-256:
+# con CRLF en una copia de Windows dejarían de coincidir.
+test/fixtures/vectors/*.json text eol=lf
 # Lo lee ssh-keygen al verificar la firma de un tag.
 allowed_signers text eol=lf

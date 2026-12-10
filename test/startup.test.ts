@@ -185,7 +185,7 @@ describe("arranque del índice de eventos", () => {
     expect(db.prepare("SELECT count(*) AS n FROM event_sources").get()).toEqual({ n: 0 });
   });
 
-  it("con el esquema 1 y el índice encendido no dice que no tiene fuentes: ese aviso es solo para el esquema 2", { timeout: 90_000 }, async () => {
+  it("con el esquema 1 y el índice encendido no dice que no tiene fuentes: ese aviso es solo para un despliegue sin ninguna", { timeout: 90_000 }, async () => {
     const file = join(tmpDir(), "relayer.db");
     // Hasta la primera pasada del índice. Si el aviso saliera, saldría antes: justo después de escuchar.
     const logs = await runUntil(
@@ -233,10 +233,10 @@ describe("arranque con un despliegue de esquema 2", () => {
     expect(existsSync(file)).toBe(false);
   });
 
-  it("con la clave del operador arranca; el índice de eventos no tiene fuentes, lo dice una vez y no lee nada", { timeout: 90_000 }, async () => {
+  it("con la clave del operador arranca, y el índice lee las cuatro fuentes de v2: con el RPC caído avisa por cada una, lo reintenta y no inventa nada", { timeout: 90_000 }, async () => {
     const v2 = deploymentV2();
     const file = join(tmpDir(), "relayer.db");
-    // Tras el aviso, tres pasadas más del intervalo del índice: si hubiera algo programado, se vería.
+    // Hasta el segundo fallo seguido de una fuente: la primera pasada no tumbó nada y hubo otra.
     const logs = await runUntil(
       v2ServerEnv(v2.operator.secret(), writeDeployments(v2.json), {
         DATABASE_PATH: file,
@@ -244,20 +244,24 @@ describe("arranque con un despliegue de esquema 2", () => {
         PORT: "18084",
         EVENT_INDEX_POLL_MS: "1000",
       }),
-      (line) => line.msg.startsWith(INDEX),
-      3_000,
+      (line) => line.msg.startsWith(INDEX) && line.failures === 2,
     );
 
     const listening = logs.findIndex((line) => line.msg.includes("escuchando en 127.0.0.1:18084"));
+    const firstTry = logs.findIndex((line) => line.msg.startsWith(INDEX));
     expect(listening).toBeGreaterThanOrEqual(0);
-    expect(logs.filter((line) => line.msg.startsWith(INDEX)).map((line) => [line.level, line.msg])).toEqual([
-      [40, EVENT_INDEX_NO_SOURCES_WARNING],
-    ]);
-    expect(logs.findIndex((line) => line.msg === EVENT_INDEX_NO_SOURCES_WARNING)).toBeGreaterThan(listening);
+    expect(firstTry).toBeGreaterThan(listening);
+    const warnings = logs.filter((line) => line.msg.startsWith(INDEX) && line.level === 40);
+    expect(warnings.filter((line) => line.failures === 1).map((line) => line.kind)).toEqual(["payment", "execution", "credential_issued", "credential_revoked"]);
+    expect(warnings.some((line) => line.failures === 2)).toBe(true);
+    // Tiene fuentes: el aviso de un índice sin fuentes no sale.
+    expect(logs.filter((line) => line.msg === EVENT_INDEX_NO_SOURCES_WARNING)).toEqual([]);
+    // Un RPC que no contesta no es un error del relayer, y mucho menos uno fatal.
     expect(logs.filter((line) => line.level >= 50)).toEqual([]);
     // La clave llegó con su nombre nuevo: no hay aviso del alias.
     expect(logs.some((line) => line.msg === SIGNER_SECRET_ALIAS_WARNING)).toBe(false);
 
+    // Y no inventó nada: sin saber qué conserva el RPC, no hay fuentes ni cursor.
     const db = closing(openDatabase(file, { readOnly: true }));
     expect(db.prepare("SELECT count(*) AS n FROM event_sources").get()).toEqual({ n: 0 });
   });

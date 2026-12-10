@@ -30,6 +30,7 @@
  */
 import type { FastifyInstance } from "fastify";
 import type { RouteContext } from "../app.js";
+import { publicRead } from "../cors.js";
 import { RelayerError, isRelayerError } from "../errors.js";
 import { configuredEventSources } from "../events/sources.js";
 import { readThrough } from "../events/store.js";
@@ -109,7 +110,8 @@ export function registerHealthRoute(app: FastifyInstance, ctx: RouteContext): vo
     uptimeSeconds: Math.floor(process.uptime()),
   }));
 
-  app.get("/v1/health", async () => {
+  /* Con el esquema 2 lleva CORS, como `/v1/events` y la métrica (src/cors.ts); `/v1/live`, no. */
+  publicRead(app, config, "/v1/health", async () => {
     const snap = await snapshot();
     const signerAsset = BigInt(snap.signerAssetStroops);
     const jobCounts = state.journal.counts();
@@ -181,9 +183,10 @@ export function registerHealthRoute(app: FastifyInstance, ctx: RouteContext): vo
       /* Punto de control de la auditoría: cuántos eventos hay y el hash del último. */
       audit: state.audit.head(),
       /* Índice de eventos. `throughLedger`: hasta qué ledger están leídas todas
-       * las fuentes (`null` si alguna no ha empezado, o si no hay ninguna, como
-       * con el esquema 2). `gaps`: tramos en los que puede faltar algo; el
-       * detalle va en `GET /v1/events`. */
+       * las fuentes (`null` si alguna no ha empezado). `gaps`: tramos en los que
+       * puede faltar algo; el detalle va en `GET /v1/events`. Con el esquema 2
+       * cuentan también las fuentes de credenciales, que `GET /v1/events` no
+       * sirve: si alguna deja de leer, `throughLedger` deja de subir. */
       events: {
         enabled: config.eventIndex.enabled,
         throughLedger: readThrough(eventSources, state.events.sources()),

@@ -344,11 +344,14 @@ publica `audit.count` y `audit.head`. Guárdalos de vez en cuando en otro sitio.
 
 El RPC público conserva unos siete días de eventos. Para que los pagos y las ejecuciones de
 propuestas se puedan seguir consultando después, el relayer los copia a su base a medida que
-ocurren y los sirve en [`GET /v1/events`](api.md#get-v1events-público-sin-red).
+ocurren y los sirve en [`GET /v1/events`](api.md#get-v1events-público-sin-red). Con un despliegue v2 copia también
+las credenciales de residente que emite y revoca Governance, que no sirve, y con los pagos calcula
+la [métrica del aporte](api.md#get-v1metricscontribution-público-sin-red).
 
-- **Fuentes.** Qué contrato emite qué sale del archivo de despliegue, no de la configuración: el
-  Pool, `payment`; el Treasury, `execution`. Cada fuente lleva la versión del formato de su evento
-  (hoy, 1) y avanza por su cuenta, con su cursor.
+- **Fuentes.** Qué contrato emite qué sale del archivo de despliegue, no de la configuración. Con
+  uno v1: el Pool, `payment`; el Treasury, `execution`. Con uno v2, las de
+  [abajo](#las-fuentes-de-v2). Cada fuente lleva la versión del formato de su evento (1 en los
+  contratos v1, 2 en los v2) y avanza por su cuenta, con su cursor.
 - **Lectura.** Cada `EVENT_INDEX_POLL_MS` (10 s) el relayer le pide al RPC, con `getEvents`, lo que
   hay después del cursor de cada fuente, página a página, hasta alcanzar la punta de la cadena. Solo
   lee: no firma nada ni pasa por la cola de transacciones, y empieza cuando el relayer ya está
@@ -361,12 +364,37 @@ ocurren y los sirve en [`GET /v1/events`](api.md#get-v1events-público-sin-red).
   segundo ve que el cursor ya no es el que usó, descarta su página y vuelve a leer.
 - **Sin adivinar.** Un evento se guarda solo si tiene exactamente la forma que su contrato y su
   versión dicen. El que no la tiene no se guarda a medias: su ledger queda anotado como hueco.
-- **Con un despliegue v2, sin fuentes.** Las fuentes de arriba son las de los contratos v1. Con un
-  archivo de despliegue de esquema 2 el índice arranca sin ninguna y lo dice una vez en el log
-  (`índice de eventos sin fuentes: …`, nivel `warn`): los decodificadores de v1 no se aplican a los
-  contratos v2, y los eventos de v2 todavía no se leen. `GET /v1/events` responde como un índice
-  vacío (`events: []`, `throughLedger: null`, `complete: false`); si la base trae fuentes de un
-  despliegue v1 anterior, salen como inactivas, con sus huecos, y sus eventos no se sirven.
+- **Una versión, un decodificador.** Cada fuente se lee con el decodificador de su versión: los de
+  v1 no se aplican a los contratos v2, ni los de v2 a los v1. Si la base ya tiene la fuente de ese
+  contrato y ese tipo con otra versión, esa fuente se detiene (`SOURCE_MISMATCH`, en
+  [la tabla](#cuando-una-fuente-se-detiene)).
+
+### Las fuentes de v2
+
+Con un archivo de despliegue de esquema 2 el índice lee cuatro fuentes, todas con la versión 2 del
+formato. La forma exacta de cada evento —sus temas y las claves de su mapa de datos— es la de los
+vectores de los contratos (`contracts/vectors/events.json` del monorepo), copiados en
+`test/fixtures/vectors/`: un test falla si la copia no coincide con su SHA-256.
+
+| Contrato | Primer tema | `kind` | Qué guarda | Dónde sale |
+|---|---|---|---|---|
+| Pool | `payment_v2` | `payment` | el territorio, el comercio, el activo, el precio, el aporte y si el interruptor del aporte estaba encendido | `GET /v1/events` y la métrica del aporte |
+| Treasury | `execution_v2` | `execution` | la propuesta, el monto y quien recibió los fondos | `GET /v1/events` |
+| Governance | `credential_issued` | `credential_issued` | el territorio, la dirección del residente y cuándo se emitió la credencial | en ninguna ruta: es para `audit reconcile` |
+| Governance | `credential_revoked` | `credential_revoked` | lo mismo, de la credencial que se revocó | en ninguna ruta: es para `audit reconcile` |
+
+Lo demás que emiten los contratos v2 (altas de territorios, altas y bajas de comercios, la bóveda,
+propuestas, votos y recuentos, cambios de operador…) no se indexa. Como con v1, cada fuente pide a `getEvents` todo lo que su contrato
+emite con ese primer tema; un evento con ese tema y otra forma no se guarda y su ledger queda como
+hueco `undecodable`.
+
+Las credenciales no salen por la API pública aunque estén en la cadena: juntas y decodificadas son
+el censo de residentes de cada territorio ([por qué](api.md#las-credenciales-no-se-sirven)). Sí
+cuentan para `events.throughLedger` y `events.gaps` de `/v1/health`: si una fuente de credenciales
+se detiene, `throughLedger` deja de subir aunque los pagos sigan entrando.
+
+Con una base que ya tenía las fuentes de un despliegue v1, las de v2 son fuentes nuevas: empiezan
+en su [punto de partida](#desde-dónde-empieza), y las de v1 quedan inactivas, con lo que ya tenían.
 
 ### Qué guarda
 
@@ -376,12 +404,17 @@ ocurren y los sirve en [`GET /v1/events`](api.md#get-v1events-público-sin-red).
 | `events` | de cada evento: su `id`, el ledger y su hora de cierre, el hash de la transacción, el territorio y los datos decodificados | siempre: no se purgan |
 | `event_gaps` | los tramos de ledgers en los que puede faltar algo, con su motivo y cuándo se detectaron | siempre: no se borran |
 
-De un pago se guardan el comercio, el monto, la propina y el territorio. **La dirección de quien
+De un pago de v1 se guardan el comercio, el monto, la propina y el territorio. **La dirección de quien
 pagó no se guarda**: el decodificador comprueba que el dato está y no lo devuelve, así que no llega
 a la base, a un respaldo ni a un log; tampoco se guarda el XDR original del evento. La transacción
 sigue siendo pública en la cadena, y su hash está aquí. Lo que el relayer no hace es mantener,
 pasados los siete días del RPC, una lista propia de quién pagó a quién. Un test indexa un pago real
 de testnet y busca los bytes de esa dirección en el archivo de la base, en su WAL y en el log.
+
+El evento de pago de v2 ya no lleva a quien pagó (D-21 del plan del SOW 2): se guardan el comercio,
+el activo, el precio, el aporte, el interruptor y el territorio. De una credencial se guardan la
+dirección del residente, el territorio y la fecha de emisión que dice el evento: es lo que
+`audit reconcile` cruza con los canjes, y no sale por ninguna ruta.
 
 ### Desde dónde empieza
 
@@ -406,7 +439,7 @@ el RPC público ya no los tiene, y el relayer no los busca en otra parte.
 
 Un hueco es un tramo de ledgers de una fuente en el que el índice puede no tenerlo todo. Se anota en
 la misma transacción que la página que lo descubre, y `GET /v1/events` lo reporta con
-`complete: false`.
+`complete: false`; la métrica del aporte, también, si el hueco toca el tramo que se le pide.
 
 | `reason` | Cuándo | Qué tramo |
 |---|---|---|
@@ -425,10 +458,42 @@ ese ledger sí se guardan.
 **Los huecos no se borran ni se rellenan.** El RPC público ya no tiene esos eventos, y no hay un
 comando para traerlos de otra parte ni para dar un hueco por cerrado.
 
+### Runbook: una fuente con huecos
+
+**Cuándo:** `events.gaps` de `/v1/health` sube, `GET /v1/events` responde `complete: false`, o la
+métrica del aporte responde `"gaps"` en `incompleteReasons`.
+
+1. **Ver qué falta.** `GET /v1/events` trae los huecos de los pagos y las ejecuciones, con su
+   `kind`, su `contractId`, su tramo y su `reason`; la métrica, los de los pagos que tocan su tramo.
+   Los de las credenciales no salen en ninguna ruta: son la diferencia entre `events.gaps` de
+   `/v1/health` y el `gapCount` de `GET /v1/events`, y el log dice cuáles (las dos líneas `warn` de
+   abajo llevan el `kind`).
+2. **Si es `retention`**, el RPC ya no tenía esos ledgers cuando el relayer fue a leerlos: el
+   relayer estuvo parado, con el índice apagado o sin llegar al RPC más de unos 7 días, o
+   `EVENT_INDEX_START_LEDGER` apuntaba más atrás. El log lo dijo en su momento: `el RPC ya no
+   conserva lo que tocaba leer; queda un hueco…`, con el tramo. **Lo perdido no se recupera desde
+   el relayer**: no hay un comando que lo traiga. La fuente ya siguió leyendo desde lo más antiguo
+   que conservaba el RPC; no hay que hacer nada para que continúe.
+3. **Si es `undecodable`**, en ese ledger hubo un evento con el tema de la fuente y otra forma. El
+   log dice cuál y qué no cuadró: `un evento no tiene la forma esperada…`, con su `eventId`, su
+   `ledger` y su `reason`. Comparar con los vectores de los contratos: si los contratos cambiaron
+   el formato (una actualización), el relayer necesita una versión que lo sepa leer. Los demás
+   eventos de ese ledger sí están.
+4. **Para la métrica**, un tramo que toca un hueco nunca sale `complete: true`, y el job `metric`
+   falla con razón: el número no se puede dar entero desde el índice. Si el tramo declarado
+   todavía está dentro de la retención del RPC, `tools/metric` lo puede leer de la cadena; si ya no,
+   lo que queda es lo que ese job archivó.
+
+**Para que no pase:** que `events.throughLedger` de `/v1/health` no se quede quieto más de unas
+horas (sube cada pocos segundos con el índice sano). Una parada más corta que la retención no deja
+hueco: al volver, cada fuente sigue desde su cursor. Y con una base nueva para un despliegue nuevo,
+`EVENT_INDEX_START_LEDGER` en el ledger del despliegue, mientras el RPC todavía lo conserve, para
+que el índice responda desde el principio ([desde dónde empieza](#desde-dónde-empieza)).
+
 ### Cuando una fuente se detiene
 
-Hay cosas que el índice no acepta, porque seguir sería adivinar. Detienen a **esa** fuente —la otra
-sigue— y de la página no se escribe nada:
+Hay cosas que el índice no acepta, porque seguir sería adivinar. Detienen a **esa** fuente —las
+demás siguen— y de la página no se escribe nada:
 
 | `code` en el log | Qué pasó |
 |---|---|
@@ -438,6 +503,7 @@ sigue— y de la página no se escribe nada:
 | `CURSOR_FORMAT` | Un cursor, el que devolvió el RPC o el guardado, no tiene la forma esperada |
 | `EVENT_MALFORMED` | Un evento llegó sin su `id`, su ledger, su hora o su transacción, o no cuadran entre sí |
 | `RANGE_UNKNOWN` | `getHealth` no dijo qué rango de ledgers conserva el RPC, o `getEvents` no dijo cuál es su último ledger |
+| `SOURCE_MISMATCH` | La base ya tiene la fuente de ese contrato y ese tipo con otra versión del formato: el archivo de despliegue pone como contrato v2 uno que la base conoce como v1, o al revés. No se le aplica el decodificador nuevo ni se sigue su cursor. Hay que revisar los contratos del archivo de despliegue |
 
 El relayer lo vuelve a intentar en cada pasada —si la causa era pasajera, sigue solo— y lo escribe
 en el log con nivel `error`: `índice de eventos: la fuente no avanza hasta que alguien lo revise`.
@@ -446,8 +512,8 @@ repetirla cada 10 s. Un fallo de red es un `warn` con esa misma cadencia: `no se
 reintenta en la próxima pasada`.
 
 **Cómo se ve desde fuera:** `events.throughLedger` de
-[`/v1/health`](api.md#get-v1health-público-cache-10-s) deja de subir. Con el índice sano sube cada pocos
-segundos. Si se quedó quieto: mirar el log y correr [`npm run sonda`](../README.md#tests), que ejecuta el
+[`/v1/health`](api.md#get-v1health-público-cache-10-s) deja de subir, también si la que se detuvo es una
+fuente de credenciales. Con el índice sano sube cada pocos segundos. Si se quedó quieto: mirar el log y correr [`npm run sonda`](../README.md#tests), que ejecuta el
 indexador contra la red sin tocar la base. Si el RPC cambió de formato, toca actualizar el relayer.
 
 ### Lo que esto no hace
@@ -458,16 +524,21 @@ indexador contra la red sin tocar la base. Si el RPC cambió de formato, toca ac
   último que esa misma respuesta dice tener: si el RPC omitiera un evento, el índice no lo sabría.
   Lo que sí detecta está en la tabla de arriba. Para comprobar un
   dato, cada evento lleva el `txHash` con el que buscarlo en la cadena.
-- **Solo dos tipos de evento, y de los contratos v1:** `payment` y `execution`. Lo demás que emiten
-  los contratos no se indexa. Los eventos de los contratos v2 entran con la 0.5.0.
+- **Solo unos pocos tipos de evento:** de los contratos v1, `payment` y `execution`; de los v2,
+  `payment_v2`, `execution_v2`, `credential_issued` y `credential_revoked`. Lo demás que emiten los
+  contratos no se indexa.
 - **Un despliegue a la vez.** Las fuentes son las del archivo de despliegue. Si cambia, las
   anteriores quedan con `active: false`: lo guardado se sigue sirviendo, y lo que esos contratos
   emitan después ya no se lee.
-- **No es una métrica.** Sirve eventos, no totales. Quien sume tiene que mirar `complete`, `gaps` y
-  el `startLedger` de cada fuente.
+- **Una sola métrica.** `GET /v1/events` sirve eventos, no totales: quien sume tiene que mirar
+  `complete`, `gaps` y el `startLedger` de cada fuente. El único total que da el relayer es la
+  [métrica del aporte](api.md#get-v1metricscontribution-público-sin-red), que ya hace esas
+  comprobaciones.
 - **Necesita un RPC que entienda el comodín `**`** en el filtro de temas de `getEvents`. El de
-  testnet (30.0.1) lo entiende, y la sonda lo comprueba en cada corrida con eventos reales.
-- **Sin CORS** en la 0.4.0.
+  testnet (30.0.1) lo entiende, y la sonda lo comprueba en cada corrida con eventos reales (los de
+  los contratos v1: la sonda todavía no lee los de v2).
+- **CORS solo en tres lecturas, y solo con un despliegue v2:** `GET /v1/events`, la métrica y
+  `GET /v1/health` ([CORS](api.md#cors-de-las-lecturas-públicas)).
 
 ## Runbook: rotación de la clave del admin
 

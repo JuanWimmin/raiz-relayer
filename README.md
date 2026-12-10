@@ -68,7 +68,7 @@ firmante (`GB42NCO6…`): la maestra —la que viajó en el APK 0.1.0— tiene p
 ## Arquitectura en 10 líneas
 
 1. **Node 24 + TypeScript ESM**, **Fastify 5**, **`@stellar/stellar-sdk` 17** (≥ 17.3 para el Protocolo 30; RPC + Horizon), zod, pino.
-2. **Público, salvo el operador**: `GET /v1/live`, `GET /v1/health`, `GET /v1/events` y los `POST` de la app no piden credenciales (desde la 0.3.0 no hay API key); el abuso se acota con los cupos del punto 4. Las rutas `/v1/operator/*` —emitir, consultar y revocar [invitaciones](docs/operations.md#invitaciones)— van firmadas con una llave del operador, de la que el relayer solo tiene la parte pública.
+2. **Público, salvo el operador**: `GET /v1/live`, `GET /v1/health`, `GET /v1/events`, `GET /v1/metrics/contribution` y los `POST` de la app no piden credenciales (desde la 0.3.0 no hay API key); el abuso se acota con los cupos del punto 4. Las rutas `/v1/operator/*` —emitir, consultar y revocar [invitaciones](docs/operations.md#invitaciones)— van firmadas con una llave del operador, de la que el relayer solo tiene la parte pública.
 3. Validación zod estricta de bodies (≤ 8 KB) → **preflights** (existencia de cuenta/contrato, trustline, `get_merchant`, balance del admin).
 4. **Cupos durables** (tabla `quota_windows` de SQLite): por IP y día en faucet, registro y vault; por IP y hora para los canjes de invitación rechazados; por address (faucet 1/10 min) y diarios UTC globales por endpoint; sobreviven a un reinicio. El limitador por IP y minuto (60/min) sigue en memoria. La IP [no se guarda ni se escribe en un log](docs/data-inventory.md#la-ip-del-cliente): la clave es su seudónimo del día.
 5. **Cola serializada** (`SerialQueue`): una transacción a la vez porque hay **una** cuenta admin = **un** sequence number.
@@ -87,6 +87,7 @@ Base `/v1`, todo en JSON. Ninguna ruta de la app pide credenciales; las del oper
 | `GET /v1/live` | cualquiera | Dice que el proceso está vivo. No toca la red |
 | `GET /v1/health` | la app y quien opera | Estado: red, cuenta y firmante, contratos, cupos, cola, invitaciones, auditoría e índice de eventos |
 | `GET /v1/events` | cualquiera | Los pagos y las ejecuciones que el relayer ha indexado, con los tramos en los que puede faltar algo |
+| `GET /v1/metrics/contribution` | cualquiera (el panel de la métrica) | La métrica del aporte en un tramo de ledgers, con sus dos conteos y si el índice lo cubre entero. Solo con un despliegue v2 |
 | `POST /v1/register-merchant` | la app | Registra un comercio en un barrio (`Pool.register_merchant`) |
 | `POST /v1/invites/redeem` | la app | Canjea un código de invitación por la credencial de residente (`Governance.mint_resident`) |
 | `POST /v1/mint-resident` | nadie | Retirado: responde siempre `403 INVITE_REQUIRED` |
@@ -181,8 +182,9 @@ de testnet: recorre 10.000 ledgers por llamada, devuelve cursor aunque la págin
 repite en la punta y falla fuera del rango que conserva. Sobre él se comprueba que cada evento queda
 una sola vez —páginas que se cortan a mitad de un ledger, dos indexadores sobre la misma base, un
 evento repetido con otro contenido—, que cada hueco queda anotado con su tramo exacto, y que lo que
-no tiene la forma esperada no se guarda. Los decodificadores se prueban contra tres eventos reales
-de testnet (`test/fixtures/events-v1.json`). Tres tests más corren el indexador en **otro proceso**
+no tiene la forma esperada no se guarda. Los decodificadores de v1 se prueban contra tres eventos reales
+de testnet (`test/fixtures/events-v1.json`), y los de v2, contra los vectores de los contratos
+(`test/fixtures/vectors/`, copias byte a byte comprobadas con su SHA-256). Tres tests más corren el indexador en **otro proceso**
 y lo matan con `SIGKILL`: uno en un momento al azar y dos dentro de la transacción que confirma una
 página, con los eventos escritos y el cursor todavía sin mover. Al reabrir la base no falta ni
 sobra ningún evento.

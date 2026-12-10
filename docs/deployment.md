@@ -292,9 +292,11 @@ Lo que hace esta versión con un archivo de esquema 2, y lo que todavía no:
 
 - Firma por la cuenta del operador, verifica esa clave al arrancar y en `/v1/health`, y el faucet
   paga desde esa cuenta, con el activo de `asset`.
-- El [índice de eventos](operations.md#índice-de-eventos) arranca sin fuentes y lo dice una vez en
-  el log: los eventos de los contratos v2 todavía no se leen, y a ellos no se les aplican los
-  decodificadores de v1. `GET /v1/events` responde como un índice vacío.
+- El [índice de eventos](operations.md#las-fuentes-de-v2) lee los contratos v2: los pagos del Pool,
+  las ejecuciones del Treasury y las credenciales de Governance, con sus decodificadores de v2.
+  `GET /v1/events` sirve los pagos y las ejecuciones, no las credenciales, y
+  `GET /v1/metrics/contribution` da la métrica del aporte. Esas dos rutas y `GET /v1/health` llevan
+  CORS.
 - Los demás endpoints que escriben (comercios, canje de invitaciones, bóveda) todavía llaman a los
   contratos con la interfaz de v1.
 

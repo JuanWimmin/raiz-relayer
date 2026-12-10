@@ -49,7 +49,8 @@
  * RPC devuelva un evento ya guardado con otro contenido (o el mismo evento con
  * otro id), un cursor que retrocede —de un ledger a otro o dentro del mismo—,
  * un cursor con otra forma, o un cursor por delante del último ledger que esa
- * misma respuesta dice tener (o una respuesta que no lo dice). Nada de eso se
+ * misma respuesta dice tener (o una respuesta que no lo dice). También que la
+ * fuente ya esté en la base con otra versión del formato. Nada de eso se
  * arregla adivinando.
  */
 import type { rpc as sdkRpc } from "@stellar/stellar-sdk";
@@ -271,6 +272,15 @@ export class EventIndexer {
       if (this.stopped) return { result: "stopped", ...nothing };
       source = this.store.createSource(spec, start);
       this.logger.info({ kind: spec.kind, contractId: spec.contractId, startLedger: source.startLedger }, "índice de eventos: fuente nueva");
+    }
+    /* Una fuente es un contrato, un tipo y la versión de su formato. Si la que hay en la base para este
+     * contrato y este tipo es de otra versión, lo que tiene se leyó con otro decodificador: no se le
+     * aplica este ni se sigue su cursor. */
+    if (source.schemaVersion !== spec.schemaVersion) {
+      throw new EventIndexError(
+        "SOURCE_MISMATCH",
+        `La fuente ${spec.kind} de ${spec.contractId} está en la base con la versión ${source.schemaVersion} del formato, y la configurada es la ${spec.schemaVersion}.`,
+      );
     }
     if (this.startLedger !== undefined && source.startLedger !== this.startLedger && !this.warnedStart.has(spec.kind)) {
       this.warnedStart.add(spec.kind);

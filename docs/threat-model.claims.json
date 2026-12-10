@@ -29,6 +29,11 @@
     { "id": "TM-EVT-01", "group": "eventos", "claim": "Cada evento del índice se guarda una sola vez, también tras un reinicio, un `SIGKILL` o una página repetida" },
     { "id": "TM-EVT-02", "group": "eventos", "claim": "Lo que el índice no pudo leer consta como hueco, y la API no presenta como completo un tramo que lo tiene" },
     { "id": "TM-EVT-03", "group": "eventos", "claim": "Los decodificadores solo aceptan la forma exacta de los eventos de v1; lo que no cuadra no se guarda y queda anotado" },
-    { "id": "TM-V2-06", "group": "interfaz v2", "claim": "Con un despliegue de esquema 2, el relayer no arranca si su clave firmante deriva a la cuenta admin" }
+    { "id": "TM-V2-06", "group": "interfaz v2", "claim": "Con un despliegue de esquema 2, el relayer no arranca si su clave firmante deriva a la cuenta admin" },
+    { "id": "TM-V2-11", "group": "interfaz v2", "claim": "`GET /v1/events` no sirve las credenciales de residente que indexa: ni sin filtro, ni con `?kind=`, ni sus fuentes, ni sus huecos" },
+    { "id": "TM-V2-12", "group": "interfaz v2", "claim": "CORS solo en las tres lecturas públicas (`/v1/events`, `/v1/metrics/contribution` y `/v1/health`) y nunca con credenciales: ninguna otra ruta lo lleva, tampoco las que escriben ni las del operador" },
+    { "id": "TM-V2-13", "group": "interfaz v2", "claim": "Los decodificadores de v2 solo aceptan la forma exacta de los vectores de los contratos; lo que no cuadra no se guarda y queda anotado como hueco, y los de v1 no se aplican a los eventos de v2 ni al revés" },
+    { "id": "TM-V2-14", "group": "interfaz v2", "claim": "Aparte del contrato que lo emite, ningún evento que sirve la API lleva una dirección que no esté en sus temas o sus datos: tampoco la de quien pagó" },
+    { "id": "TM-V2-15", "group": "interfaz v2", "claim": "La métrica del aporte cuenta cada pago del Pool configurado una sola vez y solo dice `complete: true` si la fuente cubre todo el rango sin ningún hueco" }
   ]
 }
