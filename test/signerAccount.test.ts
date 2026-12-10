@@ -202,7 +202,7 @@ describe.each([
     expect(horizon.calls).toEqual([s.expected]);
   });
 
-  it("si la clave no firma por la cuenta firmante, el motivo dice «cuenta firmante» y nombra las dos claves públicas", async () => {
+  it("si la clave no firma por la cuenta firmante, el motivo dice \"cuenta firmante\" y nombra las dos claves públicas", async () => {
     const s = setup(schema);
     const horizon = new RecordingHorizon();
     horizon.balances.set(s.expected, []);
