@@ -41,7 +41,7 @@ const service: StellarService = {
   faucet: (_input, hooks) => accepted({ ...TX, amountStroops: "200000000", asset: "USDC:G", method: "payment" as const }, hooks),
   vaultDeposit: (_input, hooks) => accepted(TX, hooks),
   vaultRedeem: (_input, hooks) => accepted(TX, hooks),
-  health: async () => ({ protocolVersion: 28, latestLedger: 1, adminUsdcStroops: "0", signerAuthorized: true }),
+  health: async () => ({ protocolVersion: 28, latestLedger: 1, signerAssetStroops: "0", signerAuthorized: true }),
   queuePending: () => 0,
 };
 

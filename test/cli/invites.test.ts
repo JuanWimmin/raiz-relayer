@@ -47,7 +47,7 @@ async function scene(env: Record<string, string> = {}) {
   state.operatorKeys.sync(config.operatorKeys);
   const service = fakeService();
   const app: FastifyInstance = await makeApp({ config, state, service });
-  const audience = operatorAudience(config.network, config.adminPublicKey);
+  const audience = operatorAudience(config.network, config.signerAccount);
 
   const calls: Call[] = [];
   const waits: number[] = [];

@@ -43,7 +43,7 @@ const signer = Keypair.random();
 
 const CONFIG = {
   networkPassphrase: Networks.TESTNET,
-  adminPublicKey: admin.publicKey(),
+  signerAccount: admin.publicKey(),
   jobDeadlineMs: 70_000,
   rpcRequestTimeoutMs: 15_000,
   submitAttempts: 5,

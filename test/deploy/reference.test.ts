@@ -198,6 +198,7 @@ describe("Dockerfile", () => {
     const ignored = read(".dockerignore").split("\n");
     for (const entry of [".env", ".env.*", ".git", "data", "*.db"]) expect(ignored).toContain(entry);
     expect(dockerfile).not.toMatch(/RELAYER_ADMIN_SECRET\s*=/);
+    expect(dockerfile).not.toMatch(/RELAYER_SIGNER_SECRET\s*=/);
   });
 
   it("el HEALTHCHECK sondea /v1/live, no /v1/health", () => {

@@ -4,7 +4,7 @@
  * Todas son puras (no firman ni envían nada) y viven FUERA de la cola: un
  * 404/422 de preflight no debe esperar detrás de un job lento ni quemar cupo
  * de rate-limit. Dos fuentes:
- *  - Horizon para cuentas clásicas (existencia, trustline USDC, balances):
+ *  - Horizon para cuentas clásicas (existencia, trustline del activo, balances):
  *    es la API que la app ya usa para el historial y no depende de TTLs.
  *  - RPC por simulación para estado de contratos (`Pool.get_merchant`).
  *    OJO (CLAUDE.md): una lectura sobre entradas con TTL vencido la trata el
@@ -12,14 +12,14 @@
  *    (archivada): se responde con el dato, no con RESTORE_REQUIRED, que se
  *    reserva para el submit (ahí sí hay que restaurar antes de escribir).
  *  - RPC `getLedgerEntries` (vía getContractInstance) para saber si un C…
- *    existe antes de transferirle USDC por el SAC.
+ *    existe antes de transferirle el activo por su SAC.
  *
  * Ningún mensaje crudo de red llega al cliente: los RPC_UNREACHABLE llevan
  * solo `{ stage }` en details —más un `reason` de lista cerrada en
  * `networkInfo`— y el texto del error va al log.
  */
 import { BASE_FEE, Contract, Keypair, NotFoundError, TransactionBuilder, rpc as sdkRpc, xdr, type Horizon } from "@stellar/stellar-sdk";
-import type { Config } from "../config.js";
+import type { AssetConfig, Config } from "../config.js";
 import { RelayerError, mapContractError, parseContractError } from "../errors.js";
 import type { ChainHistory } from "../journal/resolve.js";
 import type { Logger } from "../logger.js";
@@ -75,11 +75,10 @@ export interface ContractRpcLike {
 
 export interface HorizonAccountInfo {
   exists: boolean;
-  /** Presente solo si la cuenta tiene trustline al USDC del issuer indicado. */
+  /** Presente solo si la cuenta tiene trustline al activo indicado (código y emisor). */
   trustline?: { authorized: boolean; balance: string };
 }
 
-const USDC_CODE = "USDC";
 /** Código Pool::Error::MerchantNotFound (contracts/pool/src/lib.rs). */
 const POOL_MERCHANT_NOT_FOUND = 4;
 const DECIMAL_RE = /^(\d+)(?:\.(\d{1,7}))?$/;
@@ -145,12 +144,12 @@ function isContractNotFound(e: unknown): boolean {
   return typeof message === "string" && /not found|could not obtain contract instance|expected contract/i.test(message);
 }
 
-function findUsdcLine(
+function findAssetLine(
   balances: Horizon.HorizonApi.BalanceLine[],
-  issuer: string,
+  asset: Pick<AssetConfig, "code" | "issuer">,
 ): Horizon.HorizonApi.BalanceLineAsset | undefined {
   for (const b of balances) {
-    if ("asset_code" in b && b.asset_code === USDC_CODE && b.asset_issuer === issuer) return b;
+    if ("asset_code" in b && b.asset_code === asset.code && b.asset_issuer === asset.issuer) return b;
   }
   return undefined;
 }
@@ -212,13 +211,13 @@ export function chainHistory(rpc: AccountEntriesRpcLike, horizon: HorizonHistory
 }
 
 /**
- * Existencia y trustline USDC de una cuenta clásica (G…).
+ * Existencia y trustline al activo (código y emisor) de una cuenta clásica (G…).
  * Cuenta inexistente → `{ exists: false }` (no es error). Horizon caído → RPC_UNREACHABLE.
  */
 export async function loadHorizonAccount(
   horizon: HorizonLike,
   address: string,
-  usdcIssuer: string,
+  asset: Pick<AssetConfig, "code" | "issuer">,
   logger?: Logger,
 ): Promise<HorizonAccountInfo> {
   let balances: Horizon.HorizonApi.BalanceLine[];
@@ -230,17 +229,17 @@ export async function loadHorizonAccount(
     logger?.warn({ stage, err: errorMessage(e) }, "horizon: fallo de red");
     throw new RelayerError("RPC_UNREACHABLE", "Horizon no responde; reintenta en unos segundos.", { stage });
   }
-  const line = findUsdcLine(balances, usdcIssuer);
+  const line = findAssetLine(balances, asset);
   return line ? { exists: true, trustline: { authorized: line.is_authorized, balance: line.balance } } : { exists: true };
 }
 
-/** Balance USDC (stroops) de la cuenta admin. Sin trustline → 0n. */
-export async function adminUsdcBalanceStroops(horizon: HorizonLike, config: Config, logger?: Logger): Promise<bigint> {
-  const info = await loadHorizonAccount(horizon, config.adminPublicKey, config.usdcIssuer, logger);
+/** Saldo (stroops) del activo del faucet en la cuenta firmante. Sin trustline → 0n. */
+export async function signerAssetBalanceStroops(horizon: HorizonLike, config: Config, logger?: Logger): Promise<bigint> {
+  const info = await loadHorizonAccount(horizon, config.signerAccount, config.asset, logger);
   if (!info.exists) {
     // La cuenta origen de las transacciones no existe: es un error de despliegue, no del cliente.
-    throw new RelayerError("INTERNAL", "La cuenta admin del relayer no existe en la red (relayer mal configurado).", {
-      admin: config.adminPublicKey,
+    throw new RelayerError("INTERNAL", "La cuenta firmante del relayer no existe en la red (relayer mal configurado).", {
+      signerAccount: config.signerAccount,
     });
   }
   if (!info.trustline) return 0n;
@@ -269,7 +268,7 @@ export async function contractExists(rpc: ContractRpcLike, address: string, logg
 }
 
 /**
- * Simula una llamada a un contrato desde la cuenta admin, sin firmar ni enviar
+ * Simula una llamada a un contrato desde la cuenta firmante, sin firmar ni enviar
  * nada. Un fallo de red sale como RPC_UNREACHABLE; qué significa la respuesta lo
  * decide quien llama.
  */
@@ -283,7 +282,7 @@ async function simulateCall(
 ): Promise<sdkRpc.Api.SimulateTransactionResponse> {
   let account;
   try {
-    account = await rpc.getAccount(config.adminPublicKey);
+    account = await rpc.getAccount(config.signerAccount);
   } catch (e) {
     const stage = "getAccount";
     logger?.warn({ stage, err: errorMessage(e) }, "rpc: fallo de red");
@@ -381,7 +380,7 @@ export async function merchantExists(
  *    "healthy" (nodo atrasado o arrancando).
  *  - `unexpected_response`: contestó algo que este relayer no entiende.
  *  - `network_mismatch`: el RPC es de OTRA red que la de `NETWORK`. No es una
- *    caída sino un despliegue mal hecho → INTERNAL, como la cuenta admin
+ *    caída sino un despliegue mal hecho → INTERNAL, como la cuenta firmante
  *    inexistente; todas las firmas serían inválidas en esa red.
  */
 export async function networkInfo(

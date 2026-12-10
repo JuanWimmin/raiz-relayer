@@ -14,7 +14,7 @@ const admin = Keypair.random().publicKey(); // la CUENTA (deployments.admin) = s
 const newSigner = Keypair.random().publicKey(); // firmante añadido a la cuenta en la rotación
 const stranger = Keypair.random().publicKey(); // una clave que no pinta nada en la cuenta
 
-const keys = (signerPublicKey: string) => ({ adminPublicKey: admin, signerPublicKey });
+const keys = (signerPublicKey: string) => ({ signerAccount: admin, signerPublicKey });
 
 /**
  * Cuenta admin tal como la devuelve Horizon: `signers` lleva SIEMPRE la clave

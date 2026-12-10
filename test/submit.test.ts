@@ -246,7 +246,7 @@ function usdcLine(balance: string, authorized = true): Horizon.HorizonApi.Balanc
   return {
     asset_type: "credit_alphanum4",
     asset_code: "USDC",
-    asset_issuer: config.usdcIssuer,
+    asset_issuer: config.asset.issuer,
     balance,
     limit: "922337203685.4775807",
     buying_liabilities: "0.0000000",
@@ -289,7 +289,7 @@ function classicSpec(destination = Keypair.random().publicKey()): SubmitSpec {
     build: (account) =>
       new TransactionBuilder(account, { fee: "1000", networkPassphrase: Networks.TESTNET })
         .addOperation(
-          Operation.payment({ destination, asset: new Asset("USDC", config.usdcIssuer), amount: "20.0000000" }),
+          Operation.payment({ destination, asset: new Asset("USDC", config.asset.issuer), amount: "20.0000000" }),
         )
         .setTimeout(30)
         .build(),
@@ -319,10 +319,10 @@ describe("loadConfig — cuenta admin y clave que firma", () => {
     DEPLOYMENTS_FILE: tmpDeployments,
   });
 
-  it("acepta un secret que NO deriva a deployments.admin: adminPublicKey es la cuenta y signerPublicKey la del secret", () => {
+  it("acepta un secret que NO deriva a deployments.admin: signerAccount es la cuenta y signerPublicKey la del secret", () => {
     expect(signer.publicKey()).not.toBe(admin.publicKey());
-    expect(config.adminPublicKey).toBe(admin.publicKey());
-    expect(config.adminPublicKey).toBe(config.deployments.admin);
+    expect(config.signerAccount).toBe(admin.publicKey());
+    expect(config.signerAccount).toBe(config.adminAccount);
     expect(config.signerPublicKey).toBe(signer.publicKey());
     // El keypair que se devuelve (el que firma) es el del secret, no el de la cuenta.
     expect(signerKeypair.publicKey()).toBe(signer.publicKey());
@@ -331,7 +331,7 @@ describe("loadConfig — cuenta admin y clave que firma", () => {
 
   it("con la clave maestra (el secret deriva a deployments.admin) cuenta y firmante coinciden", () => {
     const loaded = loadConfig(envWith(admin.secret()));
-    expect(loaded.config.adminPublicKey).toBe(admin.publicKey());
+    expect(loaded.config.signerAccount).toBe(admin.publicKey());
     expect(loaded.config.signerPublicKey).toBe(admin.publicKey());
     expect(loaded.signerKeypair.publicKey()).toBe(admin.publicKey());
   });
@@ -349,7 +349,7 @@ describe("loadConfig — cuenta admin y clave que firma", () => {
       if (bad) expect(message).not.toContain(bad);
     }
     const { RELAYER_ADMIN_SECRET: _omit, ...withoutSecret } = envWith("x");
-    expect(() => loadConfig(withoutSecret)).toThrow(/Falta RELAYER_ADMIN_SECRET.*con la que firma el relayer/);
+    expect(() => loadConfig(withoutSecret)).toThrow(/Falta RELAYER_SIGNER_SECRET.*con la que firma el relayer/);
   });
 
   it("redactConfig lleva las dos claves PÚBLICAS y ni rastro del secret", () => {
@@ -363,7 +363,7 @@ describe("loadConfig — cuenta admin y clave que firma", () => {
 describe("loadConfig — sin API key (RELAYER_APP_KEY ya no se usa) y cupos por IP", () => {
   const baseEnv = () => ({
     NETWORK: "testnet",
-    RELAYER_ADMIN_SECRET: signer.secret(),
+    RELAYER_SIGNER_SECRET: signer.secret(),
     DEPLOYMENTS_FILE: tmpDeployments,
   });
 
@@ -430,7 +430,7 @@ describe("loadConfig — sin API key (RELAYER_APP_KEY ya no se usa) y cupos por 
 describe("loadConfig — llaves del operador (OPERATOR_KEYS)", () => {
   const baseEnv = () => ({
     NETWORK: "testnet",
-    RELAYER_ADMIN_SECRET: signer.secret(),
+    RELAYER_SIGNER_SECRET: signer.secret(),
     DEPLOYMENTS_FILE: tmpDeployments,
   });
   const operator = Keypair.random();
@@ -908,7 +908,7 @@ describe("submitTransaction", () => {
 
   it("(8b) blend_pool está en rolesByAddress pero NO en la allowlist de invocación", async () => {
     const rpc = new FakeRpc();
-    const blend = config.deployments.blend_pool;
+    const blend = config.blendPool;
     expect(blend).toBeDefined();
     const e = await relayerError(submitTransaction(deps(rpc), sorobanSpec(blend ?? "")));
     expect(e.code).toBe("INTERNAL");
@@ -1563,7 +1563,7 @@ describe("createStellarService — preflights del faucet y orden assertCapacity 
     expect(await service.health()).toEqual({
       protocolVersion: 28,
       latestLedger: 100,
-      adminUsdcStroops: "1000000000",
+      signerAssetStroops: "1000000000",
       signerAuthorized: true,
     });
 

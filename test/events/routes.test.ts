@@ -35,7 +35,7 @@ import {
 } from "../helpers/events.js";
 
 const T0 = Date.UTC(2026, 11, 9, 15, 0, 0);
-const SOURCES = eventSourcesFor(testConfig().deployments);
+const SOURCES = eventSourcesFor(testConfig().contracts);
 const [PAYMENTS, EXECUTIONS] = SOURCES as [(typeof SOURCES)[number], (typeof SOURCES)[number]];
 
 interface EventsBody {

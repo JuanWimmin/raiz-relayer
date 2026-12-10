@@ -69,7 +69,7 @@ export interface ResolverDeps {
   journal: Journal;
   rpc: ResolverRpc;
   history: ChainHistory;
-  config: Pick<Config, "networkPassphrase" | "adminPublicKey" | "jobDeadlineMs" | "rpcRequestTimeoutMs" | "submitAttempts" | "submitBackoffMs">;
+  config: Pick<Config, "networkPassphrase" | "signerAccount" | "jobDeadlineMs" | "rpcRequestTimeoutMs" | "submitAttempts" | "submitBackoffMs">;
   logger: Logger;
   /** Reloj inyectable (ms). */
   now?: (() => number) | undefined;
@@ -279,7 +279,7 @@ export function createResolver(deps: ResolverDeps): Resolver {
    * `undefined`: no se pudo decidir ahora; se reintenta más tarde.
    */
   async function beyondRetention(a: Attempt, expiredAt: Closed): Promise<{ resolution: Resolution; proof: string } | undefined> {
-    const source = parse(a)?.source ?? config.adminPublicKey;
+    const source = parse(a)?.source ?? config.signerAccount;
     try {
       const account = await history.accountSequence(source);
       const unused = account.sequence !== undefined && BigInt(account.sequence) < BigInt(a.sourceSequence);

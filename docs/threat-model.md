@@ -13,9 +13,9 @@ fuera ha revisado este diseño ni este código.
 
 | Qué | Por qué importa |
 |---|---|
-| La firma por la cuenta admin (`RELAYER_ADMIN_SECRET`) | Con ella se puede hacer todo lo que los contratos le dejan al admin. Es lo único que este servicio guarda de verdad: existe para que no viaje en el APK |
+| La firma por la cuenta firmante (`RELAYER_SIGNER_SECRET`): el admin en v1, el operador en v2 | Con ella se puede hacer todo lo que los contratos le dejan a esa cuenta: en v1, todo lo del admin; en v2, lo del operador, porque la clave del admin no entra en el relayer. Es lo único que este servicio guarda de verdad: existe para que no viaje en el APK |
 | La credencial de residente | Es intransferible y da voto en su barrio. El contrato v1 no tiene forma de retirarla |
-| El saldo de la cuenta admin | USDC de testnet para el faucet y XLM para las comisiones. No es dinero, pero sin él la demo se para |
+| El saldo de la cuenta firmante | El activo del faucet (USDC de testnet) y XLM para las comisiones. No es dinero, pero sin él la demo se para |
 | El estado del relayer | Cupos, diario de tareas, invitaciones, auditoría e índice de eventos: de él depende que una operación no se aplique dos veces y que un código valga una sola vez |
 | Los datos de quien llama | Su IP y lo que manda en cada petición ([inventario de datos](data-inventory.md)) |
 
@@ -26,7 +26,7 @@ fuera ha revisado este diseño ni este código.
 | Cualquiera en internet | Nada: los endpoints de la app no piden credenciales | Lo que dice [Qué puede hacer cualquiera](#qué-puede-hacer-cualquiera), dentro de los cupos |
 | Quien tiene un código de invitación | El código, que es al portador | Canjearlo una vez, para la dirección que quiera, en el territorio del código |
 | El operador | La clave secreta de una llave de `OPERATOR_KEYS`, en su máquina | Emitir, consultar y revocar invitaciones. No puede firmar transacciones ni leer la base |
-| Quien opera el relayer | La máquina, el volumen y `RELAYER_ADMIN_SECRET` | Todo lo que puede el relayer, y firmar por la cuenta admin sin pasar por él. Contra esta persona no hay defensa: lo que hay es registro, la [auditoría](operations.md#auditoría) encadenada, con su punto de control en `/v1/health` |
+| Quien opera el relayer | La máquina, el volumen y `RELAYER_SIGNER_SECRET` | Todo lo que puede el relayer, y firmar por la cuenta firmante sin pasar por él (en v1, la cuenta admin). Contra esta persona no hay defensa: lo que hay es registro, la [auditoría](operations.md#auditoría) encadenada, con su punto de control en `/v1/health` |
 | El RPC y Horizon de testnet | Lo que el relayer les pregunta | Se confía en lo que responden. El relayer no decide que un sobre «no se aplicó» sin una prueba suya ([cómo se decide](operations.md#cómo-se-decide-qué-pasó-con-un-sobre)) |
 | GitHub | Actions construye y firma la imagen; GHCR la guarda | Se confía en ellos para la procedencia. Lo que puede comprobar quien recibe una versión está en [`docs/build.md`](build.md) |
 
@@ -57,6 +57,10 @@ Valen para todo lo que sigue.
   anotado y la API lo dice ([huecos](operations.md#huecos)).
 - **No se afirma reproducibilidad bit a bit de la imagen.** Lo que se puede comprobar es de qué
   commit y de qué workflow salió ([`docs/build.md`](build.md)).
+- **Con el esquema 2, de las claves del admin solo se reconoce la maestra.** El relayer no arranca
+  si su clave deriva a la cuenta admin (TM-V2-06), pero no lee los firmantes de esa cuenta: una
+  clave que firma por el admin sin ser su maestra no se detecta. Si esa clave figura además como
+  firmante de la cuenta del operador, el relayer arranca con ella.
 
 ## Afirmaciones
 
@@ -136,7 +140,18 @@ falla.
 | TM-EVT-02 | Lo que el índice no pudo leer consta como hueco, y la API no presenta como completo un tramo que lo tiene | `test/adversarial/privacidad-eventos.test.ts`, `test/db/migrate.test.ts`, `test/events/indexer.test.ts`, `test/events/routes.test.ts`, `test/events/store.test.ts`, `test/maintenance.test.ts` |
 | TM-EVT-03 | Los decodificadores solo aceptan la forma exacta de los eventos de v1; lo que no cuadra no se guarda y queda anotado | `test/events/decode.test.ts`, `test/events/indexer.test.ts`, `test/events/routes.test.ts` |
 
-Las tres últimas (`TM-EVT-…`) no vienen del plan del SOW 2: se añadieron con el índice de eventos.
+Estas tres (`TM-EVT-…`) no vienen del plan del SOW 2: se añadieron con el índice de eventos.
+
+### Interfaz v2
+
+| ID | Afirmación | Dónde se prueba |
+|---|---|---|
+| TM-V2-06 | Con un despliegue de esquema 2, el relayer no arranca si su clave firmante deriva a la cuenta admin | `test/deployments.test.ts`, `test/startup.test.ts` |
+
+La clave del admin vive en frío y nunca va en el relayer (4.1 del plan del SOW 2): con el esquema 2
+el relayer firma por la cuenta del operador. La comprobación mira si la clave deriva a la cuenta
+admin, nada más; lo que no cubre está en [Límites](#límites). Las demás afirmaciones de la interfaz
+v2 llegan con los bloques que las implementan.
 
 ## Abuso: qué se puede hacer y qué lo acota
 
@@ -223,10 +238,11 @@ dinero.
   `txTooLate` y `txInsufficientFee` no cuentan como rechazo (es lo que puede recibir una segunda
   entrega de un sobre que ya entró: stellar-core mira el límite de su cola y el `maxTime` antes que
   la secuencia), ni un estado de envío que el SDK no conozca: en esos casos se pregunta por el hash.
-- **La clave que firma solo está en env** (`RELAYER_ADMIN_SECRET`); al arrancar el proceso
-  verifica on-chain que esa clave puede firmar por la cuenta admin (`deployments.admin`) y se niega
-  a arrancar si no; los logs no llevan secretos, cabeceras ni cuerpos
-  ([qué se escribe](data-inventory.md#qué-se-escribe-en-los-logs)).
+- **La clave que firma solo está en env** (`RELAYER_SIGNER_SECRET`, o `RELAYER_ADMIN_SECRET`, su
+  nombre hasta la 0.4.0); al arrancar el proceso verifica on-chain que esa clave puede firmar por
+  la cuenta firmante (el admin en v1, el operador en v2) y se niega a arrancar si no. Con un
+  despliegue de esquema 2 se niega también si la clave es la del admin (TM-V2-06). Los logs no
+  llevan secretos, cabeceras ni cuerpos ([qué se escribe](data-inventory.md#qué-se-escribe-en-los-logs)).
 - **La clave maestra del admin estuvo expuesta, y se rotó.** La clave maestra de la cuenta admin
   estuvo embebida en el APK 0.1.0 de la app (`DEMO_ADMIN_SECRET`): quien tuviera ese APK podía
   extraerla y firmar como admin del protocolo. El **2026-10-04 se rotó**: la cuenta admin conserva
@@ -244,7 +260,7 @@ dinero.
   cupos globales: el daño de un día tiene techo, pero ese día los usuarios legítimos se quedan sin
   servicio. Es una denegación barata.
 - **Vaciar el faucet.** 50 faucets diarios son 1 000 USDC, lo que aporta un re-fondeo: con abuso
-  sostenido la cuenta admin se queda sin USDC y hay que rellenarla a mano
+  sostenido la cuenta firmante se queda sin USDC y hay que rellenarla a mano
   ([runbook](operations.md#runbook-re-fondear-el-faucet)).
 - **Comercios falsos.** Hasta 20 al día.
 - **Un código en manos de otra persona.** El código es al portador: quien lo tenga —porque se lo
@@ -310,7 +326,7 @@ dinero.
   queda corto la red contesta `txSorobanInvalid`) o las claves congeladas, la respuesta a la
   segunda puede ser un rechazo que el relayer se cree ([detalle](operations.md#lo-que-esto-no-hace)).
 - **Un envío repetido que llega a un nodo rezagado.** Si la segunda entrega va a un nodo que aún no
-  ha aplicado los últimos ledgers, y en ellos cambió el saldo o los firmantes de la cuenta admin,
+  ha aplicado los últimos ledgers, y en ellos cambió el saldo o los firmantes de la cuenta firmante,
   ese nodo puede contestar `txInsufficientBalance` o `txBadAuth` a un sobre que otro nodo ya
   aceptó: el relayer se lo cree, y un reintento con la misma llave firmaría otro sobre
   ([detalle](operations.md#lo-que-esto-no-hace)).

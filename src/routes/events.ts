@@ -25,7 +25,7 @@
  */
 import type { FastifyInstance } from "fastify";
 import type { RouteContext } from "../app.js";
-import { eventSourcesFor } from "../events/sources.js";
+import { configuredEventSources } from "../events/sources.js";
 import { type EventGap, type EventSource, type StoredEvent, readThrough } from "../events/store.js";
 import { listEventsQuery, parseQuery } from "../schemas.js";
 
@@ -62,7 +62,9 @@ function describeGap(gap: EventGap) {
 export function registerEventRoutes(app: FastifyInstance, ctx: RouteContext): void {
   const { config, state } = ctx;
   const store = state.events;
-  const configured = eventSourcesFor(config.deployments);
+  // Con un despliegue de esquema 2 no hay fuentes: `throughLedger` queda en
+  // null y no se sirve ningún evento, igual que con el índice vacío.
+  const configured = configuredEventSources(config);
 
   const describeSource = (source: EventSource) => ({
     kind: source.kind,

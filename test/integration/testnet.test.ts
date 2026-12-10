@@ -1,11 +1,12 @@
 /**
  * Integración REAL contra Stellar testnet. Solo corre con RELAYER_IT=1 y una
- * configuración válida en el entorno (RELAYER_ADMIN_SECRET = la clave con la
- * que firma el relayer, un firmante vigente de la cuenta admin; la cuenta
- * sigue siendo `deployments.admin`; NETWORK=testnet). Sin API key: desde la
- * 0.3.0 los POST no llevan credenciales.
+ * configuración válida en el entorno (RELAYER_SIGNER_SECRET = la clave con la
+ * que firma el relayer, un firmante vigente de la cuenta firmante, que con el
+ * despliegue v1 es `deployments.admin`; RELAYER_ADMIN_SECRET, su nombre hasta
+ * la 0.4.0, también vale; NETWORK=testnet). Sin API key: desde la 0.3.0 los
+ * POST no llevan credenciales.
  *
- *   RELAYER_IT=1 RELAYER_ADMIN_SECRET=$(stellar keys show raiz-admin-signer) \
+ *   RELAYER_IT=1 RELAYER_SIGNER_SECRET=$(stellar keys show raiz-admin-signer) \
  *   npx vitest run test/integration
  *
  * Mueve USDC de verdad (de testnet) desde la cuenta admin: 1 faucet de 20 USDC
@@ -92,7 +93,7 @@ describeIt("relayer contra testnet (RELAYER_IT=1)", () => {
     const raw = JSON.stringify({ territoryId, expiresAt: Math.floor(Date.now() / 1000) + 3_600, codeHashes: [hashInviteCode(code).toString("hex")] });
     const signed = signOperatorRequest(operatorKp, {
       keyId: OPERATOR_KEY_ID,
-      audience: operatorAudience(config.network, config.adminPublicKey),
+      audience: operatorAudience(config.network, config.signerAccount),
       method: "POST",
       path,
       body: Buffer.from(raw, "utf8"),
@@ -110,7 +111,7 @@ describeIt("relayer contra testnet (RELAYER_IT=1)", () => {
   beforeAll(async () => {
     const loaded = loadConfig(process.env);
     config = loaded.config;
-    evidence.admin = config.adminPublicKey;
+    evidence.admin = config.signerAccount;
     evidence.signer = config.signerPublicKey;
     const logger = createLogger(process.env.LOG_LEVEL ?? "warn");
     const service = createStellarService({ config, signerKeypair: loaded.signerKeypair, logger });
@@ -145,7 +146,7 @@ describeIt("relayer contra testnet (RELAYER_IT=1)", () => {
     const body = res.json();
     expect(body.ok).toBe(true);
     expect(body.network).toBe("testnet");
-    expect(body.admin).toBe(config.adminPublicKey);
+    expect(body.admin).toBe(config.adminAccount);
     expect(body.signer).toBe(config.signerPublicKey);
     expect(body.signerAuthorized).toBe(true);
     expect(body.contracts.pool).toBe(config.contracts.pool);
@@ -173,7 +174,7 @@ describeIt("relayer contra testnet (RELAYER_IT=1)", () => {
   it("con trustline: faucet a G… → 200 (payment clásico) y el balance sube 20 USDC", async () => {
     // Trustline firmada por el propio residente (como hace la app antes del faucet).
     const source = await horizon.loadAccount(residentKp.publicKey());
-    const usdc = new Asset("USDC", config.usdcIssuer);
+    const usdc = new Asset("USDC", config.asset.issuer);
     const tx = new TransactionBuilder(source, { fee: "1000", networkPassphrase: config.networkPassphrase })
       .addOperation(Operation.changeTrust({ asset: usdc }))
       .setTimeout(60)
@@ -191,7 +192,7 @@ describeIt("relayer contra testnet (RELAYER_IT=1)", () => {
     record("faucet_G_payment", body);
 
     const after = await horizon.loadAccount(residentKp.publicKey());
-    const line = after.balances.find((b) => "asset_code" in b && b.asset_code === "USDC" && b.asset_issuer === config.usdcIssuer);
+    const line = after.balances.find((b) => "asset_code" in b && b.asset_code === "USDC" && b.asset_issuer === config.asset.issuer);
     expect(line?.balance).toBe("20.0000000");
   }, 180_000);
 

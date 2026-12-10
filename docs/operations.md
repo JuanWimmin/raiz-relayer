@@ -13,8 +13,8 @@ Qué mirar a diario, sin entrar en la máquina (`GET /v1/health`):
 |---|---|---|
 | `ok` | `true`, con `200` | `503` con `ok: false`: el RPC o Horizon de testnet no responden. El motivo va en `error.details.reason` |
 | `protocolVerified` | `true` | `false`: testnet estrenó un protocolo que esta versión no ha comprobado. Toca correr [la sonda](../README.md#tests) |
-| `signerAuthorized` | `true` | `false`: la clave del relayer ya no puede firmar por la cuenta. [Rotación de la clave del admin](#runbook-rotación-de-la-clave-del-admin) |
-| `faucet.enabled` | `true` | `false`: la cuenta admin se quedó sin USDC. [Re-fondear el faucet](#runbook-re-fondear-el-faucet) |
+| `signerAuthorized` | `true` | `false`: la clave del relayer ya no puede firmar por la cuenta firmante (`signerAccount`: el admin en v1, el operador en v2). [Rotación de la clave del admin](#runbook-rotación-de-la-clave-del-admin) en v1; [rotar la cuenta del operador](#runbook-rotar-la-cuenta-del-operador-v2) en v2 |
+| `faucet.enabled` | `true` | `false`: la cuenta firmante se quedó sin el activo del faucet (`faucet.signerAssetStroops`). [Re-fondear el faucet](#runbook-re-fondear-el-faucet) |
 | `jobs.needsReview` | `0` | [Una tarea en revisión](#runbook-una-tarea-en-revisión) |
 | `events.gaps` | no crece | [Huecos](#huecos) |
 | `audit.count` y `audit.head` | — | Guárdalos fuera de vez en cuando: son el [punto de control](#auditoría) |
@@ -33,7 +33,7 @@ después de que lo maten, a la única pregunta que importa: ¿esta operación se
   o el error, y hasta cuándo responde por su key.
 - **`job_attempts`**: una fila por sobre firmado, con su hash, el sobre, su número de secuencia, su
   `maxTime` y lo que pasó con él. **En toda la base solo puede haber un sobre sin resultado** (lo
-  impide un índice único): la cuenta admin tiene un solo número de secuencia, y firmar otro sobre
+  impide un índice único): la cuenta firmante tiene un solo número de secuencia, y firmar otro sobre
   sin saber qué pasó con el anterior es justo el doble gasto que esto evita.
 
 | Estado de la tarea | Significa | Su `idempotency-key` |
@@ -129,7 +129,7 @@ anterior dejó tareas abiertas`, con cuántas abortó (`aborted`), el hash del s
   contesta `txSorobanInvalid`.
 - **Un nodo rezagado también puede contestar un rechazo falso.** Si la segunda entrega del mismo
   POST va a un nodo que aún no ha aplicado los últimos ledgers (un failover del proveedor de RPC), y
-  en esos ledgers cambió el saldo o los firmantes de la cuenta admin, ese nodo valida con el estado
+  en esos ledgers cambió el saldo o los firmantes de la cuenta firmante, ese nodo valida con el estado
   anterior y puede contestar `txInsufficientBalance` o `txBadAuth` a un sobre que otro nodo ya
   aceptó. La red da esas respuestas después de mirar la secuencia, así que el relayer se las cree,
   y un reintento con la misma llave firmaría otro sobre.
@@ -147,11 +147,18 @@ anterior dejó tareas abiertas`, con cuántas abortó (`aborted`), el hash del s
   así que la petición espera a que su sobre caduque: unos 36 s con `TX_TIMEOUT_SECONDS` en 30 (ese
   tiempo, más un ledger y una consulta). La cola del relayer atiende las peticiones de una en una,
   y mientras dure la congestión cada una tarda eso: con `QUEUE_CAP` en 20, la última en entrar
-  espera más de diez minutos. Bajar `TX_TIMEOUT_SECONDS` acorta la espera, pero no conviene por
-  debajo de unos 15 s: por el margen de dos ledgers del punto anterior, con 10 s —el mínimo que
-  admite el relayer— no queda tiempo para que el sobre llegue al nodo.
+  espera más de diez minutos. Bajar `TX_TIMEOUT_SECONDS` acorta la espera, hasta 20 s, el mínimo
+  que admite el relayer. El margen de dos ledgers del punto anterior corre desde que se construye
+  el sobre, que es antes de simularlo, hasta que llega al nodo: con 10 s el sobre llegaría caducado
+  en cuanto tardara un segundo, y con 20 s le quedan unos 10 s. Con el mínimo, una simulación lenta
+  basta para un `txTooLate`: una sola que agote `RPC_REQUEST_TIMEOUT_MS` (15 s por defecto) se come
+  ese margen, aunque los relojes estén en hora. Es seguro por
+  [TM-DUR-05](threat-model.md#durabilidad): ese `txTooLate` no se toma por rechazo y no sale otro
+  sobre mientras el primero pueda aplicarse; pero la petición espera a que su sobre caduque y acaba
+  sin aplicarse.
 - **La base no recuerda de qué red ni de qué cuenta es.** No reutilices un archivo de base en un
-  despliegue con otra cuenta admin u otra red.
+  despliegue con otra cuenta firmante u otra red. Pasar de un despliegue v1 a uno v2 es cambiar de
+  cuenta firmante.
 - **Protege de la muerte del proceso, no de perder el disco.** Lo confirmado sobrevive a un
   `SIGKILL` (hay un test que mata el proceso de verdad); si se pierde el volumen, se pierde el
   diario, y con él la memoria de qué se firmó.
@@ -191,7 +198,7 @@ curl -s https://<relayer>/v1/health | jq .invites
 # 4. Decirle al CLI con quién habla y quién firma.
 export RAIZ_RELAYER_URL=https://<relayer>
 export RAIZ_OPERATOR_KEY_ID=op-2026-12
-export RAIZ_OPERATOR_AUDIENCE=testnet:GBLS7PL5…        # red y cuenta admin del despliegue
+export RAIZ_OPERATOR_AUDIENCE=testnet:GBLS7PL5…        # red y cuenta firmante del despliegue (en v2, el operador)
 export RAIZ_OPERATOR_SECRET_FILE=~/raiz-operador.secret
 ```
 
@@ -210,8 +217,9 @@ arranca y dice que `OPERATOR_KEYS` no es JSON válido).
   lista de procesos. El CLI no la muestra nunca, tampoco en los errores. `keygen` no sobrescribe un
   archivo que ya existe. Guarda una copia de respaldo fuera de esa máquina: si se pierde, no se
   recupera (se crea otra llave y se retira esta).
-- **La audiencia la escribes tú.** Es `<red>:<cuenta admin>` del despliegue que esperas
-  (`deployments.admin`), y `/v1/health` sirve para compararla, no para copiarla a ciegas de una URL
+- **La audiencia la escribes tú.** Es `<red>:<cuenta firmante>` del despliegue que esperas (el
+  `admin` de un archivo de despliegue v1, el `operator` de uno v2; en `/v1/health`,
+  `signerAccount`), y `/v1/health` sirve para compararla, no para copiarla a ciegas de una URL
   que no conoces: el CLI firma para la audiencia que le digas, y un relayer con otra audiencia
   rechaza la petición.
 - **Solo HTTPS**, salvo contra esta misma máquina (`http://localhost…`). El CLI no sigue
@@ -353,6 +361,12 @@ ocurren y los sirve en [`GET /v1/events`](api.md#get-v1events-público-sin-red).
   segundo ve que el cursor ya no es el que usó, descarta su página y vuelve a leer.
 - **Sin adivinar.** Un evento se guarda solo si tiene exactamente la forma que su contrato y su
   versión dicen. El que no la tiene no se guarda a medias: su ledger queda anotado como hueco.
+- **Con un despliegue v2, sin fuentes.** Las fuentes de arriba son las de los contratos v1. Con un
+  archivo de despliegue de esquema 2 el índice arranca sin ninguna y lo dice una vez en el log
+  (`índice de eventos sin fuentes: …`, nivel `warn`): los decodificadores de v1 no se aplican a los
+  contratos v2, y los eventos de v2 todavía no se leen. `GET /v1/events` responde como un índice
+  vacío (`events: []`, `throughLedger: null`, `complete: false`); si la base trae fuentes de un
+  despliegue v1 anterior, salen como inactivas, con sus huecos, y sus eventos no se sirven.
 
 ### Qué guarda
 
@@ -457,6 +471,10 @@ indexador contra la red sin tocar la base. Si el RPC cambió de formato, toca ac
 
 ## Runbook: rotación de la clave del admin
 
+Es el runbook de un despliegue v1, donde la cuenta firmante es la del admin. En v2 la clave del
+admin no está en el relayer: lo que se rota del lado del relayer es la cuenta del operador
+([rotar la cuenta del operador](#runbook-rotar-la-cuenta-del-operador-v2)).
+
 **Cuándo:** la clave con la que se firma por el admin se ha expuesto (o se sospecha), o toca
 cambiarla. **Qué cambia:** solo *quién firma*. La **cuenta admin no cambia** (`deployments.admin`,
 `GBLS7PL5…`): los contratos guardan esa `G…` como admin, así que no se tocan contratos,
@@ -527,6 +545,9 @@ Notas:
   ella en marcha. Deja el secret preparado sin reiniciar (`… | fly secrets import --stage -a raiz-relayer`)
   y despliega la 0.2.0 (`fly deploy --ha=false`), que arranca ya con la clave nueva: así se hizo el
   2026-10-04. Con una 0.2.0 o posterior ya en marcha basta el cambio de secret de arriba.
+- **(c) con la 0.5.0 o posterior:** la variable se llama `RELAYER_SIGNER_SECRET`, y
+  `RELAYER_ADMIN_SECRET` sigue valiendo como su nombre anterior. Cambia la que tenga la app: si
+  quedan las dos con valores distintos, el relayer no arranca.
 - **Si (c) falla** (`signerAuthorized` no es `true`, o la máquina no arranca: `fly logs` trae una
   línea `fatal` con la cuenta, el firmante y el motivo), vuelve a poner el secret anterior: hasta
   (d) la clave vieja sigue siendo válida y no se ha perdido nada.
@@ -540,6 +561,49 @@ Notas:
   `--source-account "$ADMIN" --sign-with-key raiz-admin-signer`.
 - El secret viejo se da por quemado: bórralo de donde estuviera (`fly secrets`, `.env`, gestores) y
   no lo reutilices.
+
+## Runbook: rotar la cuenta del operador (v2)
+
+**Cuándo:** con un despliegue v2, la clave de la cuenta del operador se ha expuesto (o se sospecha),
+o toca cambiar de cuenta. El relayer firma por la cuenta del operador; la del admin vive en frío y
+es la única que puede nombrar otro operador.
+
+Si basta con cambiar la **clave** y la cuenta sigue siendo la misma `G…`, no hace falta tocar los
+contratos: es la [rotación de la clave del admin](#runbook-rotación-de-la-clave-del-admin) con la
+cuenta del operador en lugar de la del admin, y `signerAuthorized` sigue cada paso.
+
+Cambiar de **cuenta** son tres transacciones del admin: `set_operator` en el Pool, en Governance y
+en Rewards (7.2.3 del plan del SOW 2); Treasury y el adaptador de rendimiento no guardan operador
+(4.4).
+
+1. **Preparar la cuenta nueva.** Con XLM para las comisiones y, porque el faucet paga desde la
+   cuenta firmante, con la trustline del activo del faucet y saldo de él.
+2. **Las tres transacciones del admin**, firmadas con su clave, fuera del relayer:
+   `set_operator(<cuenta nueva>)` en el Pool, en Governance y en Rewards.
+3. **Cambiar el relayer, las dos cosas a la vez, y reiniciarlo:** `operator` en el archivo de
+   despliegue (`DEPLOYMENTS_FILE`), que es de donde el relayer saca la cuenta por la que firma, y
+   `RELAYER_SIGNER_SECRET`, con la clave de la cuenta nueva. Con solo una de las dos cambiada la
+   clave no puede firmar por la cuenta y el relayer no arranca (línea `fatal` con la cuenta, el
+   firmante y el motivo); si Horizon no contestara al arrancar, arrancaría sin verificar y la
+   primera lectura de `/v1/health` lo diría con `signerAuthorized: false`.
+4. **Comprobar** en `/v1/health`: `signerAccount` es la cuenta nueva, `signer` es su clave y
+   `signerAuthorized` es `true`. El `admin` no cambia.
+
+**En medio**, desde la primera `set_operator` hasta el reinicio, el relayer no puede firmar como
+operador: sigue firmando por la cuenta vieja, y un contrato que ya tiene la nueva rechaza lo que
+pide el operador. `/v1/health` **no** lo muestra: `signerAuthorized` sigue en `true`, porque mide si
+la clave puede firmar por la cuenta en el ledger, no si los contratos la reconocen como operador.
+Lo dicen los POST que fallan. El relayer no lee el operador que guardan los contratos (lo saca de
+`DEPLOYMENTS_FILE`); mientras no lo haga, el tramo intermedio se comprueba con `config()` de cada
+contrato por la CLI, simulando y sin enviar: entre otros campos, devuelve su `operator`.
+
+```bash
+# Para el Pool, Governance y Rewards. --send=no solo simula: no firma ni envía nada.
+stellar contract invoke --id <contrato> --source-account <una cuenta G…> --network testnet --send=no -- config
+```
+
+Si no quieres que firme nada en ese rato, páralo antes de la primera transacción y arráncalo con la
+configuración nueva después de la tercera.
 
 ## Runbook: restaurar y extender el TTL de la demo
 
@@ -577,8 +641,12 @@ contratos (72,5 KB): mantenerlo vivo cuesta del orden de 1,5 XLM al día.
 
 ## Runbook: re-fondear el faucet
 
+El faucet paga desde la cuenta firmante: el admin en v1, que es lo que describe este runbook; en
+v2, la cuenta del operador (`signerAccount` en `/v1/health`), con el activo de `asset`. El
+procedimiento de v2 es el mismo con esa cuenta y ese activo.
+
 **Síntoma:** `POST /v1/faucet` responde `503 FAUCET_EMPTY`, o `GET /v1/health` muestra
-`faucet.enabled = false` / `adminUsdcStroops` bajo. El admin (`GBLS7PL5Y65DHQIPMJO6HVQLX4FXEEHQDWHGSBUTGT4V6ZV2IOACYC2P`)
+`faucet.enabled = false` / `signerAssetStroops` bajo (`adminUsdcStroops` hasta la 0.4.0). El admin (`GBLS7PL5Y65DHQIPMJO6HVQLX4FXEEHQDWHGSBUTGT4V6ZV2IOACYC2P`)
 se ha quedado sin USDC de Blend (issuer `GATALTGTWIOT6BUDBCZM3Q4OQ4BO2COLOAZ7IYSKPLC2PMSOPPGF5V56`,
 SAC `CAQCFVLOBK5GIULPNZRGATJJMIZL5BSP7X5YJVMGCPTUEPFM4AVSRCJU`). El admin **no puede acuñarlo**: hay
 que pedirlo al faucet público de Blend (~1 000 USDC por cuenta), que devuelve un XDR ya construido
@@ -616,7 +684,7 @@ Verificación:
 ```bash
 curl -s "https://horizon-testnet.stellar.org/accounts/$ADMIN" \
   | jq '.balances[] | select(.asset_code=="USDC" and .asset_issuer=="GATALTGTWIOT6BUDBCZM3Q4OQ4BO2COLOAZ7IYSKPLC2PMSOPPGF5V56") | .balance'
-curl -s https://raiz-relayer.fly.dev/v1/health | jq .faucet     # enabled=true, adminUsdcStroops actualizado (cache 10 s)
+curl -s https://raiz-relayer.fly.dev/v1/health | jq .faucet     # enabled=true, adminUsdcStroops (signerAssetStroops desde la 0.5.0) actualizado (cache 10 s)
 ```
 
 Si el admin también anda corto de XLM (fees), `curl -s "https://friendbot.stellar.org/?addr=$ADMIN"`
@@ -630,7 +698,7 @@ Si el admin también anda corto de XLM (fees), `curl -s "https://friendbot.stell
 
 **Qué significa.** El relayer firmó y envió un sobre y dejó de poder preguntar por él (estuvo
 caído, o el RPC no respondía). Cuando volvió, ni el RPC ni Horizon conservaban ese hash, y la
-secuencia de la cuenta admin ya había avanzado. Pudo aplicarse o no. El relayer **no adivina**: esa
+secuencia de la cuenta firmante ya había avanzado. Pudo aplicarse o no. El relayer **no adivina**: esa
 operación no se repite sola y su key sigue ocupada. El resto del servicio funciona con normalidad.
 
 ```bash
@@ -642,7 +710,7 @@ node dist/cli.js jobs list --state needs_review
 # 2. Comprobar el hash en un explorador que conserve más historia que el RPC.
 #    · Aparece y fue exitosa        → se aplicó. Anota su ledger.
 #    · Aparece como fallida         → no tuvo efecto (solo pagó la comisión).
-#    · No aparece                   → mira el historial de la cuenta admin: si la transacción con
+#    · No aparece                   → mira el historial de la cuenta firmante: si la transacción con
 #                                     ese número de secuencia es otra, o el historial se lo salta,
 #                                     el sobre no se aplicó y ya no puede hacerlo.
 

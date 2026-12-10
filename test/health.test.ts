@@ -1,0 +1,130 @@
+/**
+ * La forma completa de `GET /v1/health` con cada esquema del archivo de
+ * despliegue. Los nombres de los campos van escritos a mano, no salen del
+ * tipo: si un cambio quita, renombra o añade un campo, uno de estos dos tests
+ * lo dice. Los valores salen del archivo de despliegue del test, no de la
+ * configuración ya leída, salvo los que solo existen en ella (la versión).
+ */
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { makeApp, testConfig, testEnv, testSigner } from "./helpers/app.js";
+import { deploymentV2, writeDeployments } from "./helpers/deployments.js";
+
+/** Los cupos por defecto: no dependen del esquema. */
+const LIMITS = {
+  faucetPerAddressMinutes: 10,
+  faucetDaily: 50,
+  registerDaily: 20,
+  mintDaily: 20,
+  vaultDaily: 20,
+  faucetPerIpDaily: 10,
+  registerPerIpDaily: 10,
+  vaultPerIpDaily: 20,
+  redeemFailuresPerIpPerHour: 10,
+};
+
+describe("GET /v1/health, con cada esquema del archivo de despliegue", () => {
+  it("esquema 1 (v1): lo de la 0.4.0, igual, y además el esquema, la cuenta firmante (el admin), el activo y blendPool", async () => {
+    const file = JSON.parse(readFileSync(testEnv().DEPLOYMENTS_FILE ?? "", "utf8")) as Record<string, string>;
+    const admin = file["admin"] ?? "";
+    const app = await makeApp();
+
+    const res = await app.inject({ method: "GET", url: "/v1/health" });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({
+      ok: true,
+      network: "testnet",
+      deploymentsSchema: 1,
+      protocolVersion: 28,
+      protocolVerified: true,
+      admin,
+      signerAccount: admin,
+      signer: testSigner.publicKey(),
+      signerAuthorized: true,
+      contracts: {
+        pool: file["pool"],
+        governance: file["governance"],
+        treasury: file["treasury"],
+        rewards: file["rewards"],
+        yield_adapter: file["yield_adapter"],
+        usdc_sac: file["usdc_sac"],
+      },
+      asset: { contract: file["usdc_sac"], code: "USDC", issuer: file["usdc_issuer"] },
+      blendPool: file["blend_pool"],
+      faucet: {
+        enabled: true,
+        amountStroops: "200000000",
+        signerAssetStroops: "3412750000",
+        adminUsdcStroops: "3412750000",
+        remainingToday: 50,
+      },
+      limits: LIMITS,
+      vaultEndpoints: true,
+      queue: { pending: 0 },
+      jobs: { inFlight: 0, needsReview: 0 },
+      invites: { enabled: false, audience: `testnet:${admin}`, rejected: { malformed: 0, unknown: 0 } },
+      audit: { count: 0, head: null },
+      events: { enabled: true, throughLedger: null, gaps: 0 },
+      version: testConfig().version,
+      uptimeSeconds: expect.any(Number),
+    });
+  });
+
+  it("esquema 1 sin blend_pool, que en v1 es opcional: blendPool sale como null, no desaparece", async () => {
+    const { blend_pool: _blend, ...file } = JSON.parse(readFileSync(testEnv().DEPLOYMENTS_FILE ?? "", "utf8")) as Record<string, string>;
+    const app = await makeApp({ env: { DEPLOYMENTS_FILE: writeDeployments(file) } });
+
+    const res = await app.inject({ method: "GET", url: "/v1/health" });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toHaveProperty("blendPool", null);
+  });
+
+  it("esquema 2 (v2): firma por el operador, el admin solo se informa, cinco contratos, el activo, blendPool y el tag; sin el nombre viejo del saldo", async () => {
+    const v2 = deploymentV2();
+    const env = { DEPLOYMENTS_FILE: writeDeployments(v2.json), RELAYER_SIGNER_SECRET: v2.operator.secret() };
+    const app = await makeApp({ env });
+
+    const res = await app.inject({ method: "GET", url: "/v1/health" });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({
+      ok: true,
+      network: "testnet",
+      deploymentsSchema: 2,
+      release: "v0.5.0-alpha.1",
+      protocolVersion: 28,
+      protocolVerified: true,
+      admin: v2.json.admin,
+      signerAccount: v2.json.operator,
+      signer: v2.operator.publicKey(),
+      signerAuthorized: true,
+      contracts: {
+        pool: v2.json.contracts.pool.id,
+        governance: v2.json.contracts.governance.id,
+        treasury: v2.json.contracts.treasury.id,
+        rewards: v2.json.contracts.rewards.id,
+        yield_adapter: v2.json.contracts.yield_adapter.id,
+      },
+      asset: { contract: v2.json.asset.contract, code: "USDC", issuer: v2.json.asset.issuer },
+      blendPool: v2.json.blendPool,
+      faucet: {
+        enabled: true,
+        amountStroops: "200000000",
+        signerAssetStroops: "3412750000",
+        remainingToday: 50,
+      },
+      limits: LIMITS,
+      vaultEndpoints: true,
+      queue: { pending: 0 },
+      jobs: { inFlight: 0, needsReview: 0 },
+      invites: { enabled: false, audience: `testnet:${v2.json.operator}`, rejected: { malformed: 0, unknown: 0 } },
+      audit: { count: 0, head: null },
+      // Sin fuentes (los eventos de v2 no se leen todavía): nada leído, ningún hueco.
+      events: { enabled: true, throughLedger: null, gaps: 0 },
+      version: testConfig(env).version,
+      uptimeSeconds: expect.any(Number),
+    });
+  });
+});

@@ -55,7 +55,7 @@ Hasta la v0.1 de la app, los flujos que exigen `admin.require_auth()` en los con
 
 Con el relayer:
 
-- la clave que firma por el admin vive **solo** en la variable de entorno `RELAYER_ADMIN_SECRET` del servidor;
+- la clave que firma vive **solo** en la variable de entorno `RELAYER_SIGNER_SECRET` del servidor (hasta la 0.4.0, `RELAYER_ADMIN_SECRET`, que sigue valiendo);
 - la app llama a un endpoint JSON, sin ninguna credencial, y recibe el `txHash`;
 - el APK release se verifica sin secretos (`grep -rE "S[A-Z0-9]{55}"` = 0).
 
@@ -101,7 +101,7 @@ Cuerpos, respuestas, códigos de error, idempotencia y cupos: [`docs/api.md`](do
 El despliegue de referencia es Docker Compose en una sola máquina, con la base en un volumen:
 
 ```bash
-cp .env.example .env    # y dentro: RELAYER_ADMIN_SECRET, OPERATOR_KEYS y RELAYER_IMAGE
+cp .env.example .env    # y dentro: RELAYER_SIGNER_SECRET, OPERATOR_KEYS y RELAYER_IMAGE
 docker compose up -d
 curl -s http://127.0.0.1:8080/v1/health | jq .
 ```
@@ -123,7 +123,7 @@ git clone https://github.com/JuanWimmin/raiz-relayer && cd raiz-relayer
 npm ci
 cp .env.example .env       # `npm run dev` lo lee; lo que ya esté en el entorno manda
 # El secret, desde la CLI (no lo pegues a mano en .env):
-export RELAYER_ADMIN_SECRET=$(stellar keys show raiz-admin-signer)
+export RELAYER_SIGNER_SECRET=$(stellar keys show raiz-admin-signer)
 npm run cli -- migrate     # crea ./data/relayer.db; sin esto el servidor no arranca
 npm run dev                # tsx watch, con las variables de .env
 curl -s http://localhost:8080/v1/health | jq .      # signerAuthorized: true
@@ -195,7 +195,7 @@ archivo versionado contiene exactamente lo que produce la receta.
 Integración real contra testnet (firma transacciones de verdad y consume cupos):
 
 ```bash
-export RELAYER_ADMIN_SECRET=$(stellar keys show raiz-admin-signer)
+export RELAYER_SIGNER_SECRET=$(stellar keys show raiz-admin-signer)
 RELAYER_IT=1 npm run test:it
 ```
 

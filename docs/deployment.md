@@ -24,13 +24,16 @@ Lo que se prueba y lo que no:
 - **Disco local** para el volumen: la base no funciona sobre NFS ni sobre carpetas compartidas.
 - Salida HTTPS hacia el RPC y el Horizon de testnet (`RPC_URL`, `HORIZON_URL`).
 - El reloj en hora: la firma del operador solo vale con menos de 120 segundos de desfase.
-- La clave con la que firma el relayer (`RELAYER_ADMIN_SECRET`): la maestra de la cuenta admin o un
-  firmante autorizado de ella.
+- El [archivo de despliegue](#el-archivo-de-despliegue-deployments_file) (`DEPLOYMENTS_FILE`): el de
+  v1, que va en la imagen, o uno de esquema 2.
+- La clave con la que firma el relayer (`RELAYER_SIGNER_SECRET`): la de la cuenta firmante —el admin
+  con un despliegue v1, el operador con uno v2— o la de un firmante autorizado de ella. Con un
+  despliegue v2, **nunca** la del admin.
 - La entrada pública de la llave del operador (`OPERATOR_KEYS`), si se van a emitir invitaciones:
   [puesta en marcha](operations.md#puesta-en-marcha-una-vez).
 
 **Una sola instancia por cuenta firmante. Dos instancias con volúmenes distintos no se ven entre sí.**
-Hay una cuenta admin y, por tanto, un solo número de secuencia en la red: dos relayers con la misma
+Hay una cuenta firmante y, por tanto, un solo número de secuencia en la red: dos relayers con la misma
 cuenta se pisan la secuencia y cada uno lleva sus cupos, su diario y sus invitaciones.
 
 ## Docker Compose: el despliegue de referencia
@@ -38,7 +41,7 @@ cuenta se pisan la secuencia y cada uno lleva sus cupos, su diario y sus invitac
 [`compose.yaml`](../compose.yaml) levanta el relayer en una sola máquina, con la base en un volumen:
 
 ```bash
-cp .env.example .env    # y dentro: RELAYER_ADMIN_SECRET, OPERATOR_KEYS y RELAYER_IMAGE
+cp .env.example .env    # y dentro: RELAYER_SIGNER_SECRET, OPERATOR_KEYS y RELAYER_IMAGE
 docker compose up -d
 curl -s http://127.0.0.1:8080/v1/health | jq .
 ```
@@ -124,7 +127,8 @@ las invitaciones que estaban sin canjear —dejan de existir para el relayer— 
 
 | Secreto | Dónde vive | Quién puede verlo |
 |---|---|---|
-| `RELAYER_ADMIN_SECRET` | El archivo `.env` de la máquina, y de ahí el entorno del contenedor `relayer` | Quien tenga acceso a esa máquina o a su Docker (`docker inspect` lo muestra) |
+| `RELAYER_SIGNER_SECRET` (o `RELAYER_ADMIN_SECRET`, su nombre hasta la 0.4.0) | El archivo `.env` de la máquina, y de ahí el entorno del contenedor `relayer` | Quien tenga acceso a esa máquina o a su Docker (`docker inspect` lo muestra) |
+| La clave del admin, con un despliegue v2 | En frío, fuera de esta máquina. El relayer no la tiene y no arranca con ella | Quien la custodia. Firma las transacciones del admin, como las de [rotar la cuenta del operador](operations.md#runbook-rotar-la-cuenta-del-operador-v2) |
 | La clave secreta del operador | Un archivo en la máquina **del operador**, el que escribe `invites keygen --out` | Solo el operador. El relayer no la tiene y no la necesita |
 
 No hay más. `OPERATOR_KEYS` lleva claves públicas y no es un secreto; tampoco lo son
@@ -136,8 +140,9 @@ No hay más. `OPERATOR_KEYS` lleva claves públicas y no es un secreto; tampoco 
 - **La base no está cifrada.** No guarda secretos: guarda hashes de códigos, seudónimos de IP y
   las sales de dos días con las que se calculan, y direcciones de Stellar, que son públicas. Los
   respaldos llevan lo mismo. El detalle está en el [inventario de datos](data-inventory.md).
-- En GitHub, `RELAYER_ADMIN_SECRET` existe solo en el entorno protegido `testnet`, y solo lo
-  recibe el workflow `testnet-e2e`.
+- En GitHub el secreto se sigue llamando `RELAYER_ADMIN_SECRET`: existe solo en el entorno
+  protegido `testnet`, y solo lo recibe el workflow `testnet-e2e`, que lo escribe en el `.env` con
+  ese nombre. El relayer lo acepta así y lo avisa al arrancar.
 - Si la clave del firmante se filtra, o toca cambiarla:
   [rotación de la clave del admin](operations.md#runbook-rotación-de-la-clave-del-admin). Si es la del
   operador: [si la llave del operador se compromete](operations.md#si-la-llave-del-operador-se-compromete).
@@ -149,7 +154,21 @@ Copia `.env.example` a `.env`. Obligatorias:
 | Variable | Significado |
 |---|---|
 | `NETWORK` | Debe ser exactamente `testnet`. Cualquier otro valor → el proceso no arranca. |
-| `RELAYER_ADMIN_SECRET` | Clave `S…` con la que firma el relayer: la maestra de la cuenta admin o un firmante autorizado de ella. La **cuenta** es siempre `deployments.admin` (`GBLS7PL5…`) y no depende de esta variable. Si la clave no puede firmar por esa cuenta, el proceso no arranca ([verificación on-chain](#verificación-del-firmante-al-arrancar)). Nunca al repo ni a logs. |
+| `RELAYER_SIGNER_SECRET` | Clave `S…` con la que firma el relayer: la de la cuenta firmante o la de un firmante autorizado de ella. La **cuenta** sale del [archivo de despliegue](#el-archivo-de-despliegue-deployments_file) y no depende de esta variable: `admin` con el esquema 1 (en testnet, `GBLS7PL5…`), `operator` con el 2. Con el esquema 2 **nunca** es la clave del admin: si deriva a `admin`, el proceso no arranca. Si la clave no puede firmar por la cuenta firmante, el proceso no arranca ([verificación on-chain](#verificación-del-firmante-al-arrancar)). Nunca al repo ni a logs. |
+
+`RELAYER_ADMIN_SECRET`, el nombre que tenía hasta la 0.4.0, **sigue valiendo**, para que una
+configuración de la 0.4.0 arranque igual. Si es la única que está, el relayer la usa y el arranque
+escribe un único `warn`, sin el valor:
+
+```
+RELAYER_ADMIN_SECRET es el nombre que tenía la clave hasta la 0.4.0: se usa como RELAYER_SIGNER_SECRET. Renombra la variable; si están las dos con valores distintos, el relayer no arranca
+```
+
+Con las dos definidas y el mismo valor arranca sin aviso; con valores distintos, no arranca. Una
+variable vacía cuenta como definida y no es una clave: con `RELAYER_SIGNER_SECRET=` sin valor en
+`.env`, como viene en `.env.example`, el relayer no arranca aunque la clave venga en
+`RELAYER_ADMIN_SECRET` (el mensaje dice que `RELAYER_SIGNER_SECRET` no es una seed). Pon ahí la
+clave o borra la línea.
 
 `RELAYER_APP_KEY` **ya no existe** (0.3.0). Si sigue definida —el secret de un despliegue anterior—
 se ignora, sin validarla, y el arranque escribe un único `warn`:
@@ -182,14 +201,14 @@ Opcionales (default entre paréntesis):
 | `VAULT_PER_IP_DAILY` | `20` | Cupo diario por IP conjunto de `vault/*` (deposit + redeem) |
 | `VAULT_ENDPOINTS_ENABLED` | `true` | `false` → `/v1/vault/*` responde 404 |
 | `LOG_LEVEL` | `info` | pino (`fatal…trace`, `silent`) |
-| `DEPLOYMENTS_FILE` | `config/deployments.testnet.json` | Copia literal del `deployments.json` del monorepo |
+| `DEPLOYMENTS_FILE` | `config/deployments.testnet.json` | El [archivo de despliegue](#el-archivo-de-despliegue-deployments_file): el de v1 (el de la imagen, copia literal del `deployments.json` del monorepo) o uno de esquema 2 |
 | `QUEUE_CAP` | `20` | Jobs en espera antes de `503 QUEUE_FULL` |
 | `JOB_DEADLINE_MS` | `70000` | Deadline del pipeline por job (simulate → poll) |
 | `RPC_REQUEST_TIMEOUT_MS` | `15000` | Timeout de **cada** request HTTP al RPC/Horizon (un upstream colgado no bloquea la cola) |
 | `JOB_TIMEOUT_MS` | `90000` | Timeout duro del job. Regla validada al arrancar: `JOB_TIMEOUT_MS >= JOB_DEADLINE_MS + RPC_REQUEST_TIMEOUT_MS + 5000` (el deadline puede vencer en mitad de una request al RPC que aún tarda hasta `RPC_REQUEST_TIMEOUT_MS`) |
 | `SUBMIT_ATTEMPTS` | `5` | Reintentos de `sendTransaction` ante `TRY_AGAIN_LATER` / red |
 | `SUBMIT_BACKOFF_MS` | `3000` | Espera entre reintentos |
-| `TX_TIMEOUT_SECONDS` | `30` | `maxTime` de la transacción. Es también lo máximo que un sobre puede quedar «en vuelo»: pasado ese tiempo la red ya no lo aplica |
+| `TX_TIMEOUT_SECONDS` | `30` | `maxTime` de la transacción. Es también lo máximo que un sobre puede quedar «en vuelo»: pasado ese tiempo la red ya no lo aplica. Mínimo, 20: stellar-core no admite en su cola un sobre cuyo `maxTime` quede a menos de unos dos ledgers de su hora (10 s con ledgers de 5 s). El `maxTime` se fija al construir el sobre, antes de simularlo, así que ese margen corre desde que se construye hasta que llega al nodo. Con 10 s el sobre llegaría caducado en cuanto tardara un segundo; con 20 s le quedan unos 10 s para simularlo, firmarlo y llegar. Con el mínimo, una simulación lenta basta para un `txTooLate` (una sola que agote `RPC_REQUEST_TIMEOUT_MS` se come esos 10 s). Es seguro por [TM-DUR-05](threat-model.md#durabilidad): un `txTooLate` no se toma por rechazo y no sale otro sobre mientras el primero pueda aplicarse; pero la petición espera a que su sobre caduque y acaba sin aplicarse |
 | `IDEMPOTENCY_TTL_MS` | `86400000` | Cuánto responde una tarea terminada por su `idempotency-key`, **contado desde que terminó** (24 h). Pasado ese plazo se borra del diario. Tiene que ser más largo que cualquier caída razonable del relayer: con 10 min, un reintento tras media hora sin servicio ejecutaría la operación dos veces |
 | `HEALTH_CACHE_MS` | `10000` | Caché de `/v1/health` (la ida a RPC/Horizon se corta a los 8 s, fijo) |
 | `DATABASE_PATH` | `./data/relayer.db` | Archivo de la [base de datos](#base-de-datos-sqlite). En la imagen de contenedor, `/data/relayer.db`. Debe estar en un sistema de archivos local |
@@ -205,13 +224,87 @@ Consecuencia para el cliente (sesión B): el **timeout HTTP de la app debe ser �
 (`JOB_DEADLINE_MS` 70 s + `RPC_REQUEST_TIMEOUT_MS` 15 s + margen), porque una respuesta válida
 puede tardar hasta `JOB_TIMEOUT_MS`. Ver [`docs/SESION_B_APP.md`](SESION_B_APP.md).
 
+### El archivo de despliegue (`DEPLOYMENTS_FILE`)
+
+El relayer lee dos esquemas y los distingue por el campo `schema`:
+
+| Esquema | Cómo se reconoce | Cuenta firmante | Activo del faucet |
+|---|---|---|---|
+| 1 (v1) | sin `schema` | `admin` | el USDC de `usdc_sac` y `usdc_issuer` |
+| 2 (v2) | `"schema": "raiz-deployments/2"` | `operator` | el de `asset`: contrato, código y emisor |
+
+Cualquier otro valor de `schema` impide arrancar. El mensaje no repite el valor, por si fuera una
+clave pegada ahí por error: solo dice qué es (un texto, un número…).
+
+**Esquema 1.** Es el archivo de v1, el de la imagen (`config/deployments.testnet.json`), y se lee
+exactamente como en la 0.4.0: `network`, `admin`, `usdc_sac`, `usdc_issuer`, los cinco contratos
+(`pool`, `governance`, `treasury`, `rewards`, `yield_adapter`) y, opcionales, `blend_pool` y
+`deployed_at`. Con él el relayer se comporta como la 0.4.0.
+
+**Esquema 2.** Lo escribe el workflow de despliegue de v2, con esta forma exacta (4.5 del plan del
+SOW 2); todos los campos son obligatorios:
+
+```json
+{
+  "schema": "raiz-deployments/2",
+  "network": "testnet",
+  "networkPassphrase": "Test SDF Network ; September 2015",
+  "release": "v0.5.0-alpha.1",
+  "admin": "G…",
+  "operator": "G…",
+  "asset": { "contract": "C…", "code": "USDC", "issuer": "G…" },
+  "blendPool": "C…",
+  "contracts": {
+    "pool":          { "id": "C…", "wasmHash": "<hex>" },
+    "governance":    { "id": "C…", "wasmHash": "<hex>" },
+    "treasury":      { "id": "C…", "wasmHash": "<hex>" },
+    "rewards":       { "id": "C…", "wasmHash": "<hex>" },
+    "yield_adapter": { "id": "C…", "wasmHash": "<hex>" }
+  }
+}
+```
+
+Al arrancar se comprueba, y si algo no cuadra el proceso no arranca con un mensaje que nombra el
+campo (`  - asset.contract: …`):
+
+- `admin`, `operator` y `asset.issuer` son cuentas `G…`; `asset.contract`, `blendPool` y cada `id`,
+  contratos `C…`;
+- cada `wasmHash` tiene 64 caracteres hexadecimales en minúsculas;
+- `network` es exactamente `testnet`, y `networkPassphrase`, la de testnet, la misma del relayer;
+- `release` es `v` y una versión semver, con o sin prerrelease (`v0.5.0-alpha.1`);
+- `asset.code` tiene de 1 a 12 letras o cifras, y `asset.contract` es el contrato del activo
+  `code:issuer` en testnet (se calcula sin red): el faucet paga con uno a las cuentas `G…` y con el
+  otro a las `C…`;
+- `admin` y `operator` son cuentas distintas;
+- los cinco `id`, `asset.contract` y `blendPool` son siete contratos distintos: el relayer atribuye
+  los errores de contrato por la dirección, y con dos campos en la misma el de uno se atribuiría al
+  otro. El mensaje nombra los dos campos;
+- no hay ningún campo de más, en ningún nivel: el archivo lo escribe un workflow, y un campo que el
+  relayer no conoce es un error suyo.
+
+Los `wasmHash` se validan, pero el relayer no los usa. Con el esquema 2 la clave
+(`RELAYER_SIGNER_SECRET`) es la de la cuenta del operador o la de un firmante suyo, **nunca la del
+admin**: si deriva a `admin`, el proceso no arranca, antes de abrir la base y sin tocar la red. La
+clave del admin vive en frío y solo firma lo que es del admin, como [rotar la cuenta del
+operador](operations.md#runbook-rotar-la-cuenta-del-operador-v2).
+
+Lo que hace esta versión con un archivo de esquema 2, y lo que todavía no:
+
+- Firma por la cuenta del operador, verifica esa clave al arrancar y en `/v1/health`, y el faucet
+  paga desde esa cuenta, con el activo de `asset`.
+- El [índice de eventos](operations.md#índice-de-eventos) arranca sin fuentes y lo dice una vez en
+  el log: los eventos de los contratos v2 todavía no se leen, y a ellos no se les aplican los
+  decodificadores de v1. `GET /v1/events` responde como un índice vacío.
+- Los demás endpoints que escriben (comercios, canje de invitaciones, bóveda) todavía llaman a los
+  contratos con la interfaz de v1.
+
 ### Verificación del firmante al arrancar
 
-Hasta la 0.1.0 el proceso exigía que `RELAYER_ADMIN_SECRET` derivara exactamente a
-`deployments.admin`. Desde la 0.2.0 la clave puede ser un firmante de esa cuenta, así que la
-comprobación pasa a hacerse **contra el ledger**, con el mismo espíritu (nunca correr con una clave
-que no puede firmar por el admin): antes de escuchar, el proceso carga la cuenta admin de Horizon y
-busca la clave pública del secret entre sus `signers`.
+Hasta la 0.1.0 el proceso exigía que la clave derivara exactamente a `deployments.admin`. Desde la
+0.2.0 la clave puede ser un firmante de la cuenta, así que la comprobación pasa a hacerse **contra el
+ledger**, con el mismo espíritu (nunca correr con una clave que no puede firmar por la cuenta
+firmante): antes de escuchar, el proceso carga de Horizon la cuenta firmante —el admin con el
+esquema 1, el operador con el 2— y busca la clave pública del secreto entre sus `signers`.
 
 | Resultado | Cuándo | Qué hace el relayer |
 |---|---|---|
@@ -286,7 +379,7 @@ node dist/cli.js audit verify --checkpoint 42:<hash>
 node dist/cli.js audit tail --limit 50
 ```
 
-Estos leen `DATABASE_PATH` (o `--db <ruta>`) y nada más: no necesitan `RELAYER_ADMIN_SECRET` y
+Estos leen `DATABASE_PATH` (o `--db <ruta>`) y nada más: no necesitan `RELAYER_SIGNER_SECRET` y
 ninguno toca la red. Salen con 0 si todo fue bien, con 1 si el comando falló (una línea
 `Error [CÓDIGO]: …`) y con 2 si el uso es incorrecto. Una opción que no va con el comando es uso
 incorrecto: no se acepta en silencio.
@@ -517,7 +610,7 @@ docker volume create raiz-relayer-data
 docker run --rm -v raiz-relayer-data:/data raiz-relayer node dist/cli.js migrate
 # 2) Arrancar, con el mismo volumen.
 docker run --rm -p 8080:8080 -v raiz-relayer-data:/data -e NETWORK=testnet \
-  -e RELAYER_ADMIN_SECRET="$(stellar keys show raiz-admin-signer)" raiz-relayer
+  -e RELAYER_SIGNER_SECRET="$(stellar keys show raiz-admin-signer)" raiz-relayer
 ```
 
 La base vive en `/data/relayer.db`. Usa un volumen con nombre, no una carpeta compartida de red: ver
@@ -566,8 +659,8 @@ reponerlo con el **mismo valor** que llevan los APK publicados.
 Los cupos por IP se cambian sin tocar código, como cualquier otra variable (`[env]` de `fly.toml` o
 `fly secrets set FAUCET_PER_IP_DAILY=40`): ver [Límites y cupos](api.md#límites-y-cupos).
 
-**Por qué una sola máquina:** el relayer mantiene **una cola serializada por cuenta admin**. Hay una
-única cuenta admin y, por tanto, un único sequence number en la red. Con dos máquinas cada una
+**Por qué una sola máquina:** el relayer mantiene **una cola serializada por cuenta firmante**. Hay
+una única cuenta firmante y, por tanto, un único sequence number en la red. Con dos máquinas cada una
 lleva su propia cola y se pisan la secuencia: `txBadSeq` intermitentes, reintentos que no arreglan
 nada y cupos diarios duplicados (cada máquina lleva los suyos, en su propia base). `fly deploy` sin `--ha=false`
 crea dos máquinas por defecto. `fly.toml` fija `min_machines_running = 1`,

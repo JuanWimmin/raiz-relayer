@@ -22,7 +22,7 @@
  * librería mete en su mensaje un dato de la petición, ese dato sale en el log.
  *
  * Además redacta cabeceras de autenticación y cualquier campo que huela a
- * secreto. El secret del admin nunca llega aquí (config.ts lo devuelve como
+ * secreto. La clave firmante nunca llega aquí (config.ts la devuelve como
  * Keypair separado), pero el redact es cinturón y tirantes.
  *
  * `x-raiz-app-key` / `RELAYER_APP_KEY` siguen en la lista aunque el relayer ya
@@ -106,6 +106,7 @@ export function createLogger(level: string, pretty = false, destination?: Destin
         "req.headers.cookie",
         "*.secret",
         "*.adminSecret",
+        "*.RELAYER_SIGNER_SECRET",
         "*.RELAYER_ADMIN_SECRET",
         "*.RELAYER_APP_KEY",
         "*._secretKey",

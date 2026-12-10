@@ -15,7 +15,7 @@ import type { FaucetResult, HealthSnapshot, ServiceHooks, StellarService, Submit
 
 const admin = Keypair.random();
 const signer = Keypair.random();
-/** La clave con la que firma el relayer de los tests (la de `RELAYER_ADMIN_SECRET`). */
+/** La clave con la que firma el relayer de los tests (la de `RELAYER_SIGNER_SECRET`). */
 export const testSigner = signer;
 
 const baseDeployments = JSON.parse(
@@ -34,7 +34,7 @@ process.once("exit", () => rmSync(deploymentsDir, { recursive: true, force: true
 export function testEnv(extra: Record<string, string> = {}): Record<string, string> {
   return {
     NETWORK: "testnet",
-    RELAYER_ADMIN_SECRET: signer.secret(),
+    RELAYER_SIGNER_SECRET: signer.secret(),
     DEPLOYMENTS_FILE: deploymentsFile,
     RATE_PER_IP_PER_MINUTE: "100000",
     CLIENT_IP_SOURCE: "header",
@@ -65,7 +65,7 @@ export function okWith<T>(value: T) {
 }
 
 export function fakeService(overrides: Partial<StellarService> = {}): StellarService {
-  const health: HealthSnapshot = { protocolVersion: 28, latestLedger: 100, adminUsdcStroops: "3412750000", signerAuthorized: true };
+  const health: HealthSnapshot = { protocolVersion: 28, latestLedger: 100, signerAssetStroops: "3412750000", signerAuthorized: true };
   return {
     registerMerchant: vi.fn(okWith(TX)),
     mintResident: vi.fn(okWith(TX)),

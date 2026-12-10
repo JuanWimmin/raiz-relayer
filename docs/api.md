@@ -106,9 +106,9 @@ y repetirlo devuelve siempre lo que pasó con ese canje.
 | 422 | `IDEMPOTENCY_MISMATCH` | misma `idempotency-key`, body distinto |
 | 422 | `CONTRACT_ERROR` | otro error de contrato; `details.contract`, `details.contractCode`, `details.name?` |
 | 429 | `RATE_LIMITED` | `details.retryAfterSeconds` + header **`Retry-After`**. En los cupos de los `POST`, `details.limit` (y el mensaje) dicen cuál se agotó: `… de esta red/IP` (el diario de tu IP), `… global` (el diario de todos), `faucet por address` o `canjes rechazados desde esta red/IP` |
-| 502 | `UNAUTHORIZED_ADMIN` | El relayer no puede actuar como admin (mal configurado): #3 en Pool/Governance/adapter, o la red rechaza su firma (`txBadAuth` / `opBadAuth`) porque la clave de `RELAYER_ADMIN_SECRET` no está autorizada para firmar por la cuenta admin (`details.txResult`, `details.admin`, `details.signer`) → [rotación](operations.md#runbook-rotación-de-la-clave-del-admin) |
+| 502 | `UNAUTHORIZED_ADMIN` | El relayer no puede actuar como admin (mal configurado): #3 en Pool/Governance/adapter, o la red rechaza su firma (`txBadAuth` / `opBadAuth`) porque la clave del relayer (`RELAYER_SIGNER_SECRET`) no está autorizada para firmar por la cuenta firmante (`details.txResult`, `details.admin` —la cuenta firmante: en v2, la del operador—, `details.signer`) → [rotación](operations.md#runbook-rotación-de-la-clave-del-admin) |
 | 502 | `TX_FAILED` | tx aplicada con fallo; `details.txResult` |
-| 503 | `FAUCET_EMPTY` | balance USDC del admin < monto → [runbook](operations.md#runbook-re-fondear-el-faucet) |
+| 503 | `FAUCET_EMPTY` | saldo del activo del faucet en la cuenta firmante < monto (`details.signerAssetStroops`, `details.amountStroops`) → [runbook](operations.md#runbook-re-fondear-el-faucet) |
 | 503 | `RPC_UNREACHABLE` | RPC/Horizon caídos o sin responder a tiempo (`/v1/health` corta a los 8 s; cada request al RPC a los `RPC_REQUEST_TIMEOUT_MS`). En `/v1/health`, `details.reason` dice por qué ([tabla](#get-v1health-público-cache-10-s)) |
 | 503 | `QUEUE_FULL` | cola > `QUEUE_CAP` (20) |
 | 503 | `RESTORE_REQUIRED` | TTL vencido en entradas de Blend (vault) |
@@ -116,7 +116,7 @@ y repetirlo devuelve siempre lo que pasó con ese canje.
 | 503 | `TX_EXPIRED` | El envelope caducó sin aplicarse (`details.txHash`): no pasó nada en la cadena. Reintentable, también con la misma key |
 | 503 | `TX_OUTCOME_UNKNOWN` | No se pudo determinar si el envelope se aplicó (`details.txHash`, `details.jobId`). **No reintentable**: la tarea queda en revisión hasta que quien opera la cierre ([runbook](operations.md#runbook-una-tarea-en-revisión)) |
 | 503 | `RELAYER_RESTARTED` | El relayer se reinició antes de firmar nada por esa operación. Es el código con el que la tarea queda anotada en el diario (`jobs list`); hoy ninguna respuesta HTTP lo lleva, porque su key queda libre y el reintento se ejecuta de nuevo |
-| 500 | `INTERNAL` | error no clasificado, o relayer mal desplegado: la cuenta admin no existe en la red, o `RPC_URL` es de otra red que `NETWORK` (`details.reason: "network_mismatch"`) |
+| 500 | `INTERNAL` | error no clasificado, o relayer mal desplegado: la cuenta firmante no existe en la red (`details.signerAccount`), o `RPC_URL` es de otra red que `NETWORK` (`details.reason: "network_mismatch"`) |
 
 `retryable: true` solo en `RATE_LIMITED`, `RPC_UNREACHABLE`, `QUEUE_FULL`, `TX_TIMEOUT`, `RESTORE_REQUIRED`,
 `TX_EXPIRED`, `RELAYER_RESTARTED` e `INVITE_IN_USE`. `TX_OUTCOME_UNKNOWN` es un 503 **no** reintentable: no se sabe
@@ -135,10 +135,13 @@ Es lo que sondean el `[[http_service.checks]]` de `fly.toml` y el `HEALTHCHECK` 
 ### `GET /v1/health` (público, cache 10 s)
 
 ```jsonc
-200 { "ok": true, "network": "testnet", "protocolVersion": 30, "protocolVerified": true, "admin": "GBLS7PL5…",
-      "signer": "GB42NCO6…", "signerAuthorized": true,
-      "contracts": { "pool": "…", "governance": "…", "treasury": "…", "rewards": "…", "yield_adapter": "…", "usdc_sac": "…" },
-      "faucet": { "enabled": true, "amountStroops": "200000000", "adminUsdcStroops": "3412750000", "remainingToday": 50 },
+// Con un archivo de despliegue v1 (esquema 1)
+200 { "ok": true, "network": "testnet", "deploymentsSchema": 1, "protocolVersion": 30, "protocolVerified": true,
+      "admin": "GBLS7PL5…", "signerAccount": "GBLS7PL5…", "signer": "GB42NCO6…", "signerAuthorized": true,
+      "contracts": { "pool": "…", "governance": "…", "treasury": "…", "rewards": "…", "yield_adapter": "…", "usdc_sac": "CAQCFVLO…" },
+      "asset": { "contract": "CAQCFVLO…", "code": "USDC", "issuer": "GATALTGT…" }, "blendPool": "…",
+      "faucet": { "enabled": true, "amountStroops": "200000000", "signerAssetStroops": "3412750000",
+                  "adminUsdcStroops": "3412750000", "remainingToday": 50 },
       "limits": { "faucetPerAddressMinutes": 10, "faucetDaily": 50, "registerDaily": 20, "mintDaily": 20, "vaultDaily": 20,
                   "faucetPerIpDaily": 10, "registerPerIpDaily": 10, "vaultPerIpDaily": 20, "redeemFailuresPerIpPerHour": 10 },
       "vaultEndpoints": true, "queue": { "pending": 0 }, "jobs": { "inFlight": 0, "needsReview": 0 },
@@ -146,6 +149,16 @@ Es lo que sondean el `[[http_service.checks]]` de `fly.toml` y el `HEALTHCHECK` 
       "audit": { "count": 42, "head": "<hex64>" },
       "events": { "enabled": true, "throughLedger": 6155229, "gaps": 0 },
       "version": "0.4.0", "uptimeSeconds": 123 }
+
+// Con un archivo de despliegue v2 (esquema 2): lo que cambia
+200 { …, "deploymentsSchema": 2, "release": "v0.5.0-alpha.1",
+      "admin": "<cuenta admin>", "signerAccount": "<cuenta del operador>", "signer": "G…", "signerAuthorized": true,
+      "contracts": { "pool": "C…", "governance": "C…", "treasury": "C…", "rewards": "C…", "yield_adapter": "C…" },
+      "asset": { "contract": "C…", "code": "USDC", "issuer": "G…" }, "blendPool": "C…",
+      "faucet": { "enabled": true, "amountStroops": "200000000", "signerAssetStroops": "…", "remainingToday": 50 },
+      "invites": { …, "audience": "testnet:<cuenta del operador>", … },
+      "events": { "enabled": true, "throughLedger": null, "gaps": 0 }, … }
+
 503 { "ok": false, "error": { "code": "RPC_UNREACHABLE", "message": "…", "retryable": true,
                               "details": { "stage": "networkInfo", "reason": "network" } } }
 ```
@@ -156,7 +169,7 @@ fallan o tardan más de 8 s** (el error no se cachea; el siguiente GET reintenta
 NO sondea esta ruta: una caída de Stellar debe verse como `ok:false`, no como "relayer muerto".
 
 **Cómo lee la red** (desde la 0.3.1). Con dos llamadas al RPC cuya respuesta es JSON plano,
-`getHealth` y `getNetwork`, más la cuenta admin en Horizon. A propósito **no** usa
+`getHealth` y `getNetwork`, más la cuenta firmante en Horizon. A propósito **no** usa
 `getLatestLedger`: el SDK decodifica ahí la cabecera y los metadatos del ledger, y un SDK anterior
 al protocolo de la red lanza al encontrar un tipo que no conoce. Así dejó de responder este endpoint
 cuando testnet pasó al Protocolo 30 ([incidente](evidencia/incidente_health_protocolo30.md)).
@@ -188,7 +201,7 @@ tipos). `faucet.remainingToday` es lo que queda hoy del cupo **global** del fauc
 `invites` y `audit` son para quien opera (la app no los usa). `invites.enabled` dice si hay alguna
 llave de operador activa: sin ninguna no se emiten códigos y los ya emitidos no se canjean.
 `invites.audience` es la audiencia que el operador firma en cada petición: la red y la cuenta por
-la que firma el relayer (la de `admin`, no la clave de `signer`). `invites.rejected` cuenta, desde que arrancó el proceso, los canjes rechazados que no
+la que firma el relayer (`signerAccount`, no la clave de `signer`). `invites.rejected` cuenta, desde que arrancó el proceso, los canjes rechazados que no
 dejan evento de auditoría: códigos mal formados y códigos que nadie emitió. `audit` es el punto de
 control del [registro de auditoría](operations.md#auditoría): cuántos eventos tiene y el hash del último. Quien
 lo guarde fuera puede comprobar más tarde que nadie recortó ni reescribió la cadena.
@@ -207,11 +220,20 @@ hasta qué ledger están leídas todas las fuentes —`null` mientras alguna no 
 ([qué mirar](operations.md#cuando-una-fuente-se-detiene)). El detalle está en
 [`GET /v1/events`](#get-v1events-público-sin-red). Se lee de la base en cada llamada, sin caché.
 
-**Quién firma** (para quien opera; la app no usa estos campos): `admin` es la **cuenta** admin
-(`deployments.admin`: origen de las transacciones y dueña del USDC del faucet). `signer` es la
-clave pública con la que firma el relayer —la que deriva de `RELAYER_ADMIN_SECRET`: la maestra de
-esa cuenta o un firmante suyo— y `signerAuthorized` dice si esa clave puede firmar por la cuenta
-según el ledger:
+**Qué despliegue lee** (para quien opera): `deploymentsSchema` es el esquema del
+[archivo de despliegue](deployment.md#el-archivo-de-despliegue-deployments_file), `1` (v1) o `2`
+(v2), y `release`, solo con el 2, su tag. `contracts` son los contratos de la configuración: los
+cinco y, con el esquema 1, también el del activo (`usdc_sac`), como en la 0.4.0. `asset` es el
+activo del faucet, con su contrato, su código y su emisor, y `blendPool`, el pool de Blend del
+despliegue (`null` si un archivo v1 no lo trae).
+
+**Quién firma** (para quien opera; la app no usa estos campos): `signerAccount` es la **cuenta**
+firmante: origen de las transacciones y dueña del saldo del faucet. Con el esquema 1 es el `admin`
+del archivo; con el 2, el `operator`. `admin` es la cuenta admin del despliegue: con el esquema 1
+coincide con `signerAccount`, como siempre; con el 2 solo se informa, porque el relayer no firma
+por ella ni tiene su clave. `signer` es la clave pública con la que firma el relayer —la que deriva
+de `RELAYER_SIGNER_SECRET`: la maestra de la cuenta firmante o un firmante suyo— y
+`signerAuthorized` dice si esa clave puede firmar por `signerAccount` según el ledger:
 
 | `signerAuthorized` | Significado |
 |---|---|
@@ -221,7 +243,38 @@ según el ledger:
 
 Se comprueba [al arrancar](deployment.md#verificación-del-firmante-al-arrancar) y se repite con cada lectura de
 salud (misma caché de 10 s), así que sigue al ledger aunque los firmantes cambien con el relayer en
-marcha. Una comprobación que falla no borra el último resultado verificado.
+marcha. Una comprobación que falla no borra el último resultado verificado. Mira la cuenta en el
+ledger, no los contratos: no dice si los contratos reconocen a `signerAccount` como operador
+([en medio de una rotación](operations.md#runbook-rotar-la-cuenta-del-operador-v2)).
+
+`faucet.signerAssetStroops` es el saldo del activo de `asset` en la cuenta firmante, y es lo que
+decide `faucet.enabled` (saldo ≥ `faucet.amountStroops`). Con el esquema 1 el mismo valor sale
+también como `faucet.adminUsdcStroops`, su nombre hasta la 0.4.0, porque la app publicada lo exige;
+con el 2 no sale: ahí la cuenta del saldo no es la del admin.
+
+**Lo que cambia en la 0.5.0.** Con el esquema 1 no se quita ningún campo ni cambia de sentido
+ninguno: solo se añaden. Con el 2, lo que difiere se dice en la tabla.
+
+| Campo | Qué cambia |
+|---|---|
+| `deploymentsSchema` | Nuevo: `1` o `2` |
+| `release` | Nuevo, solo con el esquema 2: el tag del despliegue |
+| `signerAccount` | Nuevo: la cuenta firmante. Con el esquema 1, la misma que `admin` |
+| `asset` | Nuevo: `contract`, `code` e `issuer` del activo del faucet |
+| `blendPool` | Nuevo: el pool de Blend del despliegue, o `null` |
+| `faucet.signerAssetStroops` | Nuevo: el saldo que decide `faucet.enabled`. Sustituye a `faucet.adminUsdcStroops` |
+| `faucet.adminUsdcStroops` | Con el esquema 1, igual que antes. Con el 2 no sale |
+| `admin` | Con el esquema 1, igual que antes. Con el 2 es la cuenta admin, que ya no es la que firma: solo se informa |
+| `signer`, `signerAuthorized` | Se refieren a `signerAccount`. Con el esquema 1 es la misma cuenta de antes |
+| `contracts` | Con el esquema 1, igual que antes. Con el 2, los cinco, sin `usdc_sac`: el contrato del activo va en `asset` |
+| `invites.audience` | La red y `signerAccount`. Con el esquema 1, el mismo valor de antes |
+| `events.throughLedger` | Con el esquema 2, siempre `null`: el índice no tiene fuentes |
+
+Fuera del health cambian tres detalles de error: en `FAUCET_EMPTY`, `details.adminUsdcStroops`
+pasa a llamarse `details.signerAssetStroops`; en el `INTERNAL` de una cuenta firmante que no existe,
+`details.admin` pasa a `details.signerAccount`; y en `UNAUTHORIZED_ADMIN` por una firma rechazada,
+`details.admin` conserva su nombre pero lleva la cuenta firmante, que con el esquema 2 es la del
+operador.
 
 | | `/v1/live` | `/v1/health` |
 |---|---|---|
@@ -285,6 +338,12 @@ no sale hasta que las demás lleguen ahí. Así, **mientras las fuentes activas 
 las mismas**, no se pierde ni se repite ninguno: nunca aparece más tarde un evento con un `id` anterior
 a uno ya servido. `throughLedger` es `null` —y `events` viene vacío— mientras alguna fuente no haya
 leído nada.
+
+**Con un archivo de despliegue de esquema 2 no hay fuentes:** los eventos de los contratos v2 todavía
+no se leen, y los decodificadores de v1 no se les aplican. La respuesta es la de un índice vacío:
+`events: []`, `nextAfter: null`, `throughLedger: null` y `complete: false`. En `sources` y `gaps`
+sale solo lo que quede en la base de un despliegue v1 anterior (sus fuentes, como inactivas), y sus
+eventos no se sirven.
 
 **Si cambian las fuentes activas, eso deja de valer.** Pasa cuando el relayer arranca con otro
 archivo de despliegue (otros contratos), y también cuando vuelve a uno anterior. La fuente que
@@ -422,7 +481,7 @@ prefijo de dominio y no sirve como firma de una transacción), son siete líneas
 
 ```
 raiz-relayer-operator-v1
-<audiencia>              <red>:<cuenta admin>; la que publica /v1/health en invites.audience
+<audiencia>              <red>:<cuenta firmante>; la que publica /v1/health en invites.audience
 <MÉTODO>
 <ruta con su query>
 <timestamp>
@@ -448,10 +507,13 @@ req  { "address": "G…|C…" }
 ```
 
 - `G…` → op **`payment` clásica** (aparece en Horizon `/payments`, que es lo que lee el historial de la app).
-- `C…` → **SAC `transfer(admin, C…, i128)`** sobre `usdc_sac`, **solo si la smart account está
+- `C…` → **SAC `transfer(<cuenta firmante>, C…, i128)`** sobre el contrato del activo (`asset.contract`), **solo si la smart account está
   desplegada** (el preflight comprueba que el contrato existe en la red; si no, `404
   ACCOUNT_NOT_FOUND`). Una C… derivada pero aún no desplegada no recibe faucet: la app debe
   desplegar la smart account primero.
+
+Paga desde la cuenta firmante, con el activo de `asset` en `/v1/health`: con el esquema 1, el USDC
+de Blend; con el 2, el del archivo de despliegue. En la respuesta, `asset` es `código:emisor`.
 
 Cupo: 1 por address cada 10 min · 10/día por IP · 50/día global.
 

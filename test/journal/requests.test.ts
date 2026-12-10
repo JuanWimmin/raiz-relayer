@@ -29,7 +29,7 @@ interface OkBody {
 
 function setup(behavior: Behavior = "ok", env: Record<string, string> = {}) {
   const config = testConfig(env);
-  const chain = fakeNetwork({ behavior, usdcIssuer: config.usdcIssuer });
+  const chain = fakeNetwork({ behavior, usdcIssuer: config.asset.issuer });
   const file = join(tmpDir(), "relayer.db");
   const boot = (): Promise<Relayer> => bootRelayer(file, chain, { config });
   return { config, chain, file, boot };
@@ -203,7 +203,7 @@ describe("reintento con la misma llave", () => {
 
   it("con el estado en memoria (sin DATABASE_PATH en los tests) la idempotencia funciona igual", async () => {
     const config = testConfig();
-    const chain = fakeNetwork({ usdcIssuer: config.usdcIssuer });
+    const chain = fakeNetwork({ usdcIssuer: config.asset.issuer });
     const state = memoryState();
     const logger = createLogger("silent");
     const service = realService(config, logger, chain, { journal: state.journal, horizon: chain.horizon });
@@ -234,7 +234,7 @@ describe("escritura anticipada", () => {
     const [attempt] = relayer.journal.attempts(relayer.jobs()[0]?.id ?? 0);
     const stored = new Transaction(attempt?.envelopeXdr ?? "", Networks.TESTNET);
     expect(Buffer.from(stored.hash()).toString("hex")).toBe(attempt?.txHash);
-    expect(stored.source).toBe(config.adminPublicKey);
+    expect(stored.source).toBe(config.signerAccount);
     expect(stored.signatures).toHaveLength(1);
     expect(attempt).toMatchObject({ state: "success", sourceSequence: "5001", maxTime: Math.floor(attempt!.createdAt / 1000) + 30 });
   });

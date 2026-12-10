@@ -67,7 +67,7 @@ async function scene(env: Record<string, string> = {}, logger?: Logger): Promise
   const file = join(tmpDir(), "relayer.db");
   const config = testConfig({ ...OPERATOR_ENV, ...env });
   const relayer = await bootRelayer(file, chain, logger === undefined ? { config } : { config, logger });
-  return { chain, config, file, relayer, audience: operatorAudience(config.network, config.adminPublicKey) };
+  return { chain, config, file, relayer, audience: operatorAudience(config.network, config.signerAccount) };
 }
 
 const errorOf = (res: LightMyRequestResponse): ErrorBody["error"] => (res.json() as ErrorBody).error;

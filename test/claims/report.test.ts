@@ -100,6 +100,13 @@ describe("las etiquetas en el nombre de un test", () => {
     expect(claimTags("sin etiqueta, con [corchetes] y [TMP] y [tmux]")).toEqual({ ids: [], malformed: [] });
   });
 
+  // Como arriba: la etiqueta va en el cuerpo, no en el nombre del test.
+  it("el grupo puede llevar cifras detrás de su primera letra, como el de la interfaz v2", () => {
+    expect(claimTags("suite > [TM-V2-06] la clave del admin no arranca")).toEqual({ ids: ["TM-V2-06"], malformed: [] });
+    expect(claimTags("suite > [TM-2V-06] algo")).toEqual({ ids: [], malformed: ["[TM-2V-06]"] });
+    expect(claimTags("suite > [TM-V2-6] algo")).toEqual({ ids: [], malformed: ["[TM-V2-6]"] });
+  });
+
   // El nombre de estos tests no lleva la etiqueta: el informe de verdad lee los nombres del JUnit y la señalaría.
   it.each(["[TM-INV-6]", "[TM-INV-006]", "[tm-inv-06]", "[TM INV 06]", "[TM-INV06]", "[TM_INV_06]", "[ TM-INV-06 ]", "[TM-inv-06]", "[TM]"])(
     "lo que parece una etiqueta y está mal escrita se señala (caso %#)",
@@ -112,6 +119,12 @@ describe("las etiquetas en el nombre de un test", () => {
 describe("el archivo de afirmaciones", () => {
   it("devuelve la lista tal cual", () => {
     expect(loadClaims({ schema: 1, claims: CLAIMS })).toEqual(CLAIMS);
+  });
+
+  it("un id con cifras en el grupo vale si el grupo empieza por una letra", () => {
+    const v2 = [{ id: "TM-V2-06", group: "interfaz v2", claim: "c" }];
+    expect(loadClaims({ schema: 1, claims: v2 })).toEqual(v2);
+    expect(() => loadClaims({ schema: 1, claims: [{ id: "TM-2V-06", group: "g", claim: "c" }] })).toThrow(/id que no vale: "TM-2V-06"/);
   });
 
   it.each<[string, unknown, RegExp]>([
