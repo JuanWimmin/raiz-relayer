@@ -309,7 +309,7 @@ describe("mapBadAuthResult", () => {
     expect(e?.http).toBe(502);
     expect(e?.retryable).toBe(false);
     expect(e?.message).toBe(
-      "La clave del relayer no está autorizada para firmar por la cuenta admin (clave rotada o relayer mal configurado).",
+      "La clave del relayer no está autorizada para firmar por la cuenta firmante (el admin en v1, el operador en v2): clave rotada o relayer mal configurado.",
     );
     expect(e?.details).toEqual({ txResult: "txBadAuth" });
     expect(e?.toBody()).toEqual({

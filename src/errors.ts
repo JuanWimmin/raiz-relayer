@@ -7,15 +7,30 @@
  *
  * Los errores de contrato (`Error(Contract, #N)`) se atribuyen al contrato que
  * falló usando los eventos de diagnóstico de la simulación: los códigos de
- * Pool, Governance, yield_adapter y el SAC de USDC colisionan entre sí
+ * Pool, Governance, yield_adapter y el SAC del activo colisionan entre sí
  * (p. ej. #5 es AlreadyResident en Governance pero InsufficientShares en el
  * adapter), así que nunca se mapea un número sin saber de qué contrato viene.
+ *
+ * Qué significa cada número depende además del esquema del despliegue:
+ *  - con el 1 (v1), las tablas de este archivo, espejo de los contratos de v1;
+ *  - con el 2 (v2), el archivo de vectores de los contratos
+ *    (src/errorVectors.ts) da el NOMBRE del error según el contrato que lo
+ *    devolvió, y `V2_CONTRACT_ERRORS` el código y el mensaje de ese nombre.
+ * El SAC del activo es el mismo con los dos. Sus errores, y los del pago del
+ * faucet, nombran el activo de la configuración (`ErrorContext.assetCode`).
+ *
+ * src/stellar/submit.ts traduce sin saber el esquema ni el activo. Por eso
+ * cada error que sale de aquí recuerda de dónde viene, y `withErrorContext` lo
+ * vuelve a traducir con la configuración: lo hacen el servicio y las lecturas
+ * previas (src/stellar/service.ts y reads.ts) antes de que el error llegue a
+ * la respuesta o al diario de tareas.
  *
  * XDR: este repo usa @stellar/stellar-sdk 17 (XDR basado en clases: campos
  * como propiedades readonly, uniones con discriminante `.type`). Ver
  * docs/SDK17_XDR.md.
  */
 import { StrKey, scValToNative, type xdr } from "@stellar/stellar-sdk";
+import { type V2Contract, errorVectors, isV2Contract } from "./errorVectors.js";
 
 export type ErrorCode =
   | "VALIDATION_ERROR"
@@ -23,8 +38,12 @@ export type ErrorCode =
   | "BARRIO_NOT_FOUND"
   | "BARRIO_ADMIN_NOT_SET"
   | "ACCOUNT_NOT_FOUND"
+  | "TERRITORY_NOT_FOUND"
+  | "MERCHANT_NOT_FOUND"
+  | "NOT_A_RESIDENT"
   | "ALREADY_RESIDENT"
   | "MERCHANT_EXISTS"
+  | "TERRITORY_EXISTS"
   | "PAYLOAD_TOO_LARGE"
   | "NO_TRUSTLINE"
   | "TRUSTLINE_DEAUTHORIZED"
@@ -59,8 +78,12 @@ export const HTTP_BY_CODE: Record<ErrorCode, number> = {
   BARRIO_NOT_FOUND: 404,
   BARRIO_ADMIN_NOT_SET: 404,
   ACCOUNT_NOT_FOUND: 404,
+  TERRITORY_NOT_FOUND: 404,
+  MERCHANT_NOT_FOUND: 404,
+  NOT_A_RESIDENT: 404,
   ALREADY_RESIDENT: 409,
   MERCHANT_EXISTS: 409,
+  TERRITORY_EXISTS: 409,
   PAYLOAD_TOO_LARGE: 413,
   NO_TRUSTLINE: 422,
   TRUSTLINE_DEAUTHORIZED: 422,
@@ -218,6 +241,8 @@ const ADAPTER_ERRORS: Record<number, ContractErrorSpec> = {
  * TooManyAccountSubentries=15).
  * OJO: NO copiar el mapeo `#7 → InsufficientBalance` de la app (SAC #7 es
  * AccountIsNotClassic). Los relevantes para el faucet son 6/10/11/13.
+ * Vale para los dos esquemas: el SAC es el de Stellar, no uno de RAÍZ.
+ * Los tres que hablan del activo (#10, #11 y #13) están en `SAC_ASSET_ERRORS`.
  */
 const SAC_ERRORS: Record<number, ContractErrorSpec> = {
   1: { name: "InternalError", code: "CONTRACT_ERROR", message: "Error interno del SAC." },
@@ -229,36 +254,231 @@ const SAC_ERRORS: Record<number, ContractErrorSpec> = {
   7: { name: "AccountIsNotClassic", code: "CONTRACT_ERROR", message: "La cuenta no es una cuenta clásica." },
   8: { name: "NegativeAmountError", code: "CONTRACT_ERROR", message: "Monto negativo." },
   9: { name: "AllowanceError", code: "CONTRACT_ERROR", message: "Allowance insuficiente." },
-  10: { name: "BalanceError", code: "FAUCET_EMPTY", message: "El faucet no tiene USDC suficiente. Hay que re-fondear la cuenta admin (ver runbook del README)." },
-  11: { name: "BalanceDeauthorizedError", code: "TRUSTLINE_DEAUTHORIZED", message: "La trustline USDC de la cuenta destino está desautorizada." },
   12: { name: "OverflowError", code: "CONTRACT_ERROR", message: "Overflow en el SAC." },
-  13: { name: "TrustlineMissingError", code: "NO_TRUSTLINE", message: "La cuenta destino no tiene trustline al USDC de Blend. La app debe crearla antes de pedir el faucet." },
   14: { name: "InsufficientAccountReserve", code: "CONTRACT_ERROR", message: "La cuenta no tiene reserva de XLM suficiente para la operación del SAC." },
   15: { name: "TooManyAccountSubentries", code: "CONTRACT_ERROR", message: "La cuenta tiene demasiadas subentradas para la operación del SAC." },
 };
 
+/** Los textos que nombran el activo del faucet. */
+export interface AssetMessages {
+  /** NO_TRUSTLINE: la cuenta destino no tiene trustline al activo. */
+  noTrustline: string;
+  /** TRUSTLINE_DEAUTHORIZED: su trustline al activo está desautorizada. */
+  deauthorized: string;
+  /** FAUCET_EMPTY: la cuenta firmante no tiene bastante del activo. */
+  faucetEmpty: string;
+}
+
+/**
+ * Los textos del activo, con su código (`USDC`, `EURC`…). Son los mismos para
+ * la lectura previa del faucet (src/stellar/service.ts), para el SAC y para la
+ * operación `payment`. Sin código —quien traduce sin la configuración, como
+ * src/stellar/submit.ts— dicen "el activo del faucet", y el servicio los
+ * vuelve a traducir con el código antes de responder (`withErrorContext`).
+ */
+export function assetMessages(assetCode?: string): AssetMessages {
+  const refund = "Hay que re-fondear la cuenta firmante (el admin en v1, el operador en v2; ver el runbook).";
+  if (assetCode === undefined) {
+    return {
+      noTrustline: "La cuenta destino no tiene trustline al activo del faucet. La app debe crearla antes de pedir el faucet.",
+      deauthorized: "La trustline de la cuenta destino al activo del faucet está desautorizada.",
+      faucetEmpty: `El faucet no tiene saldo suficiente del activo. ${refund}`,
+    };
+  }
+  return {
+    noTrustline: `La cuenta destino no tiene trustline al ${assetCode} del faucet. La app debe crearla antes de pedir el faucet.`,
+    deauthorized: `La trustline ${assetCode} de la cuenta destino está desautorizada.`,
+    faucetEmpty: `El faucet no tiene ${assetCode} suficiente. ${refund}`,
+  };
+}
+
+/** Los errores del SAC que hablan del activo: su texto sale de `assetMessages`. */
+const SAC_ASSET_ERRORS: Record<number, { name: string; code: ErrorCode; text: keyof AssetMessages }> = {
+  10: { name: "BalanceError", code: "FAUCET_EMPTY", text: "faucetEmpty" },
+  11: { name: "BalanceDeauthorizedError", code: "TRUSTLINE_DEAUTHORIZED", text: "deauthorized" },
+  13: { name: "TrustlineMissingError", code: "NO_TRUSTLINE", text: "noTrustline" },
+};
+
+function sacSpec(code: number, assetCode: string | undefined): ContractErrorSpec | undefined {
+  const asset = SAC_ASSET_ERRORS[code];
+  if (asset === undefined) return SAC_ERRORS[code];
+  return { name: asset.name, code: asset.code, message: assetMessages(assetCode)[asset.text] };
+}
+
+/** Las tablas de v1 (esquema 1), por rol. El SAC va aparte: es el mismo con los dos esquemas. */
 const TABLES: Partial<Record<ContractRole, Record<number, ContractErrorSpec>>> = {
   pool: POOL_ERRORS,
   governance: GOVERNANCE_ERRORS,
   yield_adapter: ADAPTER_ERRORS,
-  usdc_sac: SAC_ERRORS,
 };
 
-/** Convierte `(contrato, #N)` en un RelayerError con mensaje en español. */
+// ─────────────────────────────────────────────────────────────────────────────
+// Contratos de v2 (esquema 2): el número sale del archivo de vectores
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Lo que el relayer responde para un error de v2, una vez conocido su nombre. */
+export interface V2ErrorSpec {
+  code: ErrorCode;
+  message: string;
+}
+
+/**
+ * El código y el mensaje de cada error de los contratos de v2, por contrato y
+ * por NOMBRE: el número lo da config/vectors/errors.json (src/errorVectors.ts).
+ * Tiene exactamente los nombres de ese archivo, ni uno más
+ * (test/errorsV2.test.ts). Casi todos son CONTRACT_ERROR (422); tienen código
+ * propio los que la API distingue: el territorio, el comercio y la credencial
+ * que no existen o que ya existen.
+ *
+ * Los mensajes describen la condición que comprueba el contrato (el código de
+ * contracts/<contrato>/src en el monorepo), no la operación del relayer que lo
+ * encontró: el mismo error puede salir de varias funciones.
+ */
+export const V2_CONTRACT_ERRORS: Readonly<Record<V2Contract, Readonly<Record<string, V2ErrorSpec>>>> = {
+  pool: {
+    Unauthorized: {
+      code: "CONTRACT_ERROR",
+      message:
+        "El Pool rechazó la llamada: quien la hace no es el operador ni la otra dirección que la función admite (el comercio, o el Treasury cuando ejecuta una propuesta).",
+    },
+    TerritoryNotFound: { code: "TERRITORY_NOT_FOUND", message: "El territorio no existe en el Pool." },
+    TerritoryExists: { code: "TERRITORY_EXISTS", message: "El territorio ya está registrado en el Pool." },
+    MerchantNotFound: { code: "MERCHANT_NOT_FOUND", message: "El comercio no está registrado en el Pool." },
+    MerchantExists: { code: "MERCHANT_EXISTS", message: "El comercio ya está registrado en el Pool." },
+    InvalidAmount: {
+      code: "CONTRACT_ERROR",
+      message: "Monto inválido para el Pool: tiene que ser mayor que cero y, si sale del fondo de un territorio, no pasar de su saldo.",
+    },
+    InvalidName: { code: "CONTRACT_ERROR", message: "Nombre inválido para el Pool: de 2 a 40 caracteres; el de un territorio no puede ir vacío." },
+    InvalidCoordinates: { code: "CONTRACT_ERROR", message: "Coordenadas fuera de rango: la latitud va de −90° a 90° y la longitud de −180° a 180°." },
+    ConsentRequired: { code: "CONTRACT_ERROR", message: "Falta el consentimiento del comercio: su hash no puede ser 32 bytes a cero." },
+    InsufficientLiquidity: { code: "CONTRACT_ERROR", message: "El depósito dejaría el fondo del territorio por debajo de su colchón líquido." },
+    InvalidBps: { code: "CONTRACT_ERROR", message: "Basis points inválidos: como mucho 10 000 (el 100 %)." },
+    InvalidPage: { code: "CONTRACT_ERROR", message: "Página demasiado grande: como mucho 50 elementos por llamada." },
+    InvalidOperator: { code: "CONTRACT_ERROR", message: "El operador del Pool no puede ser su admin." },
+    NotAContract: { code: "CONTRACT_ERROR", message: "El activo, el Treasury, Rewards y el adapter del Pool tienen que ser direcciones de contrato." },
+  },
+  governance: {
+    Unauthorized: {
+      code: "CONTRACT_ERROR",
+      message:
+        "Governance rechazó la llamada: quien emite o revoca la credencial no es la autoridad del territorio (su admin, o el operador si no tiene).",
+    },
+    AlreadyResident: { code: "ALREADY_RESIDENT", message: "Esta dirección ya tiene una credencial de residente." },
+    NotAResident: { code: "NOT_A_RESIDENT", message: "Esta dirección no tiene credencial de residente, o la tiene de otro territorio." },
+    NotEligible: { code: "CONTRACT_ERROR", message: "La credencial se emitió después de crearse la propuesta: no vota en ella." },
+    ProposalNotFound: { code: "CONTRACT_ERROR", message: "La propuesta no existe." },
+    InvalidDuration: { code: "CONTRACT_ERROR", message: "Duración inválida: una propuesta dura de 3 a 14 días." },
+    InvalidAmount: { code: "CONTRACT_ERROR", message: "Monto inválido: el de una propuesta tiene que ser mayor que cero." },
+    AlreadyVoted: { code: "CONTRACT_ERROR", message: "Esta dirección ya votó esa propuesta." },
+    ProposalClosed: { code: "CONTRACT_ERROR", message: "La votación de la propuesta ya cerró." },
+    ProposalNotActive: {
+      code: "CONTRACT_ERROR",
+      message: "La propuesta no está en el estado que pide la operación: para votar tiene que estar activa, y para ejecutarla, aprobada.",
+    },
+    InvalidOperator: { code: "CONTRACT_ERROR", message: "El operador de Governance no puede ser su admin." },
+    NotAContract: { code: "CONTRACT_ERROR", message: "El Treasury de Governance tiene que ser una dirección de contrato." },
+  },
+  treasury: {
+    ProposalNotPassed: { code: "CONTRACT_ERROR", message: "La propuesta no se aprobó: el Treasury no la ejecuta." },
+    NotAContract: { code: "CONTRACT_ERROR", message: "El Pool y Governance del Treasury tienen que ser direcciones de contrato." },
+  },
+  rewards: {
+    Unauthorized: { code: "CONTRACT_ERROR", message: "Rewards rechazó la llamada: solo el artesano del premio puede entregar su canje." },
+    RewardNotFound: { code: "CONTRACT_ERROR", message: "El premio no existe." },
+    InsufficientPoints: { code: "CONTRACT_ERROR", message: "No hay puntos suficientes para ese premio." },
+    OutOfStock: { code: "CONTRACT_ERROR", message: "El premio está agotado." },
+    RedemptionNotFound: { code: "CONTRACT_ERROR", message: "El canje del premio no existe." },
+    AlreadyClaimed: { code: "CONTRACT_ERROR", message: "Ese canje del premio ya se entregó." },
+    InvalidParams: { code: "CONTRACT_ERROR", message: "Premio inválido: su costo en puntos y su stock tienen que ser mayores que cero." },
+    InvalidOperator: { code: "CONTRACT_ERROR", message: "El operador de Rewards no puede ser su admin." },
+    NotAContract: { code: "CONTRACT_ERROR", message: "El Pool de Rewards tiene que ser una dirección de contrato." },
+  },
+  yield_adapter: {
+    InvalidAmount: { code: "CONTRACT_ERROR", message: "Monto inválido para el yield_adapter: tiene que ser mayor que cero (¿muy pocas shares?)." },
+    InsufficientShares: { code: "CONTRACT_ERROR", message: "El territorio no tiene suficientes shares en el yield_adapter." },
+    NotAContract: { code: "CONTRACT_ERROR", message: "El Pool, el pool de Blend y el activo del yield_adapter tienen que ser direcciones de contrato." },
+  },
+};
+
+/** El nombre de un error de v2 y lo que el relayer responde por él. */
+function v2Spec(contract: V2Contract, code: number): ContractErrorSpec | undefined {
+  const name = errorVectors().nameOf(contract, code);
+  if (name === undefined) return undefined;
+  const spec = V2_CONTRACT_ERRORS[contract][name];
+  // Un nombre del archivo sin entrada en la tabla no llega a una versión publicada
+  // (test/errorsV2.test.ts falla): si llegara, sale con su nombre y CONTRACT_ERROR.
+  return spec === undefined
+    ? { name, code: "CONTRACT_ERROR", message: `El contrato ${contract} devolvió el error ${name} (#${code}).` }
+    : { name, ...spec };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Lo que la traducción necesita saber de la configuración
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** El esquema del despliegue y el código del activo del faucet. */
+export interface ErrorContext {
+  schema: 1 | 2;
+  assetCode: string;
+}
+
+export function errorContext(config: { deploymentsSchema: 1 | 2; asset: { code: string } }): ErrorContext {
+  return { schema: config.deploymentsSchema, assetCode: config.asset.code };
+}
+
+/** De dónde sale cada error de contrato o de pago: con eso se vuelve a traducir. */
+type ErrorOrigin =
+  | { kind: "contract"; contract: ContractRole | "unknown"; code: number; contractId: string | undefined }
+  | { kind: "payment"; name: string; raw: string | undefined };
+
+const ORIGINS = new WeakMap<RelayerError, ErrorOrigin>();
+
+/**
+ * Convierte `(contrato, #N)` en un RelayerError con mensaje en español.
+ *
+ * `context` dice el esquema del despliegue y el activo. Sin él (así lo llama
+ * src/stellar/submit.ts) se traduce como con el esquema 1 y los textos del
+ * activo no lo nombran; `withErrorContext` lo corrige después.
+ */
 export function mapContractError(
   contract: ContractRole | "unknown",
   code: number,
   contractId?: string,
+  context?: ErrorContext,
 ): RelayerError {
-  const spec = contract !== "unknown" ? TABLES[contract]?.[code] : undefined;
+  let spec: ContractErrorSpec | undefined;
+  if (contract === "usdc_sac") spec = sacSpec(code, context?.assetCode);
+  else if (contract === "unknown") spec = undefined;
+  else if (context?.schema === 2) spec = isV2Contract(contract) ? v2Spec(contract, code) : undefined;
+  else spec = TABLES[contract]?.[code];
   const details: ErrorDetails = {
     contract,
     contractCode: code,
     ...(contractId ? { contractId } : {}),
     ...(spec ? { name: spec.name } : {}),
   };
-  if (spec) return new RelayerError(spec.code, spec.message, details);
-  return new RelayerError("CONTRACT_ERROR", `El contrato ${contract} devolvió el error #${code}.`, details);
+  const error = spec
+    ? new RelayerError(spec.code, spec.message, details)
+    : new RelayerError("CONTRACT_ERROR", `El contrato ${contract} devolvió el error #${code}.`, details);
+  ORIGINS.set(error, { kind: "contract", contract, code, contractId });
+  return error;
+}
+
+/**
+ * El mismo error, traducido con el esquema y el activo de la configuración.
+ * Solo cambia un error de contrato o de pago (los que salen de
+ * `mapContractError` y `mapPaymentOpResult`); cualquier otro sale tal cual.
+ */
+export function withErrorContext(e: RelayerError, context: ErrorContext): RelayerError;
+export function withErrorContext(e: unknown, context: ErrorContext): unknown;
+export function withErrorContext(e: unknown, context: ErrorContext): unknown {
+  if (!(e instanceof RelayerError)) return e;
+  const origin = ORIGINS.get(e);
+  if (origin === undefined) return e;
+  return origin.kind === "contract"
+    ? mapContractError(origin.contract, origin.code, origin.contractId, context)
+    : mapPaymentOpResult(origin.name, origin.raw, context);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -393,22 +613,36 @@ export function paymentOpResultName(result: xdr.TransactionResult): string | und
   }
 }
 
-/** Mapea el resultado de una operación `payment` a RelayerError. */
-export function mapPaymentOpResult(name: string, raw?: string): RelayerError {
+/**
+ * Mapea el resultado de una operación `payment` a RelayerError. Con `context`
+ * los textos nombran el activo; sin él, "el activo del faucet" (ver
+ * `assetMessages` y `withErrorContext`).
+ */
+export function mapPaymentOpResult(name: string, raw?: string, context?: ErrorContext): RelayerError {
+  const error = paymentError(name, raw, assetMessages(context?.assetCode));
+  ORIGINS.set(error, { kind: "payment", name, raw });
+  return error;
+}
+
+function paymentError(name: string, raw: string | undefined, asset: AssetMessages): RelayerError {
   const details: ErrorDetails = { opResult: name, ...(raw ? { txResult: raw } : {}) };
   switch (name) {
     case "paymentNoTrust":
-      return new RelayerError("NO_TRUSTLINE", "La cuenta destino no tiene trustline al USDC de Blend. La app debe crearla antes de pedir el faucet.", details);
+      return new RelayerError("NO_TRUSTLINE", asset.noTrustline, details);
     case "paymentUnderfunded":
-      return new RelayerError("FAUCET_EMPTY", "El faucet no tiene USDC suficiente. Hay que re-fondear la cuenta admin (ver runbook del README).", details);
+      return new RelayerError("FAUCET_EMPTY", asset.faucetEmpty, details);
     case "paymentNoDestination":
       return new RelayerError("ACCOUNT_NOT_FOUND", "La cuenta destino no existe en la red (fondéala primero con friendbot).", details);
     case "opNoAccount":
-      // opNoAccount = falta la cuenta ORIGEN de la operación (la admin del
-      // relayer), no el destino: es un fallo de despliegue, no del cliente.
-      return new RelayerError("INTERNAL", "La cuenta admin del relayer no existe en la red (relayer mal configurado).", details);
+      // opNoAccount = falta la cuenta ORIGEN de la operación (la cuenta firmante
+      // del relayer), no el destino: es un fallo de despliegue, no del cliente.
+      return new RelayerError(
+        "INTERNAL",
+        "La cuenta firmante del relayer (el admin en v1, el operador en v2) no existe en la red (relayer mal configurado).",
+        details,
+      );
     case "paymentNotAuthorized":
-      return new RelayerError("TRUSTLINE_DEAUTHORIZED", "La trustline USDC de la cuenta destino está desautorizada.", details);
+      return new RelayerError("TRUSTLINE_DEAUTHORIZED", asset.deauthorized, details);
     default:
       return new RelayerError("TX_FAILED", `La transacción falló on-chain (${name}).`, details);
   }
@@ -417,8 +651,8 @@ export function mapPaymentOpResult(name: string, raw?: string): RelayerError {
 /**
  * ¿La red rechazó la FIRMA del sobre? Tiene dos formas de decirlo:
  *  - `txBadAuth`: no hay firma válida para la cuenta origen (la clave del
- *    relayer no es firmante de la cuenta admin, tiene peso 0 o no llega al
- *    umbral bajo).
+ *    relayer no es firmante de la cuenta firmante —el admin en v1, el operador
+ *    en v2—, tiene peso 0 o no llega al umbral bajo).
  *  - `txFailed` con `opBadAuth`: la clave es firmante, pero su peso no alcanza
  *    el umbral de la operación (medio para `payment` e `invoke_host_function`).
  * En los dos casos el fallo es del despliegue (clave rotada o mal configurada),
@@ -439,7 +673,7 @@ export function mapBadAuthResult(result: xdr.TransactionResult, details?: ErrorD
   }
   return new RelayerError(
     "UNAUTHORIZED_ADMIN",
-    "La clave del relayer no está autorizada para firmar por la cuenta admin (clave rotada o relayer mal configurado).",
+    "La clave del relayer no está autorizada para firmar por la cuenta firmante (el admin en v1, el operador en v2): clave rotada o relayer mal configurado.",
     { ...codes, ...details },
   );
 }

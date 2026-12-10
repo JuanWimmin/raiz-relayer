@@ -197,7 +197,7 @@ Opcionales (default entre paréntesis):
 | `FAUCET_PER_IP_DAILY` | `10` | Cupo diario **por IP** del faucet (misma clave de IP que el limitador por minuto) |
 | `REGISTER_PER_IP_DAILY` | `10` | Cupo diario por IP de `register-merchant` |
 | `REDEEM_FAILURES_PER_IP_PER_HOUR` | `10` | Canjes de invitación **rechazados** que se le admiten a una IP en una hora. Los que salen bien no cuentan |
-| `OPERATOR_KEYS` | `[]` | Llaves del operador: un arreglo JSON de `{ "id", "publicKey", "purpose": "invites", "status": "active" \| "retired" }`, hasta 32. Solo claves **públicas** (`G…`); con una secreta el proceso no arranca. Ver [Invitaciones](operations.md#invitaciones) |
+| `OPERATOR_KEYS` | `[]` | Llaves del operador: un arreglo JSON de `{ "id", "publicKey", "purpose": "invites" \| "registry" \| "credentials", "status": "active" \| "retired" }`, hasta 32. Solo claves **públicas** (`G…`); con una secreta el proceso no arranca. Cada propósito, con su propio par de claves. Ver [Llaves del operador y sus propósitos](operations.md#llaves-del-operador-y-sus-propósitos) |
 | `VAULT_PER_IP_DAILY` | `20` | Cupo diario por IP conjunto de `vault/*` (deposit + redeem) |
 | `VAULT_ENDPOINTS_ENABLED` | `true` | `false` → `/v1/vault/*` responde 404 |
 | `LOG_LEVEL` | `info` | pino (`fatal…trace`, `silent`) |
@@ -292,6 +292,12 @@ Lo que hace esta versión con un archivo de esquema 2, y lo que todavía no:
 
 - Firma por la cuenta del operador, verifica esa clave al arrancar y en `/v1/health`, y el faucet
   paga desde esa cuenta, con el activo de `asset`.
+- Traduce los errores de los contratos de v2 con su tabla de vectores, `config/vectors/errors.json`
+  ([la tabla](api.md#errores-de-los-contratos-de-v2)). La lee al arrancar: si falta, o si su
+  SHA-256 no es el que espera la versión, no arranca. Va en la imagen, dentro de `config/`; quien
+  monte otro `config/` encima tiene que llevarla.
+- Da de alta territorios en el Pool: `POST /v1/operator/territories`, firmada con una llave
+  `registry` ([cómo](operations.md#dar-de-alta-un-territorio-v2)).
 - El [índice de eventos](operations.md#las-fuentes-de-v2) lee los contratos v2: los pagos del Pool,
   las ejecuciones del Treasury y las credenciales de Governance, con sus decodificadores de v2.
   `GET /v1/events` sirve los pagos y las ejecuciones, no las credenciales, y
@@ -539,8 +545,10 @@ el contenedor. `docker compose restart` **no** relee `.env`.
 
 ## Rotación de la llave del operador
 
-Las llaves del operador firman la emisión y la revocación de invitaciones. Puede haber varias
-activas a la vez (hasta 32). Para cambiar una sin cortar a nadie:
+Las llaves del operador firman la emisión y la revocación de invitaciones (las `invites`) y, con un
+despliegue de esquema 2, el alta de territorios (las `registry`). Puede haber varias activas a la
+vez (hasta 32). Para cambiar una de invitaciones sin cortar a nadie (una `registry` se cambia igual,
+sin el paso 4: no deja códigos pendientes):
 
 1. En la máquina del operador, crea la llave nueva: `node dist/cli.js invites keygen --out <archivo nuevo>`.
 2. Añade su entrada pública a `OPERATOR_KEYS` **dejando la anterior como `active`**, y aplica el

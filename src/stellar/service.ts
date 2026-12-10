@@ -19,6 +19,10 @@
  * Los ScVal se construyen en el preflight (pueden lanzar VALIDATION_ERROR);
  * el `build` que recibe la cola solo arma la TransactionBuilder con la cuenta
  * fresca. Fees como en la app: 500_000 stroops para Soroban, 1_000 clásico.
+ *
+ * Un error de contrato o de pago sale de aquí traducido con el esquema del
+ * despliegue y el activo de la configuración (`withErrorContext`, ver
+ * src/errors.ts): submit.ts traduce sin saberlos, y no se toca.
  */
 import {
   Account,
@@ -32,7 +36,7 @@ import {
   type xdr,
 } from "@stellar/stellar-sdk";
 import type { Config } from "../config.js";
-import { RelayerError } from "../errors.js";
+import { RelayerError, assetMessages, errorContext, withErrorContext } from "../errors.js";
 import { createResolver } from "../journal/resolve.js";
 import type { Journal } from "../journal/store.js";
 import type { Logger } from "../logger.js";
@@ -43,6 +47,7 @@ import type {
   HealthSnapshot,
   MintResidentInput,
   RegisterMerchantInput,
+  RegisterTerritoryInput,
   ServiceHooks,
   StellarService,
   SubmitResult,
@@ -56,6 +61,7 @@ import {
   bytes32ToScVal,
   i128ToScVal,
   merchantDataToScVal,
+  stringToScVal,
   stroopsToDecimal,
 } from "./encode.js";
 import {
@@ -67,6 +73,7 @@ import {
   merchantExists,
   networkInfo,
   signerAssetBalanceStroops,
+  territoryExists,
 } from "./reads.js";
 import { verifySignerAuthority } from "./signer.js";
 import { submitTransaction, type SubmitDeps, type SubmitSpec } from "./submit.js";
@@ -106,6 +113,8 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
   const signerAccount = config.signerAccount;
   const faucetAsset = new Asset(config.asset.code, config.asset.issuer);
   const assetName = `${config.asset.code}:${config.asset.issuer}`;
+  const errorCtx = errorContext(config);
+  const assetTexts = assetMessages(config.asset.code);
 
   const submitDeps: SubmitDeps = { rpc: clients.rpc, keypair: signerKeypair, config, logger };
 
@@ -188,7 +197,13 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
         // Si el sobre quedó sin resultado, se sigue preguntando por él sin
         // esperar a que llegue otra petición.
         if (journal?.pendingAttempt() !== undefined) settleInBackground();
-        throw e;
+        // submit.ts traduce los errores de contrato y de pago sin saber el
+        // esquema ni el activo: aquí se traducen con ellos, antes de que el
+        // error llegue a la respuesta y al diario de tareas. Va aquí, y no en
+        // un `.catch` de la cola, para no añadir un salto de promesa: el orden
+        // entre esta respuesta y la resolución del sobre en segundo plano no
+        // cambia.
+        throw withErrorContext(e, errorCtx);
       }
     }, label);
   };
@@ -212,6 +227,19 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
         });
       }
       return run(sorobanSpec(config.contracts.pool, "register_merchant", [data]), hooks);
+    },
+
+    async registerTerritory(input: RegisterTerritoryInput, hooks?: ServiceHooks): Promise<SubmitResult> {
+      // `register_territory(id, name)` de v2: la autoriza `require_operator`,
+      // que mira la cuenta del operador, el origen de la transacción.
+      const id = bytes32ToScVal(bytes32FromHex(input.territoryId));
+      const name = stringToScVal(input.name);
+      // Lectura previa, fuera de la cola: un territorio que ya existe se
+      // responde aquí, sin registrar la tarea ni firmar nada.
+      if (await territoryExists(clients.rpc, config, input.territoryId, logger)) {
+        throw new RelayerError("TERRITORY_EXISTS", "El territorio ya está registrado en el Pool.", { territoryId: input.territoryId });
+      }
+      return run(sorobanSpec(config.contracts.pool, "register_territory", [id, name]), hooks);
     },
 
     async mintResident(input: MintResidentInput, hooks?: ServiceHooks): Promise<SubmitResult> {
@@ -249,30 +277,20 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
           });
         }
         if (!info.trustline) {
-          throw new RelayerError(
-            "NO_TRUSTLINE",
-            `La cuenta destino no tiene trustline al ${config.asset.code} del faucet. La app debe crearla antes de pedir el faucet.`,
-            { address, asset: assetName },
-          );
+          throw new RelayerError("NO_TRUSTLINE", assetTexts.noTrustline, { address, asset: assetName });
         }
         if (!info.trustline.authorized) {
-          throw new RelayerError("TRUSTLINE_DEAUTHORIZED", `La trustline ${config.asset.code} de la cuenta destino está desautorizada.`, {
-            address,
-          });
+          throw new RelayerError("TRUSTLINE_DEAUTHORIZED", assetTexts.deauthorized, { address });
         }
       }
 
       const balance = await signerAssetBalanceStroops(clients.horizon, config, logger);
       if (balance < amount) {
         logger.error({ signerAssetStroops: balance.toString(), needed: amount.toString() }, "faucet: sin fondos");
-        throw new RelayerError(
-          "FAUCET_EMPTY",
-          `El faucet no tiene ${config.asset.code} suficiente. Hay que re-fondear la cuenta firmante (el admin en v1, el operador en v2; ver el runbook).`,
-          {
-            signerAssetStroops: balance.toString(),
-            amountStroops: amount.toString(),
-          },
-        );
+        throw new RelayerError("FAUCET_EMPTY", assetTexts.faucetEmpty, {
+          signerAssetStroops: balance.toString(),
+          amountStroops: amount.toString(),
+        });
       }
 
       let spec: SubmitSpec;

@@ -44,6 +44,9 @@ RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 
 COPY --from=build /app/dist ./dist
 # deployments.testnet.json: IDs de contratos + G… pública del admin (no es secreto).
+# vectors/errors.json: los errores de los contratos de v2. src/errorVectors.ts lo
+# busca en ../config desde dist/ y comprueba su SHA-256: sin él, un despliegue de
+# esquema 2 no arranca.
 COPY config ./config
 COPY LICENSE NOTICE ./
 

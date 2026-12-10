@@ -73,6 +73,7 @@ function okWith<T>(value: T) {
 function fakeService(overrides: Partial<StellarService> = {}): StellarService {
   return {
     registerMerchant: vi.fn(okWith(TX)),
+    registerTerritory: vi.fn(okWith(TX)),
     mintResident: vi.fn(okWith(TX)),
     faucet: vi.fn(okWith(FAUCET_TX)),
     vaultDeposit: vi.fn(okWith(TX)),

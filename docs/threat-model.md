@@ -25,7 +25,7 @@ fuera ha revisado este diseño ni este código.
 |---|---|---|
 | Cualquiera en internet | Nada: los endpoints de la app no piden credenciales | Lo que dice [Qué puede hacer cualquiera](#qué-puede-hacer-cualquiera), dentro de los cupos |
 | Quien tiene un código de invitación | El código, que es al portador | Canjearlo una vez, para la dirección que quiera, en el territorio del código |
-| El operador | La clave secreta de una llave de `OPERATOR_KEYS`, en su máquina | Emitir, consultar y revocar invitaciones. No puede firmar transacciones ni leer la base |
+| El operador | La clave secreta de una llave de `OPERATOR_KEYS`, en su máquina | Con una llave `invites`, emitir, consultar y revocar invitaciones; con una `registry` y un despliegue de esquema 2, dar de alta territorios, que el relayer registra firmando por la cuenta firmante ([propósitos](operations.md#llaves-del-operador-y-sus-propósitos)). No puede firmar transacciones ni leer la base |
 | Quien opera el relayer | La máquina, el volumen y `RELAYER_SIGNER_SECRET` | Todo lo que puede el relayer, y firmar por la cuenta firmante sin pasar por él (en v1, la cuenta admin). Contra esta persona no hay defensa: lo que hay es registro, la [auditoría](operations.md#auditoría) encadenada, con su punto de control en `/v1/health` |
 | El RPC y Horizon de testnet | Lo que el relayer les pregunta | Se confía en lo que responden. El relayer no decide que un sobre «no se aplicó» sin una prueba suya ([cómo se decide](operations.md#cómo-se-decide-qué-pasó-con-un-sobre)) |
 | GitHub | Actions construye y firma la imagen; GHCR la guarda | Se confía en ellos para la procedencia. Lo que puede comprobar quien recibe una versión está en [`docs/build.md`](build.md) |
@@ -104,8 +104,8 @@ falla.
 
 | ID | Afirmación | Dónde se prueba |
 |---|---|---|
-| TM-OP-01 | Sin firma, con firma inválida o con llave desconocida: 401 | `test/cli/invites.test.ts`, `test/operator/auth.test.ts`, `test/operator/routes.test.ts` |
-| TM-OP-02 | Un nonce repetido o un timestamp fuera de ventana se rechazan | `test/maintenance.test.ts`, `test/operator/auth.test.ts`, `test/operator/routes.test.ts` |
+| TM-OP-01 | Sin firma, con firma inválida o con llave desconocida: 401 | `test/cli/invites.test.ts`, `test/operator/auth.test.ts`, `test/operator/routes.test.ts`, `test/operator/territories.test.ts` |
+| TM-OP-02 | Un nonce repetido o un timestamp fuera de ventana se rechazan | `test/maintenance.test.ts`, `test/operator/auth.test.ts`, `test/operator/routes.test.ts`, `test/operator/territories.test.ts` |
 | TM-OP-03 | Una firma válida para otra audiencia, otra ruta u otro cuerpo se rechaza | `test/adversarial/operador.test.ts`, `test/cli/invitesHttp.test.ts`, `test/operator/auth.test.ts`, `test/operator/routes.test.ts` |
 | TM-OP-04 | Una llave retirada no emite ni revoca, y no puede reactivarse por configuración | `test/operator/auth.test.ts`, `test/operator/keys.test.ts`, `test/operator/routes.test.ts` |
 
@@ -115,7 +115,7 @@ falla.
 |---|---|---|
 | TM-DUR-01 | Migración: de vacío a la última versión; repetirla no cambia nada; un checksum alterado se detecta; una base de versión anterior migra con sus filas | `test/db/migrate.test.ts` |
 | TM-DUR-02 | Cupos, idempotencia, diario, invitaciones y cursor sobreviven a un reinicio, incluido un `SIGKILL` real del proceso | `test/durability.test.ts`, `test/events/durability.test.ts`, `test/events/indexer.test.ts`, `test/events/store.test.ts`, `test/invites/redeem.test.ts`, `test/journal/requests.test.ts`, `test/journal/sigkill.test.ts`, `test/journal/store.test.ts` |
-| TM-DUR-03 | Matriz de puntos de caída: como mucho una aplicación en cadena por tarea, y el reintento con la misma llave devuelve lo que pasó en la cadena | `test/journal/crashMatrix.test.ts`, `test/journal/requests.test.ts`, `test/journal/sigkill.test.ts`, `test/journal/startup.test.ts`, `test/journal/store.test.ts`, `test/maintenance.test.ts` |
+| TM-DUR-03 | Matriz de puntos de caída: como mucho una aplicación en cadena por tarea, y el reintento con la misma llave devuelve lo que pasó en la cadena | `test/journal/crashMatrix.test.ts`, `test/journal/requests.test.ts`, `test/journal/sigkill.test.ts`, `test/journal/startup.test.ts`, `test/journal/store.test.ts`, `test/maintenance.test.ts`, `test/operator/territories.test.ts` |
 | TM-DUR-04 | Respaldo y restauración: la instantánea conocida verifica su checksum y deja las filas exactas esperadas | `test/adversarial/durabilidad.test.ts`, `test/db/backup.test.ts` |
 | TM-DUR-05 | Nunca se construye un segundo envelope mientras el primero pueda aplicarse; "no aplicado" solo se declara con prueba | `test/adversarial/envio.test.ts`, `test/db/migrate.test.ts`, `test/journal/requests.test.ts`, `test/journal/resolve.test.ts`, `test/journal/startup.test.ts`, `test/journal/store.test.ts`, `test/reads.test.ts`, `test/routes.test.ts`, `test/submit.test.ts` |
 

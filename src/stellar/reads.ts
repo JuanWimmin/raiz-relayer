@@ -6,7 +6,8 @@
  * de rate-limit. Dos fuentes:
  *  - Horizon para cuentas clásicas (existencia, trustline del activo, balances):
  *    es la API que la app ya usa para el historial y no depende de TTLs.
- *  - RPC por simulación para estado de contratos (`Pool.get_merchant`).
+ *  - RPC por simulación para estado de contratos (`Pool.get_merchant`,
+ *    `Pool.get_territory` de v2).
  *    OJO (CLAUDE.md): una lectura sobre entradas con TTL vencido la trata el
  *    host como restore. Para una LECTURA eso significa que la entrada existe
  *    (archivada): se responde con el dato, no con RESTORE_REQUIRED, que se
@@ -17,13 +18,18 @@
  * Ningún mensaje crudo de red llega al cliente: los RPC_UNREACHABLE llevan
  * solo `{ stage }` en details —más un `reason` de lista cerrada en
  * `networkInfo`— y el texto del error va al log.
+ *
+ * Un error de contrato de una lectura se traduce con el esquema del despliegue
+ * (src/errors.ts): "no existe" se reconoce por el NOMBRE del error, que es el
+ * mismo con los dos esquemas aunque cambie su número (MerchantNotFound es el
+ * #4 del Pool de v1 y el #104 del de v2).
  */
 import { BASE_FEE, Contract, Keypair, NotFoundError, TransactionBuilder, rpc as sdkRpc, xdr, type Horizon } from "@stellar/stellar-sdk";
 import type { AssetConfig, Config } from "../config.js";
-import { RelayerError, mapContractError, parseContractError } from "../errors.js";
+import { RelayerError, errorContext, mapContractError, parseContractError, withErrorContext } from "../errors.js";
 import type { ChainHistory } from "../journal/resolve.js";
 import type { Logger } from "../logger.js";
-import { addressToScVal } from "./encode.js";
+import { addressToScVal, bytes32FromHex, bytes32ToScVal } from "./encode.js";
 import { simulationErrorToRelayerError, type RpcLike } from "./submit.js";
 
 /** Subconjunto de Horizon.Server que usamos; en tests se inyecta un falso. */
@@ -79,8 +85,6 @@ export interface HorizonAccountInfo {
   trustline?: { authorized: boolean; balance: string };
 }
 
-/** Código Pool::Error::MerchantNotFound (contracts/pool/src/lib.rs). */
-const POOL_MERCHANT_NOT_FOUND = 4;
 const DECIMAL_RE = /^(\d+)(?:\.(\d{1,7}))?$/;
 
 /**
@@ -332,41 +336,69 @@ export async function assertCanMintResident(
     );
   }
   if (sdkRpc.Api.isSimulationError(sim)) {
-    throw simulationErrorToRelayerError(sim, governance, config, logger, "mint_resident (lectura previa)");
+    const error = simulationErrorToRelayerError(sim, governance, config, logger, "mint_resident (lectura previa)");
+    throw withErrorContext(error, errorContext(config));
   }
 }
 
 /**
- * ¿Existe ya el comercio en el Pool? Simula `get_merchant(address)`:
+ * ¿Existe en el Pool lo que lee `method`? Simula la lectura:
  * OK → true · restore requerido → true (existe, archivado) ·
- * Pool #4 (MerchantNotFound) → false · otro error → como submit.
+ * el error del Pool que se llama `notFound` → false · otro error → como submit.
  */
-export async function merchantExists(
+async function poolEntryExists(
   rpc: RpcLike,
   config: Config,
-  address: string,
-  logger?: Logger,
+  method: string,
+  args: () => xdr.ScVal[],
+  notFound: string,
+  logger: Logger | undefined,
+  logFields: Record<string, string>,
 ): Promise<boolean> {
   const pool = config.contracts.pool;
-  const sim = await simulateCall(rpc, config, pool, "get_merchant", [addressToScVal(address)], logger);
+  const sim = await simulateCall(rpc, config, pool, method, args(), logger);
 
   if (sdkRpc.Api.isSimulationRestore(sim)) {
-    // El host pide restaurar la entrada del comercio: la lectura en sí fue OK,
-    // luego el comercio EXISTE (con TTL vencido). Para un preflight eso es
-    // suficiente; RESTORE_REQUIRED se reserva para el submit.
-    logger?.warn({ contractId: pool, address }, "get_merchant: entrada archivada (TTL vencido); se trata como existente");
+    // El host pide restaurar la entrada: la lectura en sí fue OK, luego la
+    // entrada EXISTE (con TTL vencido). Para un preflight eso es suficiente;
+    // RESTORE_REQUIRED se reserva para el submit.
+    logger?.warn({ contractId: pool, ...logFields }, `${method}: entrada archivada (TTL vencido); se trata como existente`);
     return true;
   }
   if (sdkRpc.Api.isSimulationError(sim)) {
     const parsed = parseContractError(sim, pool);
     if (parsed) {
       const role = config.rolesByAddress[parsed.contractId] ?? "unknown";
-      if (role === "pool" && parsed.code === POOL_MERCHANT_NOT_FOUND) return false;
-      throw mapContractError(role, parsed.code, parsed.contractId);
+      const error = mapContractError(role, parsed.code, parsed.contractId, errorContext(config));
+      if (role === "pool" && error.details?.["name"] === notFound) return false;
+      throw error;
     }
-    throw simulationErrorToRelayerError(sim, pool, config, logger, "get_merchant");
+    throw simulationErrorToRelayerError(sim, pool, config, logger, method);
   }
   return true;
+}
+
+/**
+ * ¿Existe ya el comercio en el Pool? Simula `get_merchant(address)`:
+ * OK → true · restore requerido → true (existe, archivado) ·
+ * MerchantNotFound del Pool (#4 en v1, #104 en v2) → false · otro error → como submit.
+ */
+export function merchantExists(rpc: RpcLike, config: Config, address: string, logger?: Logger): Promise<boolean> {
+  // Sin `async`: devuelve la promesa de `poolEntryExists` tal cual, sin un salto
+  // de promesa más que cuando la lectura vivía aquí. Los argumentos se arman
+  // dentro, así que una dirección inválida sigue saliendo como promesa rechazada.
+  return poolEntryExists(rpc, config, "get_merchant", () => [addressToScVal(address)], "MerchantNotFound", logger, { address });
+}
+
+/**
+ * ¿Existe ya el territorio en el Pool de v2? Simula `get_territory(id)`:
+ * OK → true · restore requerido → true (existe, archivado) ·
+ * TerritoryNotFound (#102) → false · otro error → como submit.
+ */
+export function territoryExists(rpc: RpcLike, config: Config, territoryId: string, logger?: Logger): Promise<boolean> {
+  return poolEntryExists(rpc, config, "get_territory", () => [bytes32ToScVal(bytes32FromHex(territoryId))], "TerritoryNotFound", logger, {
+    territoryId,
+  });
 }
 
 /**

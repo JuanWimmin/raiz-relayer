@@ -5,11 +5,12 @@
  *   GET  /v1/operator/invites          ?batchId= &issuerKeyId= &status= &after= &limit=
  *   POST /v1/operator/invites/revoke   { ids[] } | { batchId } | { issuerKeyId } | { all: true }
  *
- * Todas van firmadas con una llave del operador (src/operator/auth.ts) y sin
- * firma válida responden 401 `OPERATOR_UNAUTHORIZED`, siempre con el mismo
- * mensaje. El motivo queda en el log. Si la petición nombra una llave que
- * consta, queda además en la auditoría, con un tope por llave y hora para que
- * desde fuera no se pueda inflar.
+ * Todas van firmadas con una llave del operador de propósito `invites`
+ * (src/operator/auth.ts) y sin firma válida responden 401
+ * `OPERATOR_UNAUTHORIZED`, siempre con el mismo mensaje. El motivo queda en el
+ * log. Si la petición nombra una llave que consta, queda además en la
+ * auditoría, con un tope por llave y hora para que desde fuera no se pueda
+ * inflar. Todo eso lo monta src/routes/signed.ts, común a las rutas firmadas.
  *
  * La emisión no recibe ni devuelve códigos: el operador los genera en su
  * máquina y sube solo sus hashes. El cuerpo es estricto: un campo de más (un
@@ -24,18 +25,15 @@
  * Y vale solo para ellos, en cualquier método: una consulta (GET) que llega con
  * cuerpo, que Fastify no lee, se rechaza con el mismo 401.
  */
-import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { FastifyInstance } from "fastify";
 import type { RouteContext } from "../app.js";
-import { RelayerError } from "../errors.js";
 import type { Invite } from "../invites/store.js";
 import { OPERATOR_PURPOSE_INVITES } from "../operator/keys.js";
 import { issueInvitesBody, listInvitesQuery, parseBody, parseQuery, revokeInvitesBody } from "../schemas.js";
+import { OPERATOR_BODY_LIMIT_BYTES, mountSignedContext } from "./signed.js";
 
-/** Tope del cuerpo en las rutas del operador: un lote de 500 hashes ocupa unos 34 KB. */
-export const OPERATOR_BODY_LIMIT_BYTES = 64 * 1024;
-export const OPERATOR_UNAUTHORIZED_MESSAGE = "Petición de operador no autorizada.";
+export { OPERATOR_BODY_LIMIT_BYTES, OPERATOR_UNAUTHORIZED_MESSAGE } from "./signed.js";
 
-const NO_BODY = new Uint8Array();
 const seconds = (ms: number | null): number | null => (ms === null ? null : Math.floor(ms / 1000));
 
 /** Lo que el operador ve de una invitación. */
@@ -60,77 +58,10 @@ function describe(invite: Invite, now: number) {
   };
 }
 
-/**
- * Los bytes del cuerpo que llegaron: los que la firma tiene que cubrir. Si la
- * petición anuncia un cuerpo (`Transfer-Encoding`, o un `Content-Length` que no
- * es cero) y Fastify no lo leyó —no lee el de un GET—, devuelve `null` y la
- * firma no vale: así una petición firmada para el cuerpo vacío no pasa con otro
- * cuerpo pegado. Es la misma condición con la que Fastify decide que un POST no
- * trae cuerpo.
- */
-function receivedBody(req: FastifyRequest): Uint8Array | null {
-  if (Buffer.isBuffer(req.body)) return req.body;
-  const length = req.headers["content-length"];
-  const announced = req.headers["transfer-encoding"] !== undefined || (length !== undefined && length !== "0");
-  return announced ? null : NO_BODY;
-}
-
-/** El cuerpo ya autenticado, como JSON. */
-function jsonBody(req: FastifyRequest): unknown {
-  const invalid = (): RelayerError => new RelayerError("VALIDATION_ERROR", "Body inválido: se esperaba JSON bien formado.");
-  if (!Buffer.isBuffer(req.body) || req.body.length === 0) throw invalid();
-  try {
-    return JSON.parse(req.body.toString("utf8")) as unknown;
-  } catch {
-    throw invalid();
-  }
-}
-
 export function registerOperatorRoutes(scope: FastifyInstance, ctx: RouteContext): void {
-  const { state, limits, operatorAuth, now } = ctx;
+  const { state, now } = ctx;
   const invites = state.invites;
-  const signedBy = new WeakMap<FastifyRequest, string>();
-
-  /* Venga con el Content-Type que venga, el cuerpo se queda en bytes. */
-  scope.removeAllContentTypeParsers();
-  scope.addContentTypeParser("*", { parseAs: "buffer", bodyLimit: OPERATOR_BODY_LIMIT_BYTES }, (_req, body, done) => {
-    done(null, body);
-  });
-
-  scope.addHook("preHandler", async (req) => {
-    const result = operatorAuth.verify(
-      { method: req.method, path: req.url, headers: req.headers, body: receivedBody(req) },
-      OPERATOR_PURPOSE_INVITES,
-    );
-    if (result.ok) {
-      signedBy.set(req, result.keyId);
-      return;
-    }
-    /* `keyId` solo viene si es una llave que consta: lo que mandó el cliente no se copia al log. */
-    req.log.warn({ reason: result.reason, keyId: result.keyId }, "petición de operador rechazada");
-    const keyId = result.keyId;
-    if (keyId !== null) {
-      const audited = limits.operatorRejectionsAudited(keyId);
-      state.atomic(() => {
-        if (!audited.consume().allowed) return;
-        state.audit.append({
-          kind: "operator.rejected",
-          actor: "client",
-          subject: `key:${keyId}`,
-          requestId: req.id,
-          detail: { reason: result.reason, method: req.method, route: req.routeOptions.url ?? null },
-        });
-      });
-    }
-    throw new RelayerError("OPERATOR_UNAUTHORIZED", OPERATOR_UNAUTHORIZED_MESSAGE);
-  });
-
-  /** La llave que firmó la petición. Sin ella no se llega a ningún handler. */
-  const keyOf = (req: FastifyRequest): string => {
-    const keyId = signedBy.get(req);
-    if (keyId === undefined) throw new RelayerError("OPERATOR_UNAUTHORIZED", OPERATOR_UNAUTHORIZED_MESSAGE);
-    return keyId;
-  };
+  const { keyOf, jsonBody } = mountSignedContext(scope, ctx, OPERATOR_PURPOSE_INVITES);
 
   scope.post("/v1/operator/invites", { bodyLimit: OPERATOR_BODY_LIMIT_BYTES }, async (req) => {
     const issuerKeyId = keyOf(req);

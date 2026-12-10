@@ -39,6 +39,14 @@ export interface MintResidentInput {
   barrioId: string;
 }
 
+/** El alta de un territorio en el Pool de v2 (`register_territory`). */
+export interface RegisterTerritoryInput {
+  /** hex de 64 chars en minúsculas (BytesN<32>): `SHA-256("raiz/territory/<slug>")`. */
+  territoryId: string;
+  /** De 2 a 40 caracteres (puntos de código), como lo pide el Pool. */
+  name: string;
+}
+
 export interface FaucetInput {
   address: string;
 }
@@ -121,6 +129,8 @@ export interface ServiceHooks {
 
 export interface StellarService {
   registerMerchant(input: RegisterMerchantInput, hooks?: ServiceHooks): Promise<SubmitResult>;
+  /** Solo con el esquema 2: el Pool de v1 no tiene territorios. Lo firma la cuenta del operador. */
+  registerTerritory(input: RegisterTerritoryInput, hooks?: ServiceHooks): Promise<SubmitResult>;
   mintResident(input: MintResidentInput, hooks?: ServiceHooks): Promise<SubmitResult>;
   faucet(input: FaucetInput, hooks?: ServiceHooks): Promise<FaucetResult>;
   vaultDeposit(input: VaultDepositInput, hooks?: ServiceHooks): Promise<SubmitResult>;

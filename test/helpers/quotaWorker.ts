@@ -37,6 +37,7 @@ async function accepted<T>(value: T, hooks?: ServiceHooks): Promise<T> {
 }
 const service: StellarService = {
   registerMerchant: (_input, hooks) => accepted(TX, hooks),
+  registerTerritory: (_input, hooks) => accepted(TX, hooks),
   mintResident: (_input, hooks) => accepted(TX, hooks),
   faucet: (_input, hooks) => accepted({ ...TX, amountStroops: "200000000", asset: "USDC:G", method: "payment" as const }, hooks),
   vaultDeposit: (_input, hooks) => accepted(TX, hooks),
