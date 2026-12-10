@@ -85,7 +85,7 @@ export function issueCodes<N extends number = 1>(
 }
 
 export interface SignedRequestOptions {
-  /** `<red>:<cuenta admin>` del relayer al que va la petición. */
+  /** `<red>:<cuenta firmante>` del relayer al que va la petición (el admin en v1, el operador en v2). */
   audience: string;
   keypair?: Keypair;
   keyId?: string;

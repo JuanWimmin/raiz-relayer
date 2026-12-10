@@ -64,10 +64,10 @@ export interface VaultRedeemInput {
 export interface HealthSnapshot {
   protocolVersion: number;
   latestLedger: number;
-  /** Balance USDC (stroops) de la cuenta admin, como string decimal. */
-  adminUsdcStroops: string;
+  /** Saldo (stroops) del activo del faucet en la cuenta firmante, como string decimal. */
+  signerAssetStroops: string;
   /**
-   * ¿La clave con la que firma el relayer puede firmar por la cuenta admin
+   * ¿La clave con la que firma el relayer puede firmar por la cuenta firmante
    * (firmante de la cuenta con peso suficiente)? `null` = no se pudo verificar.
    */
   signerAuthorized: boolean | null;

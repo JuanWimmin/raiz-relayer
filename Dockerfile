@@ -9,8 +9,8 @@
 #
 # Dos etapas: `build` compila TypeScript con las devDependencies; `runtime` solo
 # lleva las dependencias de producción, dist/ y config/.
-# No hay secretos aquí ni en la imagen: RELAYER_ADMIN_SECRET llega SIEMPRE por
-# variable de entorno en tiempo de ejecución.
+# No hay secretos aquí ni en la imagen: RELAYER_SIGNER_SECRET (o RELAYER_ADMIN_SECRET,
+# su nombre hasta la 0.4.0) llega SIEMPRE por variable de entorno en tiempo de ejecución.
 # `npm ci` corre con --ignore-scripts en las dos etapas: ningún paquete ejecuta
 # código propio al instalarse. Ninguna dependencia de producción lo necesita.
 # ──────────────────────────────────────────────────────────────────────────────

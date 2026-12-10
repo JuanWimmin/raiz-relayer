@@ -12,7 +12,7 @@
  *   raiz-relayer audit tail         los últimos eventos de auditoría
  *
  * Estos no cargan la configuración del servidor: no firman nada y no necesitan
- * RELAYER_ADMIN_SECRET. Solo leen `DATABASE_PATH` (o `--db`) y no tocan la
+ * RELAYER_SIGNER_SECRET. Solo leen `DATABASE_PATH` (o `--db`) y no tocan la
  * red: lo que pasó con una transacción lo comprueba quien opera, en un
  * explorador, antes de cerrarla.
  *

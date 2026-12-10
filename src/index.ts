@@ -9,10 +9,11 @@
  * proceso sale con 1; y se cierran en el diario las tareas que el proceso
  * anterior dejó abiertas sin ningún sobre en vuelo) → verificación
  * on-chain del firmante (¿la clave configurada puede firmar por la cuenta
- * admin?; si no, el proceso se niega a arrancar) → servicio Stellar → app HTTP
- * (si quedó un sobre firmado sin resultado, se le pregunta a la red antes de
- * firmar nada más) → listen → índice de eventos (lee del RPC cada pocos
- * segundos; no firma y no pasa por la cola). Apagado ordenado en
+ * firmante, el admin en v1 y el operador en v2?; si no, el proceso se niega a
+ * arrancar) → servicio Stellar → app HTTP (si quedó un sobre firmado sin
+ * resultado, se le pregunta a la red antes de firmar nada más) → listen →
+ * índice de eventos (lee del RPC cada pocos segundos; no firma y no pasa por
+ * la cola; con un despliegue de esquema 2 no tiene fuentes). Apagado ordenado en
  * SIGTERM/SIGINT: deja de
  * aceptar conexiones, drena la cola de transacciones y sale con 0. Las DOS
  * fases (cerrar el servidor HTTP + drenar la cola) comparten un único tope
@@ -26,7 +27,7 @@ import { isDbError } from "./db/errors.js";
 import { ensureSchemaReady } from "./db/migrate.js";
 import { type Db, openDatabase } from "./db/open.js";
 import { EventIndexer, scheduleEventIndex } from "./events/indexer.js";
-import { eventSourcesFor } from "./events/sources.js";
+import { EVENT_INDEX_NO_SOURCES_WARNING, configuredEventSources } from "./events/sources.js";
 import { recoverAtStartup, watchPending } from "./journal/startup.js";
 import type { RecoveryReport } from "./journal/store.js";
 import { createLogger, type Logger } from "./logger.js";
@@ -81,8 +82,8 @@ async function main(): Promise<void> {
 
   const pretty = Boolean(process.stdout.isTTY) && process.env.NODE_ENV !== "production";
   const logger = createLogger(config.logLevel, pretty);
-  /* Avisos de loadConfig (hoy solo uno: RELAYER_APP_KEY sigue definida y ya
-   * no se usa). Un `warn` por aviso, una vez, al arrancar. */
+  /* Avisos de loadConfig (variables que ya no se usan, o la clave con su
+   * nombre de la 0.4.0). Un `warn` por aviso, una vez, al arrancar. */
   for (const warning of warnings) logger.warn(warning);
 
   process.on("unhandledRejection", (reason) => {
@@ -156,20 +157,21 @@ async function main(): Promise<void> {
 
   const clients = createClients(config);
 
-  /* ¿La clave configurada PUEDE firmar por la cuenta admin? Sustituye a la
-   * antigua igualdad "el secret deriva a deployments.admin" (tras rotar la
-   * clave firma un firmante de la cuenta, no la maestra) con el mismo
-   * espíritu: nunca correr con una clave que no puede firmar por el admin.
-   * Solo una respuesta DEFINITIVA de Horizon impide arrancar. Si Horizon no
-   * contesta se arranca igual —un parpadeo suyo no debe dejar a Fly en
-   * crash-loop— y el estado queda "no verificado" (`signerAuthorized: null`)
-   * hasta que una lectura de /v1/health lo pueda comprobar. */
-  const keys = { admin: config.adminPublicKey, signer: config.signerPublicKey };
+  /* ¿La clave configurada PUEDE firmar por la cuenta firmante (el admin en
+   * v1, el operador en v2)? Sustituye a la antigua igualdad "el secret deriva
+   * a deployments.admin" (tras rotar la clave firma un firmante de la cuenta,
+   * no la maestra) con el mismo espíritu: nunca correr con una clave que no
+   * puede firmar por esa cuenta. Solo una respuesta DEFINITIVA de Horizon
+   * impide arrancar. Si Horizon no contesta se arranca igual —un parpadeo suyo
+   * no debe dejar a Fly en crash-loop— y el estado queda "no verificado"
+   * (`signerAuthorized: null`) hasta que una lectura de /v1/health lo pueda
+   * comprobar. */
+  const keys = { signerAccount: config.signerAccount, signer: config.signerPublicKey };
   const authority = await verifySignerAuthority(clients.horizon, config, { logger });
   if (authority.status === "unauthorized") {
     logger.fatal(
       { ...keys, reason: authority.reason },
-      `${authority.message} El relayer no arranca con una clave que no puede firmar por la cuenta admin.`,
+      `${authority.message} El relayer no arranca con una clave que no puede firmar por la cuenta firmante.`,
     );
     exitAfterFlush(logger, 1);
     return;
@@ -177,7 +179,7 @@ async function main(): Promise<void> {
   if (authority.status === "authorized") {
     logger.info(
       { ...keys, weight: authority.weight, required: authority.required },
-      "firmante verificado: puede firmar por la cuenta admin",
+      "firmante verificado: puede firmar por la cuenta firmante",
     );
   } else {
     logger.warn(keys, `${authority.message} Se arranca igualmente; /v1/health lo volverá a comprobar.`);
@@ -207,21 +209,28 @@ async function main(): Promise<void> {
   logger.info({ config: redactConfig(config) }, `raiz-relayer ${config.version} escuchando en ${config.host}:${config.port}`);
 
   /* Índice de eventos. Arranca cuando el relayer ya atiende: si el RPC tarda o
-   * no contesta, eso no retrasa nada. Solo lee, así que no pasa por la cola. */
-  const eventIndex = config.eventIndex.enabled
-    ? scheduleEventIndex(
-        new EventIndexer({
-          rpc: clients.rpc,
-          store: state.events,
-          sources: eventSourcesFor(config.deployments),
-          startLedger: config.eventIndex.startLedger,
-          logger,
-        }),
-        config.eventIndex.pollMs,
-      )
-    : undefined;
-  if (eventIndex === undefined) {
+   * no contesta, eso no retrasa nada. Solo lee, así que no pasa por la cola.
+   * Con un despliegue de esquema 2 no hay fuentes (src/events/sources.ts): no
+   * se programa nada, se dice una vez y `GET /v1/events` responde como un
+   * índice vacío. */
+  const eventSources = configuredEventSources(config);
+  const eventIndex =
+    config.eventIndex.enabled && eventSources.length > 0
+      ? scheduleEventIndex(
+          new EventIndexer({
+            rpc: clients.rpc,
+            store: state.events,
+            sources: eventSources,
+            startLedger: config.eventIndex.startLedger,
+            logger,
+          }),
+          config.eventIndex.pollMs,
+        )
+      : undefined;
+  if (!config.eventIndex.enabled) {
     logger.warn("índice de eventos apagado (EVENT_INDEX_ENABLED=false): GET /v1/events responde con lo que ya hubiera");
+  } else if (eventIndex === undefined) {
+    logger.warn({ deploymentsSchema: config.deploymentsSchema }, EVENT_INDEX_NO_SOURCES_WARNING);
   }
 
   let shuttingDown = false;

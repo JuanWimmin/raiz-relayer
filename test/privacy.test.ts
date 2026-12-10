@@ -7,6 +7,7 @@
  * el cliente haya escrito en la petición.
  */
 import net from "node:net";
+import { Keypair } from "@stellar/stellar-sdk";
 import type { InjectOptions } from "fastify";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { IGNORED_IP_HEADER_WARNING } from "../src/app.js";
@@ -417,5 +418,19 @@ describe("serializadores del logger", () => {
     expect(serializeSimulationError("")).toEqual({ hostError: null, omittedChars: 0 });
     expect(serializeSimulationError(undefined)).toEqual({ hostError: null, omittedChars: 0 });
     expect(serializeSimulationError({ error: MERCHANT_NAME })).toEqual({ hostError: null, omittedChars: 0 });
+  });
+});
+
+describe("lo que el logger redacta", () => {
+  it("la clave del relayer, con su nombre (RELAYER_SIGNER_SECRET) o con el de la 0.4.0, sale como [redactado]", () => {
+    const logs = captureLogs();
+    const secret = Keypair.random().secret();
+    const alias = Keypair.random().secret();
+
+    logs.logger.info({ env: { RELAYER_SIGNER_SECRET: secret, RELAYER_ADMIN_SECRET: alias } }, "entorno");
+
+    expect(logs.lines().map((line) => line["env"])).toEqual([{ RELAYER_SIGNER_SECRET: "[redactado]", RELAYER_ADMIN_SECRET: "[redactado]" }]);
+    expect(logs.text()).not.toContain(secret);
+    expect(logs.text()).not.toContain(alias);
   });
 });

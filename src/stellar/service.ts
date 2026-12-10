@@ -6,7 +6,7 @@
  *                   un 400/404/409/422 se responde sin esperar ni firmar nada.
  *   2. hooks.afterPreflight — la ruta consume aquí sus cupos de rate-limit
  *                   (si lanza RATE_LIMITED, no se envía nada).
- *   3. enqueue(submitTransaction) — la cola serializa los envíos del admin.
+ *   3. enqueue(submitTransaction) — la cola serializa los envíos de la cuenta firmante.
  *
  * Con diario de tareas (`deps.journal`, siempre en el servidor) hay dos reglas
  * más. Nada se firma sin dejar constancia: `afterPreflight` devuelve el diario
@@ -60,20 +60,20 @@ import {
 } from "./encode.js";
 import {
   VERIFIED_PROTOCOL,
-  adminUsdcBalanceStroops,
   assertCanMintResident,
   chainHistory,
   contractExists,
   loadHorizonAccount,
   merchantExists,
   networkInfo,
+  signerAssetBalanceStroops,
 } from "./reads.js";
 import { verifySignerAuthority } from "./signer.js";
 import { submitTransaction, type SubmitDeps, type SubmitSpec } from "./submit.js";
 
 export interface StellarServiceDeps {
   config: Config;
-  /** Clave que firma (la de RELAYER_ADMIN_SECRET): la maestra de la cuenta admin o un firmante suyo. */
+  /** Clave que firma (la de RELAYER_SIGNER_SECRET): la maestra de la cuenta firmante o un firmante suyo. */
   signerKeypair: Keypair;
   logger: Logger;
   clients?: Clients;
@@ -99,10 +99,13 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
   const { config, signerKeypair, logger } = deps;
   const clients = deps.clients ?? createClients(config);
   const queue = deps.queue ?? new SerialQueue({ cap: config.queueCap, jobTimeoutMs: config.jobTimeoutMs, logger });
-  // La CUENTA admin: origen de las transacciones y argumento `admin` de los
-  // contratos. Quien firma es `signerKeypair`, que puede ser otra clave.
-  const admin = config.adminPublicKey;
-  const usdcAsset = new Asset("USDC", config.usdcIssuer);
+  // La CUENTA firmante (el admin en v1, el operador en v2): origen de las
+  // transacciones y la cuenta con la que el relayer actúa en los contratos (el
+  // argumento `admin` de los métodos de v1). Quien firma es `signerKeypair`,
+  // que puede ser otra clave.
+  const signerAccount = config.signerAccount;
+  const faucetAsset = new Asset(config.asset.code, config.asset.issuer);
+  const assetName = `${config.asset.code}:${config.asset.issuer}`;
 
   const submitDeps: SubmitDeps = { rpc: clients.rpc, keypair: signerKeypair, config, logger };
 
@@ -132,7 +135,7 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
     });
   };
 
-  // ¿El firmante puede firmar por la cuenta admin? Último resultado
+  // ¿El firmante puede firmar por la cuenta firmante? Último resultado
   // VERIFICADO: parte del que deja el arranque y lo refresca cada lectura de
   // salud. null = todavía no se pudo comprobar.
   let signerAuthorized: boolean | null = deps.signerAuthorized ?? null;
@@ -214,7 +217,7 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
     async mintResident(input: MintResidentInput, hooks?: ServiceHooks): Promise<SubmitResult> {
       const resident = addressToScVal(input.address);
       const barrio = bytes32ToScVal(bytes32FromHex(input.barrioId));
-      const args = [addressToScVal(admin), resident, barrio];
+      const args = [addressToScVal(signerAccount), resident, barrio];
       // Lectura previa, fuera de la cola: si la dirección ya es residente (o el
       // territorio no tiene admin) se responde aquí, antes de `afterPreflight`.
       // El canje no llega a reservar su código ni a consumir cupo.
@@ -229,7 +232,7 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
 
       if (isContract) {
         // C…: cualquier strkey válida "parece" una smart account, pero el SAC
-        // transfiere a direcciones sin desplegar igual (USDC irrecuperable) y
+        // transfiere a direcciones sin desplegar igual (saldo irrecuperable) y
         // eso evadiría la ventana por address con C… aleatorios. Preflight de
         // existencia antes de nada.
         if (!(await contractExists(clients.rpc, address, logger))) {
@@ -239,32 +242,37 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
         }
       } else {
         // G…: Horizon nos dice de antemano lo que la op `payment` fallaría on-chain.
-        const info = await loadHorizonAccount(clients.horizon, address, config.usdcIssuer, logger);
+        const info = await loadHorizonAccount(clients.horizon, address, config.asset, logger);
         if (!info.exists) {
           throw new RelayerError("ACCOUNT_NOT_FOUND", "La cuenta destino no existe en la red (fondéala primero con friendbot).", {
             address,
           });
         }
         if (!info.trustline) {
-          throw new RelayerError("NO_TRUSTLINE", "La cuenta destino no tiene trustline al USDC de Blend. La app debe crearla antes de pedir el faucet.", {
-            address,
-            asset: `USDC:${config.usdcIssuer}`,
-          });
+          throw new RelayerError(
+            "NO_TRUSTLINE",
+            `La cuenta destino no tiene trustline al ${config.asset.code} del faucet. La app debe crearla antes de pedir el faucet.`,
+            { address, asset: assetName },
+          );
         }
         if (!info.trustline.authorized) {
-          throw new RelayerError("TRUSTLINE_DEAUTHORIZED", "La trustline USDC de la cuenta destino está desautorizada.", {
+          throw new RelayerError("TRUSTLINE_DEAUTHORIZED", `La trustline ${config.asset.code} de la cuenta destino está desautorizada.`, {
             address,
           });
         }
       }
 
-      const balance = await adminUsdcBalanceStroops(clients.horizon, config, logger);
+      const balance = await signerAssetBalanceStroops(clients.horizon, config, logger);
       if (balance < amount) {
-        logger.error({ adminUsdcStroops: balance.toString(), needed: amount.toString() }, "faucet: sin fondos");
-        throw new RelayerError("FAUCET_EMPTY", "El faucet no tiene USDC suficiente. Hay que re-fondear la cuenta admin (ver runbook del README).", {
-          adminUsdcStroops: balance.toString(),
-          amountStroops: amount.toString(),
-        });
+        logger.error({ signerAssetStroops: balance.toString(), needed: amount.toString() }, "faucet: sin fondos");
+        throw new RelayerError(
+          "FAUCET_EMPTY",
+          `El faucet no tiene ${config.asset.code} suficiente. Hay que re-fondear la cuenta firmante (el admin en v1, el operador en v2; ver el runbook).`,
+          {
+            signerAssetStroops: balance.toString(),
+            amountStroops: amount.toString(),
+          },
+        );
       }
 
       let spec: SubmitSpec;
@@ -273,7 +281,7 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
         // C… (smart account): no tiene trustline clásica, se transfiere vía SAC.
         method = "sac_transfer";
         spec = sorobanSpec(config.contracts.usdc_sac, "transfer", [
-          addressToScVal(admin),
+          addressToScVal(signerAccount),
           addressToScVal(address),
           i128ToScVal(amount),
         ]);
@@ -286,14 +294,14 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
           label: "faucet_payment",
           build: (account: Account) =>
             new TransactionBuilder(account, { fee: CLASSIC_FEE, networkPassphrase: config.networkPassphrase })
-              .addOperation(Operation.payment({ destination: address, asset: usdcAsset, amount: amountDecimal }))
+              .addOperation(Operation.payment({ destination: address, asset: faucetAsset, amount: amountDecimal }))
               .setTimeout(config.txTimeoutSeconds)
               .build(),
         };
       }
 
       // Lo que la respuesta añade al hash y al ledger se sabe ya: va con la tarea.
-      const extras = { amountStroops: amount.toString(), asset: `USDC:${config.usdcIssuer}`, method };
+      const extras = { amountStroops: amount.toString(), asset: assetName, method };
       const result = await run(spec, hooks, extras);
       return { ...result, ...extras };
     },
@@ -301,22 +309,22 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
     async vaultDeposit(input: VaultDepositInput, hooks?: ServiceHooks): Promise<SubmitResult> {
       const barrio = bytes32ToScVal(bytes32FromHex(input.barrioId));
       const amount = i128ToScVal(input.amountStroops);
-      return run(sorobanSpec(config.contracts.pool, "deposit_idle_to_vault", [addressToScVal(admin), barrio, amount]), hooks);
+      return run(sorobanSpec(config.contracts.pool, "deposit_idle_to_vault", [addressToScVal(signerAccount), barrio, amount]), hooks);
     },
 
     async vaultRedeem(input: VaultRedeemInput, hooks?: ServiceHooks): Promise<SubmitResult> {
       const barrio = bytes32ToScVal(bytes32FromHex(input.barrioId));
       const shares = i128ToScVal(input.shares);
-      return run(sorobanSpec(config.contracts.pool, "redeem_from_vault", [addressToScVal(admin), barrio, shares]), hooks);
+      return run(sorobanSpec(config.contracts.pool, "redeem_from_vault", [addressToScVal(signerAccount), barrio, shares]), hooks);
     },
 
     async health(): Promise<HealthSnapshot> {
-      const [net, adminUsdc, authority] = await Promise.all([
+      const [net, signerAsset, authority] = await Promise.all([
         networkInfo(clients.rpc, config.networkPassphrase, logger),
-        adminUsdcBalanceStroops(clients.horizon, config, logger),
+        signerAssetBalanceStroops(clients.horizon, config, logger),
         // Un solo intento y nunca lanza: es una lectura aparte de la cuenta
-        // admin para que un fallo suyo no tumbe el health (solo deja el estado
-        // como estaba).
+        // firmante para que un fallo suyo no tumbe el health (solo deja el
+        // estado como estaba).
         verifySignerAuthority(clients.horizon, config, { attempts: 1, logger }),
       ]);
       // Los firmantes de la cuenta pueden cambiar con el relayer en marcha
@@ -324,14 +332,14 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
       if (authority.status === "authorized") {
         if (signerAuthorized !== true) {
           logger.info(
-            { admin, signer: config.signerPublicKey, weight: authority.weight, required: authority.required },
-            "firmante verificado: puede firmar por la cuenta admin",
+            { signerAccount, signer: config.signerPublicKey, weight: authority.weight, required: authority.required },
+            "firmante verificado: puede firmar por la cuenta firmante",
           );
         }
         signerAuthorized = true;
       } else if (authority.status === "unauthorized") {
         if (signerAuthorized !== false) {
-          logger.error({ admin, signer: config.signerPublicKey, reason: authority.reason }, authority.message);
+          logger.error({ signerAccount, signer: config.signerPublicKey, reason: authority.reason }, authority.message);
         }
         signerAuthorized = false;
       }
@@ -347,7 +355,7 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
       return {
         protocolVersion: net.protocolVersion,
         latestLedger: net.latestLedger,
-        adminUsdcStroops: adminUsdc.toString(),
+        signerAssetStroops: signerAsset.toString(),
         signerAuthorized,
       };
     },

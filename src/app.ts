@@ -306,10 +306,10 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   const limits = makeLimits(config, new RateLimiter({ store: state.quotas, now }));
   const relayDeps: RelayDeps = { state, service, inFlight: new InFlightRequests(), ttlMs: config.idempotencyTtlMs };
   /* La audiencia ata cada petición firmada del operador a este despliegue: su
-   * red y la cuenta por la que firma el relayer (en v1, la cuenta admin). */
+   * red y la cuenta firmante (el admin en v1, el operador en v2). */
   const operatorAuth = new OperatorAuth({
     keys: state.operatorKeys,
-    audience: operatorAudience(config.network, config.adminPublicKey),
+    audience: operatorAudience(config.network, config.signerAccount),
     now,
   });
   const ctx: RouteContext = {

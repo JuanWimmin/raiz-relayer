@@ -72,7 +72,7 @@ async function fixture(opts: { start?: number; env?: Record<string, string>; ser
   state.operatorKeys.sync(config.operatorKeys);
   const logs = captureLogs();
   const app = await makeApp({ config, state, service: opts.service ?? fakeService(), logger: logs.logger, now });
-  const audience = operatorAudience(config.network, config.adminPublicKey);
+  const audience = operatorAudience(config.network, config.signerAccount);
 
   /** Las cuatro cabeceras de una petición firmada con la llave de prueba, para el reloj de la app. */
   const sign = (
@@ -717,7 +717,7 @@ describe("ataques que no rompen nada", () => {
       ["un BOM delante", f.signedPost(REVOKE, `﻿${all}`, f.sign("POST", REVOKE, all))],
       ["las mismas claves, repetidas", f.signedPost(REVOKE, '{"all":false,"all":true}', f.sign("POST", REVOKE, all))],
       // La audiencia: otra red, la clave del firmante en vez de la cuenta, o con otra capitalización.
-      ["audiencia de mainnet", f.signedPost(REVOKE, all, f.sign("POST", REVOKE, all, { audience: `mainnet:${f.config.adminPublicKey}` }))],
+      ["audiencia de mainnet", f.signedPost(REVOKE, all, f.sign("POST", REVOKE, all, { audience: `mainnet:${f.config.signerAccount}` }))],
       ["audiencia con la clave del firmante", f.signedPost(REVOKE, all, f.sign("POST", REVOKE, all, { audience: `testnet:${f.config.signerPublicKey}` }))],
       ["audiencia con otra capitalización", f.signedPost(REVOKE, all, f.sign("POST", REVOKE, all, { audience: f.audience.replace("testnet", "Testnet") }))],
       ["audiencia con un espacio al final", f.signedPost(REVOKE, all, f.sign("POST", REVOKE, all, { audience: `${f.audience} ` }))],

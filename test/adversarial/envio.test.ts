@@ -132,13 +132,17 @@ describe("el envío no da por rechazado un sobre que la red pudo aceptar", () =>
   it("[TM-DUR-05] un txTooLate en el primer envío tampoco prueba nada: el POST repetido llegó pasado el maxTime de un sobre que ya había entrado. Una petición, un sobre, una aplicación", async () => {
     // Un ledger por segundo, para que el maxTime del sobre quede atrás en cuanto pase.
     const chain = networkOf(() => new RedeliveringChain({ ledgerEveryMs: 1_000 }));
-    // Sobres que caducan a los 10 s: el mínimo que admite TX_TIMEOUT_SECONDS.
-    const relayer = await bootRelayer(join(tmpDir(), "relayer.db"), chain, { config: testConfig({ TX_TIMEOUT_SECONDS: "10" }) });
+    // Sobres que caducan a los 20 s: el mínimo que admite TX_TIMEOUT_SECONDS. El timeout del RPC
+    // sube a 30 s para que la segunda entrega llegue antes de que el cliente se rinda (y el de la
+    // cola, a lo que exige la regla de JOB_TIMEOUT_MS: 70 + 30 + 5 s).
+    const relayer = await bootRelayer(join(tmpDir(), "relayer.db"), chain, {
+      config: testConfig({ TX_TIMEOUT_SECONDS: "20", RPC_REQUEST_TIMEOUT_MS: "30000", JOB_TIMEOUT_MS: "105000" }),
+    });
 
-    // La segunda entrega llega 12 s después de la primera (menos que el timeout del RPC, 15 s). Entre
+    // La segunda entrega llega 22 s después de la primera (menos que el timeout del RPC, 30 s). Entre
     // las dos el sobre se aplicó y su maxTime pasó: stellar-core mira el maxTime antes que la
     // secuencia, así que la red contesta txTooLate, no txBadSeq.
-    chain.redeliverAfterMs = 12_000;
+    chain.redeliverAfterMs = 22_000;
     const res = await drive(deposit(relayer, KEY, freshAmount()));
     await advance(40_000);
 

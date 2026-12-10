@@ -33,8 +33,10 @@
  *      y qué tendría que restaurar (y cuánto costaría) una llamada real
  *
  * No firma ni envía nada. `loadConfig` exige una clave: se usa una ALEATORIA
- * generada aquí, aunque el entorno traiga RELAYER_ADMIN_SECRET; por eso el
- * health de la sonda dice `signerAuthorized: false` (esperado).
+ * generada aquí, aunque el entorno traiga RELAYER_SIGNER_SECRET o su nombre
+ * anterior, RELAYER_ADMIN_SECRET (se descarta: con las dos y distintas, la
+ * configuración no carga); por eso el health de la sonda dice
+ * `signerAuthorized: false` (esperado).
  *
  * Código de salida: 1 si falla cualquier comprobación (el relayer no podría
  * operar, o no se pudo leer el estado). El TTL del punto 9 se informa y, si a
@@ -148,7 +150,8 @@ async function main(): Promise<void> {
   const { config } = loadConfig({
     ...process.env,
     NETWORK: process.env.NETWORK ?? "testnet",
-    RELAYER_ADMIN_SECRET: Keypair.random().secret(),
+    RELAYER_SIGNER_SECRET: Keypair.random().secret(),
+    RELAYER_ADMIN_SECRET: undefined,
     LOG_LEVEL: "silent",
   });
   const logger = createLogger("silent");
@@ -249,7 +252,7 @@ async function main(): Promise<void> {
 
   await check("canje.lecturaPrevia", "lectura previa del canje de una invitación: Governance.mint_resident simulada, sin firmar", async () => {
     // Un territorio de verdad: el primero que devuelve Pool.list_barrios().
-    const account = await retrying(() => server.getAccount(config.adminPublicKey));
+    const account = await retrying(() => server.getAccount(config.signerAccount));
     const listTx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: config.networkPassphrase })
       .addOperation(new Contract(config.contracts.pool).call("list_barrios"))
       .setTimeout(config.txTimeoutSeconds)
@@ -268,7 +271,7 @@ async function main(): Promise<void> {
     const preflight = (resident: string, barrioHex: string): Promise<string> =>
       retrying(async () => {
         try {
-          const args = [addressToScVal(config.adminPublicKey), addressToScVal(resident), bytes32ToScVal(bytes32FromHex(barrioHex))];
+          const args = [addressToScVal(config.signerAccount), addressToScVal(resident), bytes32ToScVal(bytes32FromHex(barrioHex))];
           await assertCanMintResident(server, config, args, logger);
           return "ok";
         } catch (e) {
@@ -332,18 +335,18 @@ async function main(): Promise<void> {
     const skewSeconds = latestClose === undefined ? undefined : Math.round(Date.now() / 1000 - latestClose);
     if (skewSeconds !== undefined && Math.abs(skewSeconds) > 300) warnings.push(`el reloj de esta máquina se aleja ${skewSeconds} s del último cierre de la red`);
 
-    // Regla 4: la secuencia de la cuenta admin, con el ledger de la misma respuesta.
-    const account = await retrying(() => history.accountSequence(config.adminPublicKey));
-    if (account.sequence === undefined || !/^\d+$/.test(account.sequence)) problems.push("getLedgerEntries no devolvió la secuencia de la cuenta admin");
+    // Regla 4: la secuencia de la cuenta firmante, con el ledger de la misma respuesta.
+    const account = await retrying(() => history.accountSequence(config.signerAccount));
+    if (account.sequence === undefined || !/^\d+$/.test(account.sequence)) problems.push("getLedgerEntries no devolvió la secuencia de la cuenta firmante");
     if (!Number.isSafeInteger(account.ledger) || account.ledger <= 0) problems.push("getLedgerEntries no dice de qué ledger es la lectura (latestLedger)");
 
     // Reglas 4 y 5: Horizon no conoce un hash al azar (404 → "no la conozco") y sí una transacción real de la cuenta.
     if ((await retrying(() => history.transaction(unknownHash))) !== undefined) problems.push("Horizon dice conocer un hash al azar");
-    const page = await retrying(() => clients.horizon.transactions().forAccount(config.adminPublicKey).order("desc").limit(1).call());
+    const page = await retrying(() => clients.horizon.transactions().forAccount(config.signerAccount).order("desc").limit(1).call());
     const realHash = page.records[0]?.hash;
     let real: { successful: boolean; ledger: number } | undefined;
     if (realHash === undefined) {
-      warnings.push("la cuenta admin no tiene transacciones en Horizon: no se pudo probar la lectura por hash");
+      warnings.push("la cuenta firmante no tiene transacciones en Horizon: no se pudo probar la lectura por hash");
     } else {
       real = await retrying(() => history.transaction(realHash));
       if (real === undefined) problems.push(`Horizon listó ${realHash.slice(0, 8)}… y después dijo no conocerla`);
@@ -352,7 +355,7 @@ async function main(): Promise<void> {
     const detail =
       `getTransaction(hash al azar)=${String(got.status)} · historia del RPC: ${retentionDays ?? "?"} d · ` +
       `reloj local − último cierre: ${skewSeconds ?? "?"} s\n` +
-      `secuencia de la cuenta admin leída en el ledger ${account.ledger} · Horizon: hash al azar → no la conoce` +
+      `secuencia de la cuenta firmante leída en el ledger ${account.ledger} · Horizon: hash al azar → no la conoce` +
       (real === undefined ? "" : `; ${realHash?.slice(0, 8)}… → ledger ${real.ledger}, ${real.successful ? "exitosa" : "fallida"}`);
     const notes = [...problems, ...warnings];
     return {
@@ -363,7 +366,7 @@ async function main(): Promise<void> {
   });
 
   await check("eventos.indice", "el indexador de eventos contra el getEvents de la red: hasta la punta, en la punta, con un hueco y con eventos reales", async () => {
-    const sources = eventSourcesFor(config.deployments);
+    const sources = eventSourcesFor(config.contracts);
     const problems: string[] = [];
     const warnings: string[] = [];
     /**
@@ -682,7 +685,7 @@ async function ttlReport(
     // list_barrios no tiene argumentos y siempre resuelve: la simulación devuelve la
     // huella real y, desde el Protocolo 23, la lista de entradas archivadas que la
     // propia transacción restauraría (archivedSorobanEntries), con su coste.
-    const account = await retrying(() => server.getAccount(config.adminPublicKey));
+    const account = await retrying(() => server.getAccount(config.signerAccount));
     const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: config.networkPassphrase })
       .addOperation(new Contract(config.contracts.pool).call("list_barrios"))
       .setTimeout(config.txTimeoutSeconds)

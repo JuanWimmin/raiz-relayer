@@ -47,7 +47,7 @@ async function listening() {
   const app = await makeApp({ config, state, service: fakeService() });
   await app.listen({ host: "127.0.0.1", port: 0 });
   const origin = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
-  const audience = operatorAudience(config.network, config.adminPublicKey);
+  const audience = operatorAudience(config.network, config.signerAccount);
   const connection: NodeJS.ProcessEnv = {
     RAIZ_RELAYER_URL: origin,
     RAIZ_OPERATOR_KEY_ID: KEY_ID,

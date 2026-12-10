@@ -13,11 +13,13 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Keypair } from "@stellar/stellar-sdk";
 import { describe, expect, it, onTestFinished } from "vitest";
-import { loadConfig, redactConfig } from "../src/config.js";
+import { SIGNER_SECRET_ALIAS_WARNING, loadConfig, redactConfig } from "../src/config.js";
 import { inspectSchema } from "../src/db/migrate.js";
 import { MIGRATIONS } from "../src/db/migrations/index.js";
 import { openDatabase } from "../src/db/open.js";
 import { DEFAULT_DATABASE_PATH } from "../src/db/path.js";
+import { EVENT_INDEX_NO_SOURCES_WARNING } from "../src/events/sources.js";
+import { deploymentV2, writeDeployments } from "./helpers/deployments.js";
 import { closing, tmpDir } from "./helpers/tmp.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -43,6 +45,13 @@ function serverEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   };
 }
 
+/** El entorno de un relayer con un despliegue de esquema 2: la clave va en RELAYER_SIGNER_SECRET y no está el alias. */
+function v2ServerEnv(secret: string, deploymentsFile: string, extra: Record<string, string>): NodeJS.ProcessEnv {
+  const env = serverEnv({ DEPLOYMENTS_FILE: deploymentsFile, RELAYER_SIGNER_SECRET: secret, ...extra });
+  delete env.RELAYER_ADMIN_SECRET;
+  return env;
+}
+
 const SERVER_ARGS = ["--import", "tsx", "src/index.ts"];
 
 interface LogLine {
@@ -64,8 +73,11 @@ function parseLogs(stdout: string): LogLine[] {
     .map((line) => JSON.parse(line) as LogLine);
 }
 
-/** Lanza el servidor y devuelve sus logs cuando aparece `until` (o el proceso termina). Después lo mata. */
-function runUntil(env: NodeJS.ProcessEnv, until: (line: LogLine) => boolean): Promise<LogLine[]> {
+/**
+ * Lanza el servidor y devuelve sus logs cuando aparece `until` (o el proceso
+ * termina); con `thenMs`, los de ese rato más. Después lo mata.
+ */
+function runUntil(env: NodeJS.ProcessEnv, until: (line: LogLine) => boolean, thenMs = 0): Promise<LogLine[]> {
   const child: ChildProcess = spawn(process.execPath, SERVER_ARGS, { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"] });
   const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
   onTestFinished(async () => {
@@ -74,12 +86,20 @@ function runUntil(env: NodeJS.ProcessEnv, until: (line: LogLine) => boolean): Pr
   });
   return new Promise<LogLine[]>((resolve) => {
     let stdout = "";
+    let waiting = false;
+    const complete = (): LogLine[] => parseLogs(stdout.slice(0, stdout.lastIndexOf("\n") + 1));
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
       stdout += chunk;
-      const complete = stdout.slice(0, stdout.lastIndexOf("\n") + 1);
-      const lines = parseLogs(complete);
-      if (lines.some(until)) resolve(lines);
+      if (waiting) return;
+      const lines = complete();
+      if (!lines.some(until)) return;
+      if (thenMs === 0) {
+        resolve(lines);
+        return;
+      }
+      waiting = true;
+      setTimeout(() => resolve(complete()), thenMs);
     });
     void exited.then(() => resolve(parseLogs(stdout)));
   });
@@ -165,6 +185,19 @@ describe("arranque del índice de eventos", () => {
     expect(db.prepare("SELECT count(*) AS n FROM event_sources").get()).toEqual({ n: 0 });
   });
 
+  it("con el esquema 1 y el índice encendido no dice que no tiene fuentes: ese aviso es solo para el esquema 2", { timeout: 90_000 }, async () => {
+    const file = join(tmpDir(), "relayer.db");
+    // Hasta la primera pasada del índice. Si el aviso saliera, saldría antes: justo después de escuchar.
+    const logs = await runUntil(
+      serverEnv({ DATABASE_PATH: file, MIGRATE_ON_START: "true", PORT: "18086", EVENT_INDEX_POLL_MS: "1000" }),
+      (line) => line.msg.startsWith(INDEX) && line.failures !== undefined,
+    );
+
+    expect(logs.some((line) => line.msg.includes("escuchando en 127.0.0.1:18086"))).toBe(true);
+    expect(logs.some((line) => line.msg.startsWith(INDEX) && line.failures !== undefined)).toBe(true);
+    expect(logs.filter((line) => line.msg === EVENT_INDEX_NO_SOURCES_WARNING)).toEqual([]);
+  });
+
   it("con EVENT_INDEX_ENABLED=false no se programa, y lo dice al arrancar", { timeout: 90_000 }, async () => {
     const file = join(tmpDir(), "relayer.db");
     const logs = await runUntil(
@@ -173,6 +206,74 @@ describe("arranque del índice de eventos", () => {
     );
     expect(logs.some((line) => line.msg.includes("escuchando en 127.0.0.1:18083"))).toBe(true);
     expect(logs.filter((line) => line.msg.startsWith(INDEX)).map((line) => line.level)).toEqual([40]);
+    expect(logs.filter((line) => line.level >= 50)).toEqual([]);
+  });
+});
+
+describe("arranque con un despliegue de esquema 2", () => {
+  const INDEX = "índice de eventos";
+
+  it("[TM-V2-06] con la clave del admin no arranca: sale con 1 antes de abrir la base y lo dice sin repetir la clave", { timeout: 60_000 }, () => {
+    const v2 = deploymentV2();
+    const file = join(tmpDir(), "relayer.db");
+    const run = spawnSync(process.execPath, SERVER_ARGS, {
+      cwd: ROOT,
+      env: v2ServerEnv(v2.admin.secret(), writeDeployments(v2.json), { DATABASE_PATH: file, MIGRATE_ON_START: "true" }),
+      encoding: "utf8",
+      timeout: 50_000,
+    });
+
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain("RELAYER_SIGNER_SECRET: deriva a la cuenta admin del despliegue");
+    expect(run.stderr).toContain(v2.json.admin);
+    expect(run.stderr).toContain("la clave del admin nunca va en el relayer");
+    expect(`${run.stdout}${run.stderr}`).not.toContain(v2.admin.secret());
+    expect(run.stdout).not.toContain("escuchando");
+    // Se negó al leer la configuración: ni siquiera abrió la base.
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("con la clave del operador arranca; el índice de eventos no tiene fuentes, lo dice una vez y no lee nada", { timeout: 90_000 }, async () => {
+    const v2 = deploymentV2();
+    const file = join(tmpDir(), "relayer.db");
+    // Tras el aviso, tres pasadas más del intervalo del índice: si hubiera algo programado, se vería.
+    const logs = await runUntil(
+      v2ServerEnv(v2.operator.secret(), writeDeployments(v2.json), {
+        DATABASE_PATH: file,
+        MIGRATE_ON_START: "true",
+        PORT: "18084",
+        EVENT_INDEX_POLL_MS: "1000",
+      }),
+      (line) => line.msg.startsWith(INDEX),
+      3_000,
+    );
+
+    const listening = logs.findIndex((line) => line.msg.includes("escuchando en 127.0.0.1:18084"));
+    expect(listening).toBeGreaterThanOrEqual(0);
+    expect(logs.filter((line) => line.msg.startsWith(INDEX)).map((line) => [line.level, line.msg])).toEqual([
+      [40, EVENT_INDEX_NO_SOURCES_WARNING],
+    ]);
+    expect(logs.findIndex((line) => line.msg === EVENT_INDEX_NO_SOURCES_WARNING)).toBeGreaterThan(listening);
+    expect(logs.filter((line) => line.level >= 50)).toEqual([]);
+    // La clave llegó con su nombre nuevo: no hay aviso del alias.
+    expect(logs.some((line) => line.msg === SIGNER_SECRET_ALIAS_WARNING)).toBe(false);
+
+    const db = closing(openDatabase(file, { readOnly: true }));
+    expect(db.prepare("SELECT count(*) AS n FROM event_sources").get()).toEqual({ n: 0 });
+  });
+});
+
+describe("la clave con su nombre de la 0.4.0", () => {
+  it("con solo RELAYER_ADMIN_SECRET arranca y lo avisa una vez, sin el valor", { timeout: 90_000 }, async () => {
+    const secret = Keypair.random().secret();
+    const file = join(tmpDir(), "relayer.db");
+    const logs = await runUntil(
+      serverEnv({ RELAYER_ADMIN_SECRET: secret, DATABASE_PATH: file, MIGRATE_ON_START: "true", PORT: "18085", EVENT_INDEX_ENABLED: "false" }),
+      (line) => line.msg.includes("escuchando en 127.0.0.1:18085"),
+    );
+
+    expect(logs.filter((line) => line.msg === SIGNER_SECRET_ALIAS_WARNING).map((line) => line.level)).toEqual([40]);
+    expect(JSON.stringify(logs)).not.toContain(secret);
     expect(logs.filter((line) => line.level >= 50)).toEqual([]);
   });
 });

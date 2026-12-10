@@ -162,7 +162,10 @@ async function main(): Promise<void> {
   const { config } = loadConfig({
     ...process.env,
     NETWORK: process.env.NETWORK ?? "testnet",
-    RELAYER_ADMIN_SECRET: Keypair.random().secret(), // desechable: aquí nunca se usa la clave del relayer
+    // Desechable: aquí nunca se usa la clave del relayer. Su nombre anterior se
+    // descarta, porque con las dos variables y distintas la configuración no carga.
+    RELAYER_SIGNER_SECRET: Keypair.random().secret(),
+    RELAYER_ADMIN_SECRET: undefined,
     LOG_LEVEL: "silent",
   });
   const server = createClients(config).rpc;
@@ -272,7 +275,7 @@ async function main(): Promise<void> {
   for (const h of codeRoles.keys()) classify(xdr.LedgerKey.contractCode(new xdr.LedgerKeyContractCode({ hash: Buffer.from(h, "hex") })));
 
   // 2) Huellas de las lecturas reales.
-  const simSource = new Account(config.adminPublicKey, "0"); // la simulación no valida la secuencia
+  const simSource = new Account(config.signerAccount, "0"); // la simulación no valida la secuencia
   let simulations = 0;
   async function read(role: (typeof ourRoles)[number], method: string, ...callArgs: xdr.ScVal[]): Promise<unknown | undefined> {
     const tx = new TransactionBuilder(simSource, { fee: "100", networkPassphrase: config.networkPassphrase })

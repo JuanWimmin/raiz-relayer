@@ -8,9 +8,12 @@
  *
  * `/v1/health` = feature-flag de la app (`ok` + `faucet.enabled` +
  * `vaultEndpoints`) con estado real de Stellar, y diagnóstico para quien opera
- * (`admin` = la cuenta, `signer` + `signerAuthorized` = con qué clave firma el
- * relayer y si esa clave puede firmar por la cuenta; `protocolVerified` = si
- * esta versión está verificada contra el protocolo de la red). La parte cara
+ * (`deploymentsSchema` y `release` = qué despliegue lee; `signerAccount` = la
+ * cuenta por la que firma, el admin en v1 y el operador en v2; `admin` = la
+ * cuenta admin, que en v2 solo se informa; `signer` + `signerAuthorized` = con
+ * qué clave firma el relayer y si esa clave puede firmar por la cuenta
+ * firmante; `protocolVerified` = si esta versión está verificada contra el
+ * protocolo de la red). La parte cara
  * (`service.health()`: RPC + Horizon) se cachea `healthCacheMs`; los campos
  * baratos (cupo restante, cola, diario de tareas, uptime) se calculan en cada
  * llamada. `jobs.needsReview` distinto de cero pide una persona: hay una tarea
@@ -28,7 +31,7 @@
 import type { FastifyInstance } from "fastify";
 import type { RouteContext } from "../app.js";
 import { RelayerError, isRelayerError } from "../errors.js";
-import { eventSourcesFor } from "../events/sources.js";
+import { configuredEventSources } from "../events/sources.js";
 import { readThrough } from "../events/store.js";
 import { operatorAudience } from "../operator/auth.js";
 import { OPERATOR_PURPOSE_INVITES } from "../operator/keys.js";
@@ -59,16 +62,20 @@ export function registerHealthRoute(app: FastifyInstance, ctx: RouteContext): vo
   let cached: { snapshot: HealthSnapshot; expiresAt: number } | undefined;
   let inflight: Promise<HealthSnapshot> | undefined;
 
-  const eventSources = eventSourcesFor(config.deployments);
+  const eventSources = configuredEventSources(config);
 
-  const contracts = {
+  /* Los cinco contratos de RAÍZ. Con el esquema 1 va también el del activo
+   * (`usdc_sac`), como en la 0.4.0: la app publicada lee `contracts` como un
+   * mapa y no se le quita nada. Con el 2 el activo va solo en `asset`. */
+  const five = {
     pool: config.contracts.pool,
     governance: config.contracts.governance,
     treasury: config.contracts.treasury,
     rewards: config.contracts.rewards,
     yield_adapter: config.contracts.yield_adapter,
-    usdc_sac: config.contracts.usdc_sac,
   };
+  const contracts = config.deploymentsSchema === 1 ? { ...five, usdc_sac: config.contracts.usdc_sac } : five;
+  const asset = { contract: config.asset.contract, code: config.asset.code, issuer: config.asset.issuer };
 
   async function snapshot(): Promise<HealthSnapshot> {
     const now = Date.now();
@@ -104,27 +111,41 @@ export function registerHealthRoute(app: FastifyInstance, ctx: RouteContext): vo
 
   app.get("/v1/health", async () => {
     const snap = await snapshot();
-    const adminUsdc = BigInt(snap.adminUsdcStroops);
+    const signerAsset = BigInt(snap.signerAssetStroops);
     const jobCounts = state.journal.counts();
     return {
       ok: true,
       network: config.network,
+      /* El archivo de despliegue: su esquema (1 = v1, 2 = v2) y, con el 2, su tag. */
+      deploymentsSchema: config.deploymentsSchema,
+      ...(config.release === undefined ? {} : { release: config.release }),
       protocolVersion: snap.protocolVersion,
       /* ¿Esta versión está verificada contra el protocolo de la red? `false`
        * no apaga nada (`ok` sigue en true): avisa a quien opera de que toca
        * correr la sonda y, si falla, actualizar el SDK de Stellar. */
       protocolVerified: snap.protocolVersion <= VERIFIED_PROTOCOL,
-      /* `admin` es la CUENTA (deployments.admin); `signer`, la clave pública
-       * con la que firma el relayer (la maestra o un firmante de esa cuenta).
-       * `signerAuthorized`: true/false según el ledger, null = sin verificar. */
-      admin: config.adminPublicKey,
+      /* `admin` es la cuenta admin del despliegue: en v1 es también la cuenta
+       * firmante; en v2 solo se informa. `signerAccount`, la cuenta por la que
+       * firma el relayer (el admin en v1, el operador en v2). `signer`, la
+       * clave pública con la que firma (la maestra o un firmante de esa
+       * cuenta). `signerAuthorized`: si el ledger la autoriza sobre
+       * `signerAccount`; true/false, null = sin verificar. */
+      admin: config.adminAccount,
+      signerAccount: config.signerAccount,
       signer: config.signerPublicKey,
       signerAuthorized: snap.signerAuthorized,
       contracts,
+      asset,
+      blendPool: config.blendPool ?? null,
+      /* `signerAssetStroops`: saldo del activo en la cuenta firmante. Con el
+       * esquema 1 sale además con su nombre de la 0.4.0, `adminUsdcStroops`
+       * (el mismo valor: ahí la cuenta firmante es el admin), porque la app
+       * publicada lo exige; con el 2 ese nombre ya no sería cierto. */
       faucet: {
-        enabled: adminUsdc >= config.faucetAmountStroops,
+        enabled: signerAsset >= config.faucetAmountStroops,
         amountStroops: config.faucetAmountStroops.toString(),
-        adminUsdcStroops: snap.adminUsdcStroops,
+        signerAssetStroops: snap.signerAssetStroops,
+        ...(config.deploymentsSchema === 1 ? { adminUsdcStroops: snap.signerAssetStroops } : {}),
         remainingToday: limits.faucetDaily().snapshot().remaining,
       },
       /* Solo ENTEROS: la app publicada parsea `limits` como Map<String, Int>
@@ -154,14 +175,15 @@ export function registerHealthRoute(app: FastifyInstance, ctx: RouteContext): vo
        * mal formado, o que nadie emitió), contados desde que arrancó el proceso. */
       invites: {
         enabled: state.operatorKeys.hasActive(OPERATOR_PURPOSE_INVITES),
-        audience: operatorAudience(config.network, config.adminPublicKey),
+        audience: operatorAudience(config.network, config.signerAccount),
         rejected: { ...state.invites.unaudited },
       },
       /* Punto de control de la auditoría: cuántos eventos hay y el hash del último. */
       audit: state.audit.head(),
       /* Índice de eventos. `throughLedger`: hasta qué ledger están leídas todas
-       * las fuentes (`null` si alguna no ha empezado). `gaps`: tramos en los que
-       * puede faltar algo; el detalle va en `GET /v1/events`. */
+       * las fuentes (`null` si alguna no ha empezado, o si no hay ninguna, como
+       * con el esquema 2). `gaps`: tramos en los que puede faltar algo; el
+       * detalle va en `GET /v1/events`. */
       events: {
         enabled: config.eventIndex.enabled,
         throughLedger: readThrough(eventSources, state.events.sources()),

@@ -2,7 +2,7 @@
 #
 # Solo testnet, sin auditoría de seguridad, no apto para dinero real.
 #
-#   cp .env.example .env        # y dentro: RELAYER_ADMIN_SECRET, OPERATOR_KEYS y RELAYER_IMAGE
+#   cp .env.example .env        # y dentro: RELAYER_SIGNER_SECRET, OPERATOR_KEYS y RELAYER_IMAGE
 #   docker compose up -d
 #   curl http://127.0.0.1:8080/v1/health
 #

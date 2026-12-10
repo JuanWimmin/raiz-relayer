@@ -28,6 +28,7 @@
     { "id": "TM-DB-01", "group": "privacidad", "claim": "La base no guarda IP en claro; sales y ventanas vencidas se purgan" },
     { "id": "TM-EVT-01", "group": "eventos", "claim": "Cada evento del índice se guarda una sola vez, también tras un reinicio, un `SIGKILL` o una página repetida" },
     { "id": "TM-EVT-02", "group": "eventos", "claim": "Lo que el índice no pudo leer consta como hueco, y la API no presenta como completo un tramo que lo tiene" },
-    { "id": "TM-EVT-03", "group": "eventos", "claim": "Los decodificadores solo aceptan la forma exacta de los eventos de v1; lo que no cuadra no se guarda y queda anotado" }
+    { "id": "TM-EVT-03", "group": "eventos", "claim": "Los decodificadores solo aceptan la forma exacta de los eventos de v1; lo que no cuadra no se guarda y queda anotado" },
+    { "id": "TM-V2-06", "group": "interfaz v2", "claim": "Con un despliegue de esquema 2, el relayer no arranca si su clave firmante deriva a la cuenta admin" }
   ]
 }

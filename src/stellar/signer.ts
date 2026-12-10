@@ -1,13 +1,13 @@
 /**
- * Autoridad del firmante sobre la cuenta admin.
+ * Autoridad del firmante sobre la cuenta firmante (D-19).
  *
- * El relayer firma con la clave de RELAYER_ADMIN_SECRET (`signerPublicKey`),
- * que puede ser la maestra de la cuenta admin (`adminPublicKey` =
- * deployments.admin) o un firmante añadido a ella: al rotar la clave la cuenta
- * conserva su dirección —los contratos la guardan como admin—, la maestra
- * queda con peso 0 y firma el firmante nuevo. Que una clave PUEDA firmar por
- * la cuenta no se deduce del secret: está en el ledger (`signers` y
- * `thresholds` de la cuenta). Este módulo lo lee de Horizon; lo usan el
+ * El relayer firma con la clave de RELAYER_SIGNER_SECRET (`signerPublicKey`)
+ * por la cuenta firmante (`signerAccount`: el admin en v1, el operador en v2).
+ * La clave puede ser la maestra de esa cuenta o un firmante añadido a ella: al
+ * rotar la clave la cuenta conserva su dirección —los contratos la guardan—,
+ * la maestra queda con peso 0 y firma el firmante nuevo. Que una clave PUEDA
+ * firmar por la cuenta no se deduce del secreto: está en el ledger (`signers`
+ * y `thresholds` de la cuenta). Este módulo lo lee de Horizon; lo usan el
  * bootstrap (index.ts, antes de escuchar) y cada refresco de /v1/health.
  *
  * Regla (stellar-core): una firma cuenta si su clave está entre los firmantes
@@ -31,7 +31,7 @@ import type { Config } from "../config.js";
 import type { Logger } from "../logger.js";
 import { isHorizonNotFound } from "./reads.js";
 
-/** Lo que se lee de la cuenta admin (subconjunto de la respuesta de Horizon). */
+/** Lo que se lee de la cuenta firmante (subconjunto de la respuesta de Horizon). */
 export interface SignerAccountLike {
   signers: Array<{ key: string; weight: number }>;
   thresholds: { low_threshold: number; med_threshold: number };
@@ -43,7 +43,7 @@ export interface SignerHorizonLike {
 }
 
 /** Las dos claves públicas en juego: la cuenta y quien firma (ver config.ts). */
-export type SignerKeys = Pick<Config, "adminPublicKey" | "signerPublicKey">;
+export type SignerKeys = Pick<Config, "signerAccount" | "signerPublicKey">;
 
 export type SignerUnauthorizedReason = "account_not_found" | "not_a_signer" | "zero_weight" | "below_threshold";
 
@@ -88,7 +88,7 @@ function unauthorized(
   return {
     status: "unauthorized",
     reason,
-    message: `La clave de RELAYER_ADMIN_SECRET (${keys.signerPublicKey}) no puede firmar por la cuenta admin ${keys.adminPublicKey}: ${why}`,
+    message: `La clave del relayer (${keys.signerPublicKey}) no puede firmar por la cuenta firmante ${keys.signerAccount} (el admin en v1, el operador en v2): ${why}`,
   };
 }
 
@@ -120,7 +120,7 @@ export function evaluateSignerAuthority(
   const low = account.thresholds.low_threshold;
   const med = account.thresholds.med_threshold;
   const required = Math.max(1, low, med);
-  const isMaster = keys.signerPublicKey === keys.adminPublicKey;
+  const isMaster = keys.signerPublicKey === keys.signerAccount;
 
   const entry = account.signers.find((s) => s.key === keys.signerPublicKey);
   if (!entry) {
@@ -146,7 +146,7 @@ export function evaluateSignerAuthority(
 }
 
 /**
- * Carga la cuenta admin de Horizon y decide si `signerPublicKey` puede firmar
+ * Carga la cuenta firmante de Horizon y decide si `signerPublicKey` puede firmar
  * por ella. Nunca lanza: un 404 es definitivo (`unauthorized`: no se puede
  * firmar por una cuenta que no existe) y cualquier otro fallo se reintenta
  * `attempts` veces antes de devolver `unknown`.
@@ -164,7 +164,7 @@ export async function verifySignerAuthority(
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     let failure: string;
     try {
-      const account: unknown = await horizon.loadAccount(keys.adminPublicKey);
+      const account: unknown = await horizon.loadAccount(keys.signerAccount);
       if (isSignerAccount(account)) return evaluateSignerAuthority(account, keys);
       failure = "respuesta de Horizon sin signers/thresholds válidos";
     } catch (e) {
@@ -177,14 +177,14 @@ export async function verifySignerAuthority(
       }
       failure = errorMessage(e);
     }
-    opts.logger?.warn({ stage, attempt, attempts, err: failure }, "firmante: no se pudo leer la cuenta admin en Horizon");
+    opts.logger?.warn({ stage, attempt, attempts, err: failure }, "firmante: no se pudo leer la cuenta firmante en Horizon");
     if (attempt < attempts) await sleep(backoffMs * attempt);
   }
 
   return {
     status: "unknown",
     message:
-      `No se pudo verificar en Horizon que la clave de RELAYER_ADMIN_SECRET (${keys.signerPublicKey}) ` +
-      `puede firmar por la cuenta admin ${keys.adminPublicKey} (${attempts} intento(s) sin respuesta válida).`,
+      `No se pudo verificar en Horizon que la clave del relayer (${keys.signerPublicKey}) ` +
+      `puede firmar por la cuenta firmante ${keys.signerAccount} (${attempts} intento(s) sin respuesta válida).`,
   };
 }

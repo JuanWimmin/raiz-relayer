@@ -115,10 +115,10 @@ async function scene(opts: { authorized?: boolean } = {}): Promise<Scene> {
   writeFileSync(
     join(dir, "state.json"),
     JSON.stringify({
-      admin: config.adminPublicKey,
+      admin: config.signerAccount,
       signer: config.signerPublicKey,
       operator: { keyId: E2E_OPERATOR_KEY_ID, publicKey: operator.publicKey(), secretFile },
-      audience: `testnet:${config.adminPublicKey}`,
+      audience: `testnet:${config.signerAccount}`,
       preparedAt: new Date().toISOString(),
     }),
   );
@@ -137,7 +137,7 @@ async function scene(opts: { authorized?: boolean } = {}): Promise<Scene> {
     if (attempt === undefined) return undefined;
     return { status: seen.state === "applied_ok" ? "SUCCESS" : "FAILED", ledger: seen.ledger, ...describeEnvelope(attempt.envelopeXdr, config.networkPassphrase) };
   };
-  return { chain, relayer, settings, readTransaction, admin: config.adminPublicKey, signer: config.signerPublicKey, governance: config.contracts.governance };
+  return { chain, relayer, settings, readTransaction, admin: config.signerAccount, signer: config.signerPublicKey, governance: config.contracts.governance };
 }
 
 describe("canje de extremo a extremo: la pasada", () => {

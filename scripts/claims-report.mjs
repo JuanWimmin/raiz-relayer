@@ -53,10 +53,11 @@ import { pathToFileURL } from "node:url";
  * }} Report
  */
 
-const CLAIM_ID = /^TM-[A-Z]+-[0-9]{2}$/;
+/** `TM-`, el grupo (letras mayúsculas y, detrás de la primera, cifras: `TM-V2-06`) y dos cifras. */
+const CLAIM_ID = /^TM-[A-Z][A-Z0-9]*-[0-9]{2}$/;
 /** Todo lo que parece una etiqueta de afirmación, bien o mal escrita. */
 const TAG_LIKE = /\[\s*TM(?![A-Za-z0-9])[^\]]*\]/gi;
-const TAG = /^\[(TM-[A-Z]+-[0-9]{2})\]$/;
+const TAG = /^\[(TM-[A-Z][A-Z0-9]*-[0-9]{2})\]$/;
 
 /** @type {Record<string, string>} */
 const ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };

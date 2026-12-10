@@ -59,7 +59,7 @@ const FAUCET_TX: FaucetResult = {
 
 /** Lectura de salud "todo OK" (firmante verificado); cada test cambia lo que le interesa. */
 function healthSnap(overrides: Partial<HealthSnapshot> = {}): HealthSnapshot {
-  return { protocolVersion: 28, latestLedger: 100, adminUsdcStroops: "3412750000", signerAuthorized: true, ...overrides };
+  return { protocolVersion: 28, latestLedger: 100, signerAssetStroops: "3412750000", signerAuthorized: true, ...overrides };
 }
 
 /** Implementación "todo OK" que invoca afterPreflight como haría el servicio real. */
@@ -150,9 +150,11 @@ describe("GET /v1/health", () => {
       yield_adapter: baseDeployments["yield_adapter"],
       usdc_sac: baseDeployments["usdc_sac"],
     });
+    // Con el esquema 1 el saldo sale con su nombre nuevo y con el de la 0.4.0, que la app publicada exige.
     expect(body.faucet).toEqual({
       enabled: true,
       amountStroops: "200000000",
+      signerAssetStroops: "3412750000",
       adminUsdcStroops: "3412750000",
       remainingToday: config.rates.faucetDaily,
     });
@@ -184,7 +186,7 @@ describe("GET /v1/health", () => {
 
   it("faucet.enabled=false cuando el admin tiene menos USDC que el monto", async () => {
     const service = fakeService({
-      health: vi.fn(async () => healthSnap({ adminUsdcStroops: "199999999" })),
+      health: vi.fn(async () => healthSnap({ signerAssetStroops: "199999999" })),
     });
     const { app } = await makeApp(service);
     const res = await app.inject({ method: "GET", url: "/v1/health" });
@@ -207,7 +209,7 @@ describe("GET /v1/health", () => {
     }
   });
 
-  it("conserva TODOS los campos que parsea la app (RelayerHealth); `signer`, `signerAuthorized`, `protocolVerified`, `jobs`, `invites`, `audit` y `events` solo se añaden", async () => {
+  it("conserva TODOS los campos que parsea la app (RelayerHealth); `signer`, `signerAuthorized`, `protocolVerified`, `jobs`, `invites`, `audit`, `events`, `deploymentsSchema`, `signerAccount`, `asset` y `blendPool` solo se añaden", async () => {
     const { app } = await makeApp();
     const body = (await app.inject({ method: "GET", url: "/v1/health" })).json();
     expect(Object.keys(body).sort()).toEqual(
@@ -233,6 +235,11 @@ describe("GET /v1/health", () => {
         "invites",
         "audit",
         "events",
+        // …y los de la 0.5.0: qué despliegue lee y por qué cuenta firma.
+        "deploymentsSchema",
+        "signerAccount",
+        "asset",
+        "blendPool",
       ].sort(),
     );
     // `version` sale del package.json (no hay otra fuente que se pueda desfasar).
@@ -260,7 +267,7 @@ describe("GET /v1/health", () => {
     const health = vi
       .fn<StellarService["health"]>()
       .mockRejectedValueOnce(new RelayerError("RPC_UNREACHABLE", "RPC caído"))
-      .mockResolvedValueOnce(healthSnap({ latestLedger: 1, adminUsdcStroops: "0" }));
+      .mockResolvedValueOnce(healthSnap({ latestLedger: 1, signerAssetStroops: "0" }));
     const { app } = await makeApp(fakeService({ health }));
 
     const bad = await app.inject({ method: "GET", url: "/v1/health" });
@@ -338,7 +345,7 @@ describe("GET /v1/health", () => {
               hung += 1; // nunca resuelve: simula un RPC que acepta el socket y no contesta
             }),
         )
-        .mockResolvedValueOnce(healthSnap({ latestLedger: 1, adminUsdcStroops: "0" }));
+        .mockResolvedValueOnce(healthSnap({ latestLedger: 1, signerAssetStroops: "0" }));
       const { app } = await makeApp(fakeService({ health }));
 
       const pending = app.inject({ method: "GET", url: "/v1/health" });

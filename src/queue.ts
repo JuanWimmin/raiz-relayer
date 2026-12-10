@@ -1,7 +1,7 @@
 /**
  * Cola serializada: un job a la vez.
  *
- * Todas las transacciones del relayer salen de la MISMA cuenta admin, y una
+ * Todas las transacciones del relayer salen de la MISMA cuenta firmante, y una
  * cuenta Stellar solo puede tener una secuencia en vuelo. Dos envíos
  * simultáneos = uno de los dos falla con txBadSeq. En vez de repartir
  * secuencias a mano, encadenamos promesas: el siguiente job no empieza hasta
@@ -17,7 +17,7 @@
  *    logueamos lo que le pase. submit.ts tiene su propio deadline más corto
  *    (jobDeadlineMs), así que esto es la red de seguridad, no el camino normal.
  *
- * Solo debe existir UNA instancia por proceso y UN proceso por cuenta admin
+ * Solo debe existir UNA instancia por proceso y UN proceso por cuenta firmante
  * (Fly `--ha=false`); con dos réplicas volveríamos al txBadSeq.
  */
 import { RelayerError } from "./errors.js";

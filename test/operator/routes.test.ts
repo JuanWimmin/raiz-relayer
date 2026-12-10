@@ -41,7 +41,7 @@ async function fixture(env: Record<string, string> = {}) {
   const logs = captureLogs();
   const service = fakeService();
   const app = await makeApp({ config, state, service, logger: logs.logger });
-  const audience = operatorAudience(config.network, config.adminPublicKey);
+  const audience = operatorAudience(config.network, config.signerAccount);
   const call = (
     method: "GET" | "POST",
     url: string,
@@ -165,7 +165,7 @@ describe("quién puede llamar a las rutas del operador", () => {
     const wrong: Array<[string, Partial<SignedRequestOptions>, string?]> = [
       // Otro despliegue: otra cuenta firmante en la misma red, o la misma cuenta en otra red.
       ["otra cuenta", { audience: operatorAudience("testnet", Keypair.random().publicKey()) }],
-      ["otra red", { audience: operatorAudience("mainnet", config.adminPublicKey) }],
+      ["otra red", { audience: operatorAudience("mainnet", config.signerAccount) }],
       ["sin audiencia", { audience: "" }],
       // La firma de una revocación no sirve para emitir, ni la de una consulta.
       ["otra ruta", { signed: { path: REVOKE } }],
@@ -188,7 +188,7 @@ describe("quién puede llamar a las rutas del operador", () => {
     expect(state.invites.counts().issued).toBe(0);
 
     // La petición correcta, con esa misma audiencia, pasa.
-    expect(audience).toBe(`testnet:${config.adminPublicKey}`);
+    expect(audience).toBe(`testnet:${config.signerAccount}`);
     expect((await call("POST", ISSUE, body)).statusCode).toBe(200);
     expect((await call("GET", `${ISSUE}?status=issued`)).statusCode).toBe(200);
   });
@@ -507,7 +507,7 @@ describe("GET /v1/operator/invites", () => {
     const config = testConfig(OPERATOR_ENV);
     state.operatorKeys.sync(config.operatorKeys);
     const app = await makeApp({ config, state, now: () => clock });
-    const audience = operatorAudience(config.network, config.adminPublicKey);
+    const audience = operatorAudience(config.network, config.signerAccount);
     const hashes = newHashes(2);
     const body = { territoryId: BARRIO, expiresAt: Math.floor(start / 1000) + 600, codeHashes: hashes };
     expect((await operatorRequest(app, "POST", ISSUE, body, { audience, now: clock })).statusCode).toBe(200);

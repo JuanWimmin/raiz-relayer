@@ -100,7 +100,7 @@ export interface SubmitDeps {
   /**
    * Clave que FIRMA el sobre (`config.signerPublicKey`): la maestra de la
    * cuenta admin o un firmante autorizado de ella. El ORIGEN de la transacción
-   * es siempre la cuenta (`config.adminPublicKey`), no esta clave.
+   * es siempre la cuenta (`config.signerAccount`), no esta clave.
    */
   keypair: Keypair;
   config: Config;
@@ -313,7 +313,7 @@ async function buildAndSign(ctx: Ctx): Promise<Built> {
   const { config, logger, keypair } = ctx.deps;
   const attempt = ctx.rebuilds + 1;
 
-  const account = await rpcWithRetry(ctx, "getAccount", () => ctx.deps.rpc.getAccount(config.adminPublicKey));
+  const account = await rpcWithRetry(ctx, "getAccount", () => ctx.deps.rpc.getAccount(config.signerAccount));
   const tx = ctx.spec.build(account);
   logger.info({ label: ctx.label, attempt, sequence: account.sequenceNumber() }, "submit: transacción construida");
 
@@ -510,7 +510,7 @@ async function sendAndPoll(ctx: Ctx, built: Built): Promise<Outcome> {
  */
 function signerRejected(ctx: Ctx, result: xdr.TransactionResult, details: ErrorDetails): RelayerError | undefined {
   const { config, logger } = ctx.deps;
-  const err = mapBadAuthResult(result, { admin: config.adminPublicKey, signer: config.signerPublicKey, ...details });
+  const err = mapBadAuthResult(result, { admin: config.signerAccount, signer: config.signerPublicKey, ...details });
   if (err) {
     logger.error(
       { label: ctx.label, ...err.details },

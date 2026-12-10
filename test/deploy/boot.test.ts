@@ -36,7 +36,7 @@ describe("test de arranque: lo que prepara", () => {
     const file = join(tmpDir(), "deployments.ci.json");
     writeFileSync(file, JSON.stringify(deployments));
     const { config } = loadConfig({ NETWORK: "testnet", RELAYER_ADMIN_SECRET: account.secret(), DEPLOYMENTS_FILE: file });
-    expect(config.adminPublicKey).toBe(account.publicKey());
+    expect(config.signerAccount).toBe(account.publicKey());
     expect(config.signerPublicKey).toBe(account.publicKey());
     expect(config.contracts.pool).toBe(base.pool);
   });
