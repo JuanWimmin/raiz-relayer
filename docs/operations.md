@@ -4,7 +4,7 @@
 
 Lo que necesita quien lleva el relayer día a día: cómo decide qué pasó con cada transacción, cómo
 se emiten y se auditan las invitaciones, qué llave firma qué, cómo se da de alta un territorio en
-v2, cómo se lee el índice de eventos y qué hacer cuando algo se tuerce. Ponerlo en marcha, respaldarlo y actualizarlo está en
+v2, cómo se lee el índice de eventos, cómo se concilian las credenciales de v2 y qué hacer cuando algo se tuerce. Ponerlo en marcha, respaldarlo y actualizarlo está en
 [`docs/deployment.md`](deployment.md).
 
 Qué mirar a diario, sin entrar en la máquina (`GET /v1/health`):
@@ -303,14 +303,14 @@ o reemplazo de una fila— y cada fila encadena la anterior:
 | Alta y retiro de una llave del operador | el id de la llave; en el alta, su clave pública |
 | Emisión de un lote | la llave que firmó, el lote, cuántos códigos, el territorio y el vencimiento |
 | Revocación | la llave que firmó, el selector y qué invitaciones cambió. Con `--ids`, siempre; con los otros selectores, si esa lista no cabe (más de 2 000 caracteres, ya resumida en rangos), solo cuántas fueron: cada invitación guarda quién la revocó y cuándo |
-| Reserva, canje y liberación de una invitación | la invitación y su tarea; en el canje, la dirección y la transacción |
+| Reserva, canje y liberación de una invitación | la invitación y su tarea; en el canje, la dirección, la transacción y, desde la 0.5.0, el Governance contra el que se emitió la credencial (`contract`, de la tarea; `null` en una tarea aceptada antes) |
 | Rechazo de un código que existe (revocado, vencido, ya canjeado…) | la invitación y el motivo; **no** la dirección que lo intentó |
 | Petición de operador rechazada | solo si nombra una llave que consta, y hasta 20 por llave y hora; también con una llave de otro propósito |
 | Alta de un territorio aceptada (`territory.registration_accepted`, v2) | la llave que firmó, la petición, el territorio y su tarea; **no** el nombre, que queda en la tarea y en la cadena |
 | Registro de un comercio aceptado (`merchant.registration_accepted`, v2) | `client` como actor, la petición, la dirección del comercio, su territorio, el hash del consentimiento y la tarea; **nunca** el nombre ni las coordenadas |
 | Baja de un comercio aceptada (`merchant.deregistration_accepted`, v2) | la llave que firmó, la petición, la dirección del comercio y la tarea |
 | Revocación de una credencial aceptada (`credential.revocation_accepted`, v2) | la llave que firmó, la petición, el residente (en el sujeto), el territorio de su credencial y la tarea |
-| Revocación de una credencial aplicada (`credential.revoked`, v2) | el residente, el territorio, cuándo se emitió la credencial, la tarea y la transacción (hash y ledger). La escribe el relayer cuando la tarea termina bien, la cierre quien la cierre |
+| Revocación de una credencial aplicada (`credential.revoked`, v2) | el residente, el territorio, cuándo se emitió la credencial, la tarea, la transacción (hash y ledger) y, desde la 0.5.0, el Governance contra el que se hizo (`contract`, de la tarea). La escribe el relayer cuando la tarea termina bien, la cierre quien la cierre |
 | Cierre manual de una tarea (`jobs settle`) | la tarea, su hash y lo que se decidió |
 
 Los intentos con códigos mal formados o que nadie emitió **no** dejan evento: solo se cuentan
@@ -603,19 +603,21 @@ residente hace falta otro canje, con otro código (`invites issue`).
 **Lo que queda en la base.** Cada revocación aceptada y cada una aplicada dejan su evento en la
 [auditoría](#auditoría), que no se borra nunca: `credential.revocation_accepted` y
 `credential.revoked`. La tarea del diario (`revoke-credential`) se borra a las 24 h
-(`IDEMPOTENCY_TTL_MS`). De ahí salen dos listados estables, los que `audit reconcile` cruza con las
-credenciales emitidas y revocadas en la cadena:
+(`IDEMPOTENCY_TTL_MS`). De ahí salen dos listados estables, los que
+[`audit reconcile`](#conciliar-las-credenciales-v2) cruza con las credenciales emitidas y revocadas
+en la cadena:
 
 | Listado | De dónde sale | Qué trae |
 |---|---|---|
-| Revocaciones aplicadas | los eventos `credential.revoked` de la auditoría (`CredentialRevocations.listApplied`, en `src/credentials/revocations.ts`), en orden y con el id del evento como cursor | `resident`, `territoryId`, `issuedAt` de la credencial revocada, `txHash`, `ledger` y `jobId` |
-| Canjes aplicados | la tabla de invitaciones, las `redeemed` (`invites list --status redeemed`) | la dirección (`residentAddress`), el territorio, `txHash` y `ledger` |
+| Revocaciones aplicadas | los eventos `credential.revoked` de la auditoría (`CredentialRevocations.listApplied`, en `src/credentials/revocations.ts`), en orden y con el id del evento como cursor | `resident`, `territoryId`, `issuedAt` de la credencial revocada, `txHash`, `ledger`, `jobId` y `contract`, el Governance contra el que se hizo (`null` si la tarea se aceptó antes de la 0.5.0) |
+| Canjes aplicados | la tabla de invitaciones, las `redeemed` (`invites list --status redeemed`) | la dirección (`residentAddress`), el territorio, `txHash` y `ledger`; el Governance, en el evento `invite.redeemed` de cada una |
 
 Una revocación que no llegó a aplicarse no está en el primero: en la cadena no pasó nada. El evento
 `credential.revoked` lo escribe el relayer en la misma transacción en que la tarea termina bien, la
 cierre quien la cierre: la propia petición, la recuperación tras una caída o `jobs settle
---applied` ([runbook](#runbook-una-tarea-en-revisión)). Mientras no haya orden para listarlas,
-`audit tail` las muestra.
+--applied` ([runbook](#runbook-una-tarea-en-revisión)). No hay una orden que las liste todas:
+`audit tail` las muestra entre los demás eventos, y `audit reconcile` dice cuáles no cuadran con la
+cadena.
 
 ## Índice de eventos
 
@@ -816,6 +818,121 @@ indexador contra la red sin tocar la base. Si el RPC cambió de formato, toca ac
   los contratos v1: la sonda todavía no lee los de v2).
 - **CORS solo en tres lecturas, y solo con un despliegue v2:** `GET /v1/events`, la métrica y
   `GET /v1/health` ([CORS](api.md#cors-de-las-lecturas-públicas)).
+
+## Conciliar las credenciales (v2)
+
+`raiz-relayer audit reconcile` cruza lo que el Governance del despliegue emitió y revocó en la
+cadena —los `credential_issued` y `credential_revoked` que guardó el [índice](#las-fuentes-de-v2)—
+con los canjes y las revocaciones que constan en la base. Es lo que dice si alguien emitió o revocó
+credenciales con la cuenta del operador sin pasar por el relayer (TM-V2-04, en el
+[modelo de amenazas](threat-model.md#interfaz-v2)).
+
+Solo lee: la base, en solo lectura, y el archivo de despliegue (`DEPLOYMENTS_FILE`, el mismo que usa
+el servidor), para saber cuál es el Governance. No usa la red ni escribe nada: se puede correr con el
+relayer encendido, y también contra la copia restaurada de una instantánea (`--db <ruta>`). Con un
+despliegue de esquema 1 no hay credenciales que cruzar y sale con 4.
+
+```bash
+node dist/cli.js audit reconcile                                # todo lo que conocen el índice y la base
+node dist/cli.js audit reconcile --from-ledger 1200000 --to-ledger 1300000
+node dist/cli.js audit reconcile --admin-territory <id del territorio, 64 hex>   # se puede repetir
+node dist/cli.js audit reconcile --json                         # el mismo informe, en JSON
+```
+
+**Cuándo correrla:**
+
+- Después de cada jornada de inscripción y, si no, una vez por semana. El índice guarda lo que lee
+  y no lo borra: lo que importa es que lo haya leído (ver el límite, abajo), no correrla a tiempo.
+- Cuando se sospecha de una clave que firma por la cuenta del operador (`RELAYER_SIGNER_SECRET` u
+  otro firmante de esa cuenta): lo que haya emitido o revocado sin pasar por el relayer sale aquí.
+- Después de cerrar a mano la tarea de un canje o de una revocación (`jobs settle`): si la decisión
+  no fue la buena, sale aquí.
+- Después de restaurar una instantánea, cuando el índice se haya puesto al día: los canjes y las
+  revocaciones posteriores a la instantánea siguen en la cadena, pero ya no en la base.
+
+**El límite: lo que el índice no vio no se puede conciliar.** La orden solo sabe lo que hay en la
+base. Cada fuente responde desde su `startLedger` hasta el último ledger que leyó, menos sus
+[huecos](#huecos). Lo anterior a que empezara, lo que cayó en un hueco —por ejemplo, porque el
+relayer estuvo parado más de lo que conserva el RPC, unos siete días— y lo posterior a lo último
+leído salen como "sin cobertura", nunca como "cuadra", y con eso la orden no sale con 0. Lo perdido
+no se recupera desde el relayer ([runbook](#runbook-una-fuente-con-huecos)). Para que no pase: que
+`events.throughLedger` no se quede quieto y, con una base nueva, `EVENT_INDEX_START_LEDGER` en el
+ledger del despliegue ([desde dónde empieza](#desde-dónde-empieza)).
+
+**Qué cuenta:**
+
+- De la cadena, los eventos del Governance del archivo de despliegue. Los de otro Governance que
+  tenga el índice, de un despliegue anterior, no.
+- De la base, los canjes aplicados (las invitaciones `redeemed`) y las revocaciones aplicadas
+  (`credential.revoked`) hechos contra ese Governance. Desde la 0.5.0, cada uno lleva en la
+  auditoría el Governance contra el que se hizo (`contract`, en `invite.redeemed` y en
+  `credential.revoked`): lo anota la ruta en la tarea al aceptarla, no se deduce de la configuración
+  al cerrarla. Los de otro contrato —los de v1, o los de otro despliegue— no cuentan: solo se dice
+  cuántos hay. Los que no lo llevan, de antes de la 0.5.0, salen aparte, "sin atribuir".
+
+**Recomendado, no obligatorio: que el relayer de v2 empiece con una base nueva.** Una base que viene
+de la 0.4.0 tiene canjes sin el Governance anotado. Mientras caigan en el rango, la orden los lista
+como "sin atribuir" y sale con 3; con una base así, un `--from-ledger` posterior al último de ellos
+los deja fuera.
+
+**Cómo cruza.** Primero por la transacción: un evento y una fila con el mismo hash, el mismo
+territorio y el mismo residente son la misma emisión o la misma revocación. Después, lo que siga
+suelto, por territorio y residente, uno a uno en orden de ledger y solo si la fila no dice ledger o
+dice el del evento. Una dirección puede tener varias parejas de emisión y revocación: volver a
+emitir después de revocar cuadra. El cruce mira todo lo que hay; el rango solo decide qué se cuenta
+y qué se lista.
+
+**Cómo leer la salida.** La primera línea dice el Governance y el rango: por defecto, de lo más
+antiguo a lo más reciente que conocen el índice y la base. Después vienen la cobertura de cada
+fuente, con cada tramo sin cobertura y su motivo; los conteos (eventos en la cadena, filas en la base
+y cuántos cuadran), y una línea por elemento de cada lista que no esté vacía, con su territorio, su
+residente, su transacción y su ledger ("-" si no lo tiene). La última línea dice con qué sale.
+
+| Lista | Qué es | Con qué sale |
+|---|---|---|
+| Descuadres | Los cuatro de la tabla de abajo | 1 |
+| Sin cobertura | Un canje o una revocación de la base cuyo ledger el índice no cubre: no se puede decir si su evento está | 3, si no hay descuadres |
+| Sin atribuir | Un canje o una revocación que no dice contra qué Governance se hizo. Dice si su evento está en el índice, pero no cuenta | 3, si no hay descuadres |
+| En curso | La tarea de un canje o de una revocación que sigue abierta (aceptada, en vuelo o en revisión), con su número, y su evento si ya está. Hay que correr la orden otra vez cuando se cierre ([una tarea en revisión](#runbook-una-tarea-en-revisión)) | 3, si no hay descuadres |
+| De territorios con admin propio | Un evento sin fila de un territorio que se declaró con `--admin-territory`: lo emitió o lo revocó su admin, que no pasa por el relayer. Lo que se compruebe, con ese admin | No cambia |
+| De otro contrato | Solo cuántos: canjes y revocaciones de otro Governance | No cambia |
+
+Con `--json` sale el mismo informe, sin texto: `ok`, `exitCode`, `governance`, `range`, `coverage`
+(por fuente: `startLedger`, `lastLedger`, `gapCount` y `uncovered`, cada tramo con `fromLedger`,
+`toLedger` y `reason`), `counts` y las listas `mismatches`, `uncovered`, `unattributed`, `inFlight` y
+`territoryAdmin`. Ninguna salida lleva un código de invitación ni su hash: de cada fila, la
+dirección, el territorio, la transacción y el ledger, lo mismo que dice la cadena
+([inventario de datos](data-inventory.md#lo-que-sale-del-relayer)).
+
+| Código | Qué significa |
+|---|---|
+| 0 | Todo cuadra y el índice cubre el rango entero |
+| 1 | Hay descuadres, listados. Puede haber además elementos de las otras listas |
+| 2 | Uso incorrecto: una opción que no va con la orden, un ledger que no es un entero de 1 a 2 147 483 647, `--from-ledger` mayor que `--to-ledger` o un `--admin-territory` que no tiene 64 caracteres hex. No lee nada |
+| 3 | Sin descuadres, pero no todo se puede afirmar: el índice no cubre el rango entero, no hay nada que conciliar o hay elementos sin cobertura, sin atribuir o en curso |
+| 4 | No se pudo conciliar: el archivo de despliegue no se lee o es de esquema 1, o la base no existe, no es del relayer o no está al día (`Error [CÓDIGO]: …`) |
+
+**Qué hacer con cada descuadre.** Lo primero, buscar su transacción en un explorador: quién la
+firmó, cuándo y con qué resultado.
+
+| Descuadre (`type` en el JSON) | Qué dice | Qué hacer |
+|---|---|---|
+| Credencial emitida por fuera del canje (`issued_outside_redemption`) | Governance emitió una credencial que no tiene canje en la base | Hay causas que no son un ataque: la base se restauró de una instantánea anterior al canje, la tarea del canje se cerró como no aplicada (`jobs settle --not-applied`) cuando sí se aplicó, o el territorio tiene admin propio (repite con `--admin-territory`). Si no es nada de eso, alguien firmó por la cuenta del operador sin pasar por el relayer: **revoca** la credencial con `POST /v1/operator/credentials/revoke` ([cómo](#revocar-una-credencial-v2)) y **revisa quién tiene la clave del operador**: los firmantes de su cuenta en Horizon y dónde está `RELAYER_SIGNER_SECRET`. Si alguna se expuso, [rota la cuenta del operador](#runbook-rotar-la-cuenta-del-operador-v2) |
+| Canje sin su `credential_issued` (`redemption_without_event`) | La base dice que el canje se aplicó, en un ledger que el índice cubre, y la cadena no tiene su emisión | Si la transacción no se aplicó, el canje se dio por bueno a mano (`jobs settle --applied`) sin serlo: esa dirección no tiene credencial, y necesita otro código. Si se aplicó, el índice se saltó el evento: revisa sus huecos y el log |
+| Revocación hecha por fuera del relayer (`revoked_outside_relayer`) | Governance revocó una credencial que no tiene revocación en la base | Las mismas causas que en la primera fila, con la revocación en lugar del canje. Si no es ninguna, alguien firmó por la cuenta del operador: revisa quién tiene su clave, como arriba. Si esa persona debía seguir siendo residente, dale otro código |
+| Revocación sin su `credential_revoked` (`revocation_without_event`) | La base dice que la revocación se aplicó, en un ledger que el índice cubre, y la cadena no la tiene | Casi siempre, un `jobs settle --applied` equivocado: la credencial sigue. Revócala otra vez con `POST /v1/operator/credentials/revoke`; si responde `404 NOT_A_RESIDENT`, ya no la tiene |
+
+### Lo que esto no hace
+
+- **No impide nada.** Detecta después: una credencial emitida por fuera ya pudo votar cuando la
+  orden la encuentra.
+- **No mira la cadena.** Cruza lo que guardó el índice, y el índice confía en el RPC
+  ([lo que esto no hace](#lo-que-esto-no-hace-2)): si el RPC omitiera un evento, la orden no lo
+  sabría.
+- **No sabe qué territorios tienen admin propio.** Se le dicen con `--admin-territory`; sin eso, lo
+  que haga su admin sale como descuadre.
+- **No compara el censo** que guarda Governance (`get_census`), que no depende de la retención del
+  RPC: necesitaría leer la cadena.
 
 ## Runbook: rotación de la clave del admin
 

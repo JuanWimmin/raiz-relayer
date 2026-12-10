@@ -76,7 +76,9 @@ export function registerCredentialRoutes(scope: FastifyInstance, ctx: RouteConte
     const result = await ctx.relay(req, {
       scope: REVOKE_CREDENTIAL_JOB_KIND,
       idempotencyKey: revocationKey(credential),
-      payload: credential,
+      // Con el Governance contra el que se revoca: la revocación lo anota al aplicarse,
+      // y `audit reconcile` solo cuenta las de su Governance.
+      payload: { ...credential, contract: ctx.config.contracts.governance },
       // Sin cupos: la ruta va firmada, y el cupo por IP y minuto ya lo cuenta la app.
       limits: [],
       onAccepted: (jobId) => {

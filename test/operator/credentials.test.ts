@@ -322,7 +322,8 @@ describe("la revocación", () => {
       state: "succeeded",
       idempotencyKey: `${address}:${TERRITORY}:${issuedAt}`,
     });
-    expect(JSON.parse(job!.payload)).toEqual({ input: credential });
+    // La carga lleva además el Governance contra el que se revoca: es lo que `audit reconcile` usa para contarla.
+    expect(JSON.parse(job!.payload)).toEqual({ input: { ...credential, contract: config.contracts.governance } });
     expect(JSON.parse(job!.result ?? "null")).toEqual({ txHash: answer.txHash, ledger: answer.ledger });
 
     // La auditoría: al aceptarla, la llave, la petición, el residente, el territorio y la tarea;
@@ -338,7 +339,15 @@ describe("la revocación", () => {
         actor: "relayer",
         subject: `credential:${address}`,
         requestId: null,
-        detail: { jobId: job!.id, resident: address, territoryId: TERRITORY, issuedAt, txHash: answer.txHash, ledger: answer.ledger },
+        detail: {
+          jobId: job!.id,
+          resident: address,
+          territoryId: TERRITORY,
+          issuedAt,
+          txHash: answer.txHash,
+          ledger: answer.ledger,
+          contract: config.contracts.governance,
+        },
       },
     ]);
     expect(applied[0]!.id).toBeGreaterThan(accepted[0]!.id);
@@ -346,7 +355,17 @@ describe("la revocación", () => {
 
     // Y en el listado de revocaciones aplicadas.
     expect(relayer.state.revocations.listApplied()).toEqual([
-      { auditId: applied[0]!.id, at: applied[0]!.at, jobId: job!.id, resident: address, territoryId: TERRITORY, issuedAt, txHash: answer.txHash, ledger: answer.ledger },
+      {
+        auditId: applied[0]!.id,
+        at: applied[0]!.at,
+        jobId: job!.id,
+        resident: address,
+        territoryId: TERRITORY,
+        issuedAt,
+        txHash: answer.txHash,
+        ledger: answer.ledger,
+        contract: config.contracts.governance,
+      },
     ]);
   });
 

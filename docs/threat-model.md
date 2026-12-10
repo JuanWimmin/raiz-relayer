@@ -54,7 +54,8 @@ Valen para todo lo que sigue.
   tenga la base puede deshacer el seudónimo ([lo que esto no es](data-inventory.md#lo-que-esto-no-es)).
 - **El índice de eventos puede tener huecos si el relayer estuvo caído más que la retención del RPC; se reportan.**
   El RPC público de testnet conserva unos siete días. Lo que faltó ya no se puede pedir: queda
-  anotado y la API lo dice ([huecos](operations.md#huecos)).
+  anotado y la API lo dice ([huecos](operations.md#huecos)). Lo que cae en un hueco tampoco se
+  puede conciliar: `audit reconcile` lo da como "sin cobertura", no como "cuadra".
 - **No se afirma reproducibilidad bit a bit de la imagen.** Lo que se puede comprobar es de qué
   commit y de qué workflow salió ([`docs/build.md`](build.md)).
 - **Con el esquema 2, de las claves del admin solo se reconoce la maestra.** El relayer no arranca
@@ -149,6 +150,7 @@ Estas tres (`TM-EVT-…`) no vienen del plan del SOW 2: se añadieron con el ín
 | TM-V2-01 | Con el esquema 2, el relayer nunca recibe ni reenvía coordenadas con más precisión que la milésima de grado | `test/merchants/register.test.ts` |
 | TM-V2-02 | El nombre del comercio y sus coordenadas no aparecen en logs ni en auditoría | `test/merchants/register.test.ts` |
 | TM-V2-03 | Un consentimiento fuera de la lista se rechaza, y con la lista vacía no se registra ningún comercio | `test/merchants/register.test.ts` |
+| TM-V2-04 | `audit reconcile` detecta una credencial que el Governance configurado emitió por fuera del canje: la lista con su territorio, su residente, su transacción y su ledger, y sale con 1 | `test/cli/reconcile.test.ts` |
 | TM-V2-06 | Con un despliegue de esquema 2, el relayer no arranca si su clave firmante deriva a la cuenta admin | `test/deployments.test.ts`, `test/startup.test.ts` |
 | TM-V2-11 | `GET /v1/events` no sirve las credenciales de residente que indexa: ni sin filtro, ni con `?kind=`, ni sus fuentes, ni sus huecos | `test/events/schema2.test.ts` |
 | TM-V2-12 | CORS solo en las tres lecturas públicas (`/v1/events`, `/v1/metrics/contribution` y `/v1/health`) y nunca con credenciales: ninguna otra ruta lo lleva, tampoco las que escriben ni las del operador | `test/cors.test.ts` |
@@ -181,6 +183,18 @@ de comercios:
   CONSENT_NOT_ALLOWED` sin leer la cadena ni gastar cupo; con la lista vacía, el registro responde
   `404`. El relayer comprueba que el hash sea uno de la lista, no que el comercio haya visto ese
   manifiesto: eso lo declara quien llama.
+
+La TM-V2-04 llega con el bloque R7 de la misma sección, y es de su lista. `audit reconcile` solo
+lee la base: cruza los `credential_issued` y los `credential_revoked` que el índice guardó del
+Governance configurado con los canjes y las revocaciones aplicados contra ese contrato. Para
+saberlo, desde el R7 la ruta guarda el Governance en la tarea, y el canje y la revocación lo anotan
+al aplicarse (`contract`, en `invite.redeemed` y en `credential.revoked`). Detecta,
+no impide: cuando encuentra una credencial emitida desde la cuenta del operador sin pasar por el
+canje, esa credencial ya pudo votar. Y solo ve lo que vio el índice: lo que cayó en un hueco o antes
+de que empezara sale "sin cobertura", y lo que emite o revoca el admin propio de un territorio no
+pasa por el relayer, así que va aparte si se declara con `--admin-territory`. El test usa eventos
+con la forma exacta de los vectores, leídos por los decodificadores del R6 con una red de mentira;
+ninguno es de una red ([conciliar las credenciales](operations.md#conciliar-las-credenciales-v2)).
 
 La clave del admin vive en frío y nunca va en el relayer (4.1 del plan del SOW 2): con el esquema 2
 el relayer firma por la cuenta del operador. La comprobación mira si la clave deriva a la cuenta
@@ -339,6 +353,12 @@ dinero.
   una queda en la auditoría con la llave que la firmó, y se deshace volviendo a emitir, con códigos
   nuevos; los votos que esas personas ya dieron no se pierden, pero no votan en las propuestas
   creadas antes de recibir la credencial nueva (D-22). Se retira como las demás.
+- **Emitir o revocar desde la cuenta del operador sin pasar por el relayer (v2).** Quien tenga una
+  clave que firme por esa cuenta —la del relayer u otra que la cuenta acepte— puede llamar a
+  `issue_credential` y a `revoke_credential` del Governance directamente, sin canje ni petición
+  firmada. `audit reconcile` lo detecta después (TM-V2-04, para la emisión), si el índice vio el
+  evento; no lo impide, y lo que se votó mientras tanto queda. Qué hacer:
+  [conciliar las credenciales](operations.md#conciliar-las-credenciales-v2).
 - **Repetir una petición del operador si el reloj del relayer retrocede.** El nonce de una petición
   aceptada se guarda al menos diez minutos, contados con el reloj del relayer. Con un reloj que
   solo avanza eso basta: cuando el nonce se borra, el timestamp firmado ya quedó fuera de la

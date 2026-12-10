@@ -62,6 +62,8 @@ const NETWORK_PASSPHRASES = {
 const JOB_TIMEOUT_MARGIN_MS = 5_000;
 /** El número de ledger más alto que cabe en un cursor del RPC (31 bits). */
 export const MAX_LEDGER = 2_147_483_647;
+/** El archivo de despliegue cuando `DEPLOYMENTS_FILE` no dice otro. Lo lee también `audit reconcile`. */
+export const DEFAULT_DEPLOYMENTS_FILE = "config/deployments.testnet.json";
 
 /** Aviso de arranque cuando RELAYER_APP_KEY sigue en el entorno (la variable se ignora; texto fijo, nunca su valor). */
 export const APP_KEY_UNUSED_WARNING =
@@ -148,7 +150,7 @@ const envSchema = z.object({
   OPERATOR_KEYS: z.string().optional(),
   VAULT_ENDPOINTS_ENABLED: boolFromEnv,
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
-  DEPLOYMENTS_FILE: z.string().default("config/deployments.testnet.json"),
+  DEPLOYMENTS_FILE: z.string().default(DEFAULT_DEPLOYMENTS_FILE),
   QUEUE_CAP: intFromEnv(20, 1),
   JOB_DEADLINE_MS: intFromEnv(70_000, 5_000),
   JOB_TIMEOUT_MS: intFromEnv(90_000, 5_000),
