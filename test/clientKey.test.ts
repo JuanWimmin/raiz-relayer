@@ -128,4 +128,12 @@ describe("las variables del origen de la IP", () => {
     expect(config.clientIp).toEqual({ source: "header", header: "fly-client-ip", trustedProxies: ["172.16.0.0/12"] });
     expect(warnings).toEqual([]);
   });
+
+  it("el fly.toml de la app de v1 declara la bóveda encendida: desde la 0.5.0 está apagada por defecto, y la pantalla de rendimiento de la app 0.4.0 la usa", () => {
+    const toml = readFileSync(new URL("../fly.toml", import.meta.url), "utf8");
+    const envTable = /^\[env\]\r?\n([\s\S]*?)^\[/m.exec(toml)?.[1] ?? "";
+    const declared = Object.fromEntries([...envTable.matchAll(/^\s*([A-Z_]+)\s*=\s*"([^"]*)"\s*$/gm)].map((m) => [m[1]!, m[2]!]));
+    expect(declared["VAULT_ENDPOINTS_ENABLED"]).toBe("true");
+    expect(loadConfig(unset(declared)).config.vaultEndpointsEnabled).toBe(true);
+  });
 });

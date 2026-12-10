@@ -3,9 +3,10 @@
  * POST /v1/vault/redeem  → Pool.redeem_from_vault(admin, barrio_id, shares)
  *
  * Extensión fuera del SOW (pantalla Yield). Mueven fondos solo Pool ↔
- * yield_adapter, sin pérdida posible. Con `VAULT_ENDPOINTS_ENABLED=false`
- * las rutas existen pero responden 404 NOT_FOUND ("vault endpoints
- * deshabilitados"), igual que cualquier ruta inexistente.
+ * yield_adapter, sin pérdida posible. Apagadas por defecto desde la 0.5.0
+ * (D-47): sin `VAULT_ENDPOINTS_ENABLED=true` las rutas existen pero responden
+ * 404 NOT_FOUND ("vault endpoints deshabilitados"), igual que cualquier ruta
+ * inexistente.
  *
  * Cupos compartidos entre ambas: `vaultDaily` (20/día global) +
  * `vaultPerIpDaily` (20/día por IP). Los montos llegan como string decimal y

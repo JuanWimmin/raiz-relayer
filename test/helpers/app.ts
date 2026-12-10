@@ -30,6 +30,11 @@ process.once("exit", () => rmSync(deploymentsDir, { recursive: true, force: true
  * Variables de entorno de test. Como en el despliegue en Fly, un proxy de
  * confianza —loopback, que es de donde llegan las peticiones de `inject`—
  * escribe la IP del cliente en `Fly-Client-IP`.
+ *
+ * La bóveda (`/v1/vault/*`) está apagada por defecto desde la 0.5.0, pero aquí
+ * se enciende: muchos tests usan un depósito como la operación de ejemplo, la
+ * que no depende de cuál sea. El valor por defecto lo fijan `test/routes.test.ts`
+ * y `test/health.test.ts`, que la quitan con `withoutVaultFlag`.
  */
 export function testEnv(extra: Record<string, string> = {}): Record<string, string> {
   return {
@@ -40,8 +45,15 @@ export function testEnv(extra: Record<string, string> = {}): Record<string, stri
     CLIENT_IP_SOURCE: "header",
     CLIENT_IP_HEADER: "fly-client-ip",
     TRUSTED_PROXY_CIDRS: "127.0.0.1/32",
+    VAULT_ENDPOINTS_ENABLED: "true",
     ...extra,
   };
+}
+
+/** El mismo entorno sin `VAULT_ENDPOINTS_ENABLED`: el de quien no la declara. */
+export function withoutVaultFlag(env: Record<string, string>): Record<string, string> {
+  const { VAULT_ENDPOINTS_ENABLED: _flag, ...rest } = env;
+  return rest;
 }
 
 export function testConfig(extra: Record<string, string> = {}): Config {
