@@ -353,7 +353,7 @@ export interface ReconcileOptions {
   adminTerritories?: Iterable<string> | undefined;
 }
 
-type Range = { fromLedger: number; toLedger: number };
+export type Range = { fromLedger: number; toLedger: number };
 
 const ROW_TYPE: Record<CredentialSide, RowType> = { issued: "redemption", revoked: "revocation" };
 const EVENT_MISMATCH: Record<CredentialSide, MismatchType> = { issued: "issued_outside_redemption", revoked: "revoked_outside_relayer" };
@@ -392,7 +392,12 @@ function rangeOf(snapshot: ReconcileSnapshot, counted: readonly CredentialRow[],
   return { fromLedger, toLedger };
 }
 
-function coverageOf(source: IndexedSource | undefined, range: Range | null): SourceCoverage {
+/**
+ * Qué tramos de `range` no cubre la fuente: lo que cae antes de su
+ * `start_ledger` o después de su `last_ledger`, y sus huecos. La usa también
+ * `audit ttl-list` (src/audit/ttlList.ts).
+ */
+export function coverageOf(source: IndexedSource | undefined, range: Range | null): SourceCoverage {
   const startLedger = source?.startLedger ?? null;
   const lastLedger = source?.lastLedger ?? null;
   if (range === null) return { startLedger, lastLedger, gapCount: 0, uncovered: [] };

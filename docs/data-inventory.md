@@ -150,6 +150,11 @@ configuración: [Detrás de un proxy](deployment.md#detrás-de-un-proxy-de-dónd
   dice la cadena; de una tarea en curso, además su número. Nunca un código de invitación ni su hash.
   Sale por la salida estándar de la orden, no por el log del relayer: si se guarda, cuánto dura lo
   decide quien la corre ([conciliar las credenciales](operations.md#conciliar-las-credenciales-v2)).
+- **En la terminal de quien opera, con `audit ttl-list`:** la dirección de cada residente con una
+  credencial viva, junta en una lista para la CLI de TTL del monorepo. Es lo que dice la cadena,
+  pero junto abarata el censo de un territorio: sale por la salida estándar de la orden, no por el
+  log del relayer ni por ninguna ruta, y cuánto se guarda lo decide quien la corre
+  ([la lista de credenciales](operations.md#la-lista-de-credenciales-para-la-cli-de-ttl-v2)).
 - **En los logs:** lo que dice la tabla de arriba, a la salida estándar del proceso. Dónde acaban y
   cuánto se conservan lo decide quien opera el relayer; con `compose.yaml`, en los archivos de log
   de Docker de esa máquina, hasta 50 MB.
