@@ -2,7 +2,7 @@
 
 > **Solo testnet, sin auditoría de seguridad, no apto para dinero real.**
 
-Qué promete la versión 0.4.0, ante quién, y qué no promete.
+Qué promete la versión 0.5.0, ante quién, y qué no promete.
 
 Lo que se puede comprobar con un test está escrito como una **afirmación**, con su identificador
 (`TM-…`): la tabla de [Afirmaciones](#afirmaciones). Lo demás va como lo que
@@ -237,7 +237,8 @@ los cupos:
   milésimas y con un consentimiento de la lista `CONSENT_HASHES` (TM-V2-03); el relayer no
   comprueba que el comercio lo aceptara de verdad.
 - **Mover el fondo ocioso** de un barrio entre líquido y Blend (`vault/deposit`, `vault/redeem`),
-  siempre dentro del colchón que impone el contrato. No puede sacarlo del protocolo.
+  siempre dentro del colchón que impone el contrato. No puede sacarlo del protocolo. Desde la 0.5.0
+  solo si quien opera la enciende (`VAULT_ENDPOINTS_ENABLED=true`): por defecto está apagada.
 
 **Lo que ya no puede cualquiera: acuñar un residente.** Hasta la 0.3.1 bastaba un `curl` para dar a
 cualquier dirección el soulbound de cualquier barrio, y un residente vota. Desde la 0.4.0 la

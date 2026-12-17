@@ -7,8 +7,13 @@
  */
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { makeApp, testConfig, testEnv, testSigner } from "./helpers/app.js";
+import { loadConfig } from "../src/config.js";
+import { makeApp as makeTestApp, testConfig, testEnv, testSigner, withoutVaultFlag } from "./helpers/app.js";
 import { deploymentV2, writeDeployments } from "./helpers/deployments.js";
+
+/** La app con el entorno de test tal cual lo dejaría quien no declara la bóveda: con su valor por defecto. */
+const makeApp = (deps: { env?: Record<string, string> } = {}) =>
+  makeTestApp({ config: loadConfig(withoutVaultFlag(testEnv(deps.env))).config });
 
 /** Los cupos por defecto: no dependen del esquema. */
 const LIMITS = {
@@ -60,7 +65,8 @@ describe("GET /v1/health, con cada esquema del archivo de despliegue", () => {
         remainingToday: 50,
       },
       limits: LIMITS,
-      vaultEndpoints: true,
+      // La bóveda, apagada por defecto desde la 0.5.0 (VAULT_ENDPOINTS_ENABLED).
+      vaultEndpoints: false,
       queue: { pending: 0 },
       jobs: { inFlight: 0, needsReview: 0 },
       invites: { enabled: false, audience: `testnet:${admin}`, rejected: { malformed: 0, unknown: 0 } },
@@ -116,7 +122,7 @@ describe("GET /v1/health, con cada esquema del archivo de despliegue", () => {
         remainingToday: 50,
       },
       limits: LIMITS,
-      vaultEndpoints: true,
+      vaultEndpoints: false,
       queue: { pending: 0 },
       jobs: { inFlight: 0, needsReview: 0 },
       invites: { enabled: false, audience: `testnet:${v2.json.operator}`, rejected: { malformed: 0, unknown: 0 } },

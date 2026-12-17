@@ -14,9 +14,11 @@
 # OJO: los POST son reales y consumen cupos diarios, los de tu IP y los globales
 # (docs/api.md § Límites y cupos). Con los placeholders por defecto nada llega a
 # firmarse: el faucet y la validación se rechazan antes de consumir (404/400),
-# pero el registro y el vault se rechazan al simular (404) y cada pasada gasta
-# una unidad de su cupo (dos el vault). El canje con un código que nadie emitió
-# gasta uno de los diez rechazos por hora de tu IP.
+# pero el registro se rechaza al simular (404) y cada pasada gasta una unidad de
+# su cupo. La bóveda está apagada por defecto desde la 0.5.0: responde 404 sin
+# gastar nada; encendida (VAULT_ENDPOINTS_ENABLED=true), se rechaza al simular y
+# gasta dos. El canje con un código que nadie emitió gasta uno de los diez
+# rechazos por hora de tu IP.
 #
 # Este script no emite ni canjea invitaciones de verdad: para eso hace falta
 # una llave de operador (docs/operations.md § Invitaciones).
@@ -116,8 +118,9 @@ call POST /v1/register-merchant '{
   "category": "cafe"
 }'
 
-# 7. Vault (404 NOT_FOUND si VAULT_ENDPOINTS_ENABLED=false). Montos i128 como string.
-#    Con el barrio placeholder fallan al simular: gastan 1 de cupo cada una.
+# 7. Vault: 404 NOT_FOUND salvo con VAULT_ENDPOINTS_ENABLED=true (apagada por defecto
+#    desde la 0.5.0). Montos i128 como string. Encendida y con el barrio placeholder,
+#    fallan al simular: gastan 1 de cupo cada una.
 call POST /v1/vault/deposit '{"barrioId":"'"$SMOKE_BARRIO_ID"'","amountStroops":"20000000"}'
 call POST /v1/vault/redeem  '{"barrioId":"'"$SMOKE_BARRIO_ID"'","shares":"1"}'
 

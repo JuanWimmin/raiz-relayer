@@ -2,7 +2,7 @@
 
 > **Solo testnet, sin auditoría de seguridad, no apto para dinero real.**
 
-Cómo poner en marcha la versión 0.4.0 y mantenerla: el despliegue de referencia con Docker Compose,
+Cómo poner en marcha la versión 0.5.0 y mantenerla: el despliegue de referencia con Docker Compose,
 sus puertos, volúmenes y secretos, las variables, la base de datos, el respaldo y la restauración,
 la actualización, las llaves del operador y, al final, las notas de Fly.io.
 
@@ -15,7 +15,7 @@ Lo que se prueba y lo que no:
 - **Se prueba al etiquetar** (workflow [`testnet-e2e`](../.github/workflows/testnet-e2e.yml)): un canje
   real con la imagen publicada.
 - **No se ha probado:** pasar de una imagen a otra con una base ya en uso, poner un proxy delante
-  del puerto de Compose, y la 0.4.0 en Fly.io. Donde este documento habla de eso, lo dice.
+  del puerto de Compose, y la 0.5.0 en Fly.io. Donde este documento habla de eso, lo dice.
 
 ## Requisitos
 
@@ -199,9 +199,9 @@ Opcionales (default entre paréntesis):
 | `REDEEM_FAILURES_PER_IP_PER_HOUR` | `10` | Canjes de invitación **rechazados** que se le admiten a una IP en una hora. Los que salen bien no cuentan |
 | `OPERATOR_KEYS` | `[]` | Llaves del operador: un arreglo JSON de `{ "id", "publicKey", "purpose": "invites" \| "registry" \| "credentials", "status": "active" \| "retired" }`, hasta 32. Solo claves **públicas** (`G…`); con una secreta el proceso no arranca. Cada propósito, con su propio par de claves. Ver [Llaves del operador y sus propósitos](operations.md#llaves-del-operador-y-sus-propósitos) |
 | `VAULT_PER_IP_DAILY` | `20` | Cupo diario por IP conjunto de `vault/*` (deposit + redeem) |
-| `VAULT_ENDPOINTS_ENABLED` | `true` | `false` → `/v1/vault/*` responde 404 |
+| `VAULT_ENDPOINTS_ENABLED` | `false` | `true` → enciende `/v1/vault/*`. Apagados, que es lo que hay desde la 0.5.0, responden `404 NOT_FOUND` sin gastar cupo y `/v1/health` dice `vaultEndpoints: false`: la pantalla de rendimiento de la app 0.4.0 deja "Mover fondos" en modo lectura ([la bóveda](api.md#post-v1vaultdeposit-y-post-v1vaultredeem-extensión-fuera-del-sow)) |
 | `LOG_LEVEL` | `info` | pino (`fatal…trace`, `silent`) |
-| `DEPLOYMENTS_FILE` | `config/deployments.testnet.json` | El [archivo de despliegue](#el-archivo-de-despliegue-deployments_file): el de v1 (el de la imagen, copia literal del `deployments.json` del monorepo) o uno de esquema 2 |
+| `DEPLOYMENTS_FILE` | `config/deployments.testnet.json` | El [archivo de despliegue](#el-archivo-de-despliegue-deployments_file): el de v1 (el de la imagen, copia literal del `deployments.json` del monorepo) o uno de esquema 2 (el de testnet, cuando llegue, en `config/deployments.v2.testnet.json`) |
 | `QUEUE_CAP` | `20` | Jobs en espera antes de `503 QUEUE_FULL` |
 | `JOB_DEADLINE_MS` | `70000` | Deadline del pipeline por job (simulate → poll) |
 | `RPC_REQUEST_TIMEOUT_MS` | `15000` | Timeout de **cada** request HTTP al RPC/Horizon (un upstream colgado no bloquea la cola) |
@@ -240,10 +240,15 @@ clave pegada ahí por error: solo dice qué es (un texto, un número…).
 **Esquema 1.** Es el archivo de v1, el de la imagen (`config/deployments.testnet.json`), y se lee
 exactamente como en la 0.4.0: `network`, `admin`, `usdc_sac`, `usdc_issuer`, los cinco contratos
 (`pool`, `governance`, `treasury`, `rewards`, `yield_adapter`) y, opcionales, `blend_pool` y
-`deployed_at`. Con él el relayer se comporta como la 0.4.0.
+`deployed_at`. Con él el relayer se comporta como la 0.4.0, salvo la bóveda, que desde la 0.5.0 hay
+que encender ([De la 0.4.0 a la 0.5.0](#de-la-040-a-la-050)).
 
-**Esquema 2.** Lo escribe el workflow de despliegue de v2, con esta forma exacta (4.5 del plan del
-SOW 2); todos los campos son obligatorios:
+**Esquema 2.** Lo escribe el workflow de despliegue de v2 (`deploy-testnet`, en el monorepo), con
+esta forma exacta (4.5 del plan del SOW 2); todos los campos son obligatorios. El de testnet va en
+este repo, copia literal, en `config/deployments.v2.testnet.json`: así entra en la imagen, que lleva
+la carpeta `config/`, y lo vigila la [sonda](../README.md#tests). **Todavía no está:** ese workflow
+no ha corrido. Llega con un PR que lo copia; hasta entonces la sonda se salta la parte de v2 y lo
+dice.
 
 ```json
 {
@@ -317,7 +322,9 @@ Lo que hace esta versión con un archivo de esquema 2, y lo que todavía no:
   contra el que se hicieron, cosa que el relayer hace desde esta versión. Por eso se recomienda, sin
   ser obligatorio, que el relayer de v2 empiece con una base nueva: los canjes de una base que viene
   de la 0.4.0 no lo llevan y salen aparte, "sin atribuir".
-- Los endpoints de la bóveda todavía llaman a los contratos con la interfaz de v1.
+- Los endpoints de la bóveda están apagados por defecto, con cualquier esquema. Si se encienden
+  (`VAULT_ENDPOINTS_ENABLED=true`), llaman a los contratos con la interfaz de v1: con v2 no se han
+  probado.
 
 ### La lista de consentimientos (`CONSENT_HASHES`)
 
@@ -590,6 +597,35 @@ anterior migra con sus filas y que una más nueva que el código se rechaza.
 memoria. Es una instalación nueva, con volumen. Lo que cambia para quien la opera y para la app
 está en las [notas de la versión](../README.md#notas-de-versión).
 
+### De la 0.4.0 a la 0.5.0
+
+La 0.5.0 **no trae migraciones**: una base de la 0.4.0 abre tal cual. Lo que hay que mirar:
+
+- **Con el archivo de v1** el relayer hace lo de la 0.4.0. Si se usaba la bóveda, hay que
+  encenderla: `VAULT_ENDPOINTS_ENABLED=true`. Sin eso, `/v1/vault/*` responde `404` y la pantalla
+  de rendimiento de la app 0.4.0 deja "Mover fondos" en modo lectura.
+- **La clave** se llama ahora `RELAYER_SIGNER_SECRET`. `RELAYER_ADMIN_SECRET` sigue valiendo, con
+  un `warn` al arrancar (ver [Variables de entorno](#variables-de-entorno)).
+- **La huella de los canjes.** La tarea de cada canje anota ahora el Governance contra el que se
+  hizo, y con eso cambia la huella de la petición. Con la base de antes, un canje que se repite con
+  la `idempotency-key` de una tarea aceptada antes de actualizar responde
+  `422 IDEMPOTENCY_MISMATCH` mientras el diario la recuerde (`IDEMPOTENCY_TTL_MS`, 24 h desde que
+  terminó). Pasadas esas 24 h, o con otra llave, el canje sigue su curso.
+- **El relayer de v2 es otra instalación**, con su propia cuenta firmante (la del operador), su
+  archivo de esquema 2 y su volumen: no se cambia el archivo de un relayer de v1 en marcha. Se
+  recomienda, sin ser obligatorio, que empiece con **una base nueva**: con una que venga de la 0.4.0,
+  sus canjes quedan "sin atribuir" en [`audit reconcile`](operations.md#conciliar-las-credenciales-v2),
+  que sale con 3, y los canjes y las revocaciones que se repitan con una llave de antes responden
+  `422 IDEMPOTENCY_MISMATCH` como arriba. Con una base nueva no pasa ninguna de las dos cosas.
+- **Variables nuevas**, que solo usa el esquema 2: `CONSENT_HASHES` (sin ella el registro de
+  comercios de v2 está apagado) y las llaves `registry` y `credentials` de `OPERATOR_KEYS`, para
+  dar de alta territorios, dar de baja comercios y revocar credenciales
+  ([Llaves del operador](operations.md#llaves-del-operador-y-sus-propósitos)).
+
+Lo que cambia para la app y para quien opera está en las
+[notas de la versión](../README.md#notas-de-versión). En Fly, el relayer de v2 va en
+[su propia app](#la-050-en-flyio-la-app-raiz-relayer-v2).
+
 Para cambiar una variable basta editar `.env` y correr `docker compose up -d`, que vuelve a crear
 el contenedor. `docker compose restart` **no** relee `.env`.
 
@@ -684,9 +720,10 @@ lo demás funciona, pero no se emiten códigos y nadie puede canjear.
 ## Fly.io
 
 > **Lo que sigue describe la app `raiz-relayer` de Fly, que corre la 0.3.1** contra los contratos
-> v1 y no usa base de datos. No despliegues la 0.4.0 en ella: desde que el estado va a SQLite hace
-> falta un volumen, que ese `fly.toml` todavía no declara. La 0.4.0 va a otra app, con volumen:
-> [más abajo](#la-040-en-flyio).
+> v1 y no usa base de datos. Sirve a v1 y a la app 0.4.0 hasta que v1 se retire (22-ene-2027) y no
+> se actualiza: desde que el estado va a SQLite hace falta un volumen, que ese `fly.toml` no
+> declara. El relayer de v2 va en otra app, `raiz-relayer-v2`, con volumen:
+> [más abajo](#la-050-en-flyio-la-app-raiz-relayer-v2).
 
 Fly.io (región `iad` — Ashburn; `bog` y `mia` están deprecadas en Fly y no admiten máquinas nuevas — `fly.toml` incluido):
 
@@ -737,11 +774,74 @@ red), no a `/v1/health`. Si sondeara `/v1/health`, una caída de Stellar (503) h
 sacara al relayer de servicio justo cuando la app necesita leer `ok:false` para desactivar el
 flujo admin. El `HEALTHCHECK` del Dockerfile sigue el mismo criterio.
 
-### La 0.4.0 en Fly.io
+### La 0.5.0 en Fly.io: la app `raiz-relayer-v2`
 
-**Sin probar.** La 0.4.0 no se ha desplegado en Fly: lo que sigue es lo que hace falta según la
-documentación de Fly y lo que exige el relayer, y hay que comprobarlo en una app nueva antes de
-darle tráfico.
+**Sin probar.** Ni la 0.4.0 ni la 0.5.0 se han desplegado en Fly. Lo que sigue es lo que hace falta
+según la documentación de Fly y lo que exige el relayer; hay que comprobarlo en la app nueva antes
+de darle tráfico. **Los pasos los da una persona**: ningún workflow de este repositorio despliega en
+Fly.
+
+Es la segunda app del plan del SOW 2 (sección 8): `raiz-relayer-v2`, con volumen y una sola
+máquina, para el relayer de v2. La app `raiz-relayer` no se toca.
+
+1. **Lo que tiene que estar antes.** El archivo de v2 en `config/deployments.v2.testnet.json`,
+   dentro de la imagen que se va a desplegar ([esquema 2](#el-archivo-de-despliegue-deployments_file)):
+   si el tag se hizo antes de que el archivo llegara, esa imagen no lo lleva y hace falta otra que
+   sí. La clave de la cuenta del operador o de un firmante suyo, nunca la del admin. Las partes
+   públicas de las llaves del operador (`OPERATOR_KEYS`) y, para registrar comercios, la lista
+   `CONSENT_HASHES`.
+2. **La app y el volumen**, en la región de la otra app:
+
+   ```bash
+   fly apps create raiz-relayer-v2
+   fly volumes create raiz_relayer_data --app raiz-relayer-v2 --region iad --size 1
+   ```
+
+3. **Su configuración**, en un archivo aparte (por ejemplo `fly.v2.toml`, fuera de este
+   repositorio o en un PR propio): el `fly.toml` de este repositorio es el de la app de v1. Parte de
+   ese archivo y cambia esto:
+
+   ```toml
+   app = "raiz-relayer-v2"
+
+   [env]
+     DEPLOYMENTS_FILE = "config/deployments.v2.testnet.json"
+     MIGRATE_ON_START = "true"
+     OPERATOR_KEYS = '[{"id":"…","publicKey":"G…","purpose":"invites","status":"active"}]'
+     CONSENT_HASHES = "<hash del manifiesto de consentimiento>"
+     # El fly.toml de v1 la enciende para la app 0.4.0; en v2 va apagada, como pide el plan.
+     VAULT_ENDPOINTS_ENABLED = "false"
+
+   [mounts]
+     source = "raiz_relayer_data"
+     destination = "/data"
+   ```
+
+   `NETWORK`, `PORT`, `LOG_LEVEL`, la IP del cliente, el `kill_timeout`, `[http_service]` y el
+   sondeo de `/v1/live` quedan como en el `fly.toml` de este repositorio.
+4. **El secreto**, sin desplegar todavía:
+
+   ```bash
+   fly secrets set --app raiz-relayer-v2 --stage RELAYER_SIGNER_SECRET=S…
+   ```
+
+5. **El despliegue**, con la imagen publicada por su digest ([comprobarla antes](build.md)) y una
+   sola máquina:
+
+   ```bash
+   fly deploy --config fly.v2.toml --image ghcr.io/juanwimmin/raiz-relayer@sha256:<digest> --ha=false
+   ```
+
+6. **La comprobación**: `curl -s https://raiz-relayer-v2.fly.dev/v1/health` tiene que decir
+   `"deploymentsSchema": 2`, el `release` del despliegue de v2, `"signerAuthorized": true` y
+   `"vaultEndpoints": false`. Después, `fly logs --app raiz-relayer-v2` sin líneas `fatal`.
+7. **El faucet de v2** paga desde la cuenta del operador, con el activo de `asset`: hasta que esa
+   cuenta tenga saldo, `/v1/health` dice `faucet.enabled: false`. Se fondea con el
+   [runbook de re-fondeo](operations.md#runbook-re-fondear-el-faucet), que no requiere ninguna clave del
+   proyecto. Ese runbook está escrito para la cuenta admin de v1 y el USDC de Blend: para v2, el
+   destino del pago es la cuenta del operador y el activo, el de `asset`. **Sin probar** con v2.
+
+Lo que exige el relayer en Fly, con cualquier versión desde la 0.4.0:
 
 - **Volumen.** La base necesita uno, montado en `/data`:
 

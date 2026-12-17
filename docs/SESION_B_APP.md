@@ -126,8 +126,8 @@ Los dos consumidores del admin que el plan original no listaba:
 - `deposit()` → `POST /v1/vault/deposit { barrioId, amountStroops }` (string decimal i128).
 - `withdrawAll()` → `POST /v1/vault/redeem { barrioId, shares }`; las `shares` las lee la app
   (`yield_adapter.shares_of`) y las manda como string.
-- Si `health.vaultEndpoints == false` (relayer con `VAULT_ENDPOINTS_ENABLED=false`), las rutas
-  responden 404 `NOT_FOUND`: la pantalla Yield debe quedar en **solo lectura** (APY, posiciones)
+- Si `health.vaultEndpoints == false` (relayer sin `VAULT_ENDPOINTS_ENABLED=true`, que desde la
+  0.5.0 es lo que hay por defecto), las rutas responden 404 `NOT_FOUND`: la pantalla Yield debe quedar en **solo lectura** (APY, posiciones)
   sin botones de depositar/retirar. Estos endpoints son una extensión fuera del SOW y se pueden
   apagar sin romper D1.
 

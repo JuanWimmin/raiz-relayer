@@ -2,7 +2,7 @@
 
 > **Solo testnet, sin auditoría de seguridad, no apto para dinero real.**
 
-Qué datos pasan por el relayer 0.4.0, cuáles guarda, dónde, cuánto tiempo y quién puede verlos.
+Qué datos pasan por el relayer 0.5.0, cuáles guarda, dónde, cuánto tiempo y quién puede verlos.
 Cubre el relayer: su base, sus logs y lo que manda a la cadena. Lo que guardan la app y los
 contratos por su cuenta no está aquí.
 

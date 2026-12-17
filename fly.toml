@@ -40,6 +40,10 @@ kill_timeout = 120
   CLIENT_IP_SOURCE = "header"
   CLIENT_IP_HEADER = "fly-client-ip"
   TRUSTED_PROXY_CIDRS = "172.16.0.0/12"
+  # La bóveda (/v1/vault/*): la usa la pantalla de rendimiento de la app 0.4.0, que
+  # sirve esta app. La 0.3.1 la tiene encendida por defecto; desde la 0.5.0 está
+  # apagada si no se dice (D-47), así que aquí se dice.
+  VAULT_ENDPOINTS_ENABLED = "true"
 
 [http_service]
   internal_port = 8080

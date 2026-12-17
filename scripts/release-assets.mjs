@@ -214,7 +214,7 @@ export function releaseNotes(files, context) {
     "",
     `Imagen: \`${context.image}\``,
     "",
-    `Qué trae esta versión: «Notas de versión», en ${at("README.md")}. Cómo se despliega: ${at("docs/deployment.md")}.`,
+    `Qué trae esta versión: "Notas de versión", en ${at("README.md")}. Cómo se despliega: ${at("docs/deployment.md")}.`,
     "",
     "## Cómo comprobarla",
     "",

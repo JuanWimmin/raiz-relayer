@@ -33,7 +33,10 @@ writeFileSync(deploymentsFile, JSON.stringify({ ...baseDeployments, admin: admin
 /* El origen de la IP es configuración explícita y por defecto es la conexión
  * (ver src/clientIp.ts). Estos tests reproducen el despliegue en Fly: un proxy
  * de confianza —aquí loopback, que es de donde llegan las peticiones de
- * `inject`— escribe la IP del cliente en `Fly-Client-IP`. */
+ * `inject`— escribe la IP del cliente en `Fly-Client-IP`.
+ * La bóveda (`/v1/vault/*`) está apagada por defecto desde la 0.5.0. Aquí se
+ * enciende porque un depósito es la operación de ejemplo de los tests que no
+ * dependen de cuál sea; el valor por defecto lo prueba "POST /v1/vault/*". */
 function testEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   return {
     NETWORK: "testnet",
@@ -43,6 +46,7 @@ function testEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
     CLIENT_IP_SOURCE: "header",
     CLIENT_IP_HEADER: "fly-client-ip",
     TRUSTED_PROXY_CIDRS: "127.0.0.1/32",
+    VAULT_ENDPOINTS_ENABLED: "true",
     ...extra,
   };
 }
@@ -773,6 +777,30 @@ describe("POST /v1/mint-resident (cerrado desde la 0.4.0) y /v1/register-merchan
 });
 
 describe("POST /v1/vault/*", () => {
+  it("apagado por defecto desde la 0.5.0: sin VAULT_ENDPOINTS_ENABLED, las dos rutas responden 404 sin llegar al servicio, y /v1/health lo dice", async () => {
+    const { VAULT_ENDPOINTS_ENABLED: _on, ...env } = testEnv();
+    const { config } = loadConfig(env);
+    expect(config.vaultEndpointsEnabled).toBe(false);
+    const service = fakeService();
+    const app = await buildApp({ config, service, logger: createLogger("silent") });
+    apps.push(app);
+
+    for (const [url, body] of [
+      ["/v1/vault/deposit", DEPOSIT],
+      ["/v1/vault/redeem", { barrioId: BARRIO, shares: "12345" }],
+    ] as const) {
+      const res = await post(app, url, body);
+      expect(res.statusCode, url).toBe(404);
+      expect(res.json(), url).toMatchObject({ ok: false, error: { code: "NOT_FOUND", message: "vault endpoints deshabilitados" } });
+    }
+    expect(service.vaultDeposit).not.toHaveBeenCalled();
+    expect(service.vaultRedeem).not.toHaveBeenCalled();
+    const health = (await app.inject({ method: "GET", url: "/v1/health" })).json();
+    expect(health.vaultEndpoints).toBe(false);
+    // Se encienden diciéndolo: con "true" (o 1, yes, on), como el resto de variables booleanas.
+    expect(loadConfig({ ...env, VAULT_ENDPOINTS_ENABLED: "true" }).config.vaultEndpointsEnabled).toBe(true);
+  });
+
   it("deshabilitado (VAULT_ENDPOINTS_ENABLED=false) → 404", async () => {
     const service = fakeService();
     const { app } = await makeApp(service, { VAULT_ENDPOINTS_ENABLED: "false" });

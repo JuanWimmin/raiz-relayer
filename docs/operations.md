@@ -814,8 +814,8 @@ indexador contra la red sin tocar la base. Si el RPC cambió de formato, toca ac
   [métrica del aporte](api.md#get-v1metricscontribution-público-sin-red), que ya hace esas
   comprobaciones.
 - **Necesita un RPC que entienda el comodín `**`** en el filtro de temas de `getEvents`. El de
-  testnet (30.0.1) lo entiende, y la sonda lo comprueba en cada corrida con eventos reales (los de
-  los contratos v1: la sonda todavía no lee los de v2).
+  testnet (30.0.1) lo entiende, y la sonda lo comprueba en cada corrida con eventos reales, con las
+  fuentes de v1 y, cuando el despliegue de v2 está en el repo, con las de v2.
 - **CORS solo en tres lecturas, y solo con un despliegue v2:** `GET /v1/events`, la métrica y
   `GET /v1/health` ([CORS](api.md#cors-de-las-lecturas-públicas)).
 
@@ -1082,6 +1082,10 @@ falla por debajo de 7) o `ttl.restauracion` declara entradas por restaurar. En l
 que solo lee pide firmante: una simulación sobre algo archivado deja de ser de solo lectura. El
 primer pago tras el archivado paga además la restauración.
 
+La sonda mira el TTL de los dos despliegues, el de v1 y el de v2, con el mismo umbral, y cada aviso
+dice de qué esquema es (`sonda v1 ttl.contratos` o `sonda v2 ttl.contratos`). Este runbook es el de
+**v1**, el de la demo. Para v2, ver [más abajo](#el-ttl-de-v2).
+
 **Remedio.** Actions → `ttl-demo` → *Run workflow*. Sin marcar "aplicar" muestra el plan: qué claves
 encontró, cuáles están archivadas y cuánto le queda a cada una. Marcándolo, crea una cuenta
 desechable, la fondea con friendbot, restaura lo archivado y extiende todo hasta el objetivo (45
@@ -1103,6 +1107,16 @@ repetirlo no rehace lo ya hecho.
 **Cuánto cuesta** (testnet, 8 de diciembre de 2026, [evidencia](evidencia/ttl_demo_2026-12-08.md)):
 restaurar 60 entradas y extender 82 a 45 días, 70,78 XLM. Casi todo es el Wasm de los cinco
 contratos (72,5 KB): mantenerlo vivo cuesta del orden de 1,5 XLM al día.
+
+### El TTL de v2
+
+`ttl-demo` es de v1: descubre las claves con `Pool.list_barrios` y las demás lecturas de v1, y no
+sirve para los contratos v2. La herramienta de v2 es la CLI de TTL del monorepo (`tools/ttl`, D-40 y
+sección 10.2 del plan del SOW 2), que **todavía no existe**. Mientras tanto, si la sonda avisa por
+v2, lo que marca `ttl.contratos` son la instancia y el Wasm de sus cinco contratos: se extienden con
+`ExtendFootprintTTL` (o se restauran con `RestoreFootprint`, si ya se archivaron), que puede enviar
+cualquier cuenta, sin ninguna clave del proyecto. `ttl.restauracion` dice si la lectura de la lista
+de territorios (`Pool.list_territories`) tendría algo que restaurar.
 
 ## Runbook: re-fondear el faucet
 

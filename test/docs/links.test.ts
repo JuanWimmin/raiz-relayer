@@ -3,16 +3,20 @@
  *  - cada enlace interno de un `.md` del repositorio lleva a un archivo que
  *    está ahí y, si nombra una sección, a un encabezado de ese archivo;
  *  - están los siete documentos que deja el E1, y el README los enlaza;
- *  - cada ruta que registra la app está en docs/api.md y en el README;
+ *  - cada ruta que registra la app, con un despliegue de esquema 1 y con uno
+ *    de esquema 2, está en docs/api.md y en el README;
  *  - los vectores del código de invitación que copia su documento son los del
  *    archivo de vectores;
- *  - cada comando `npm run …` que cita la documentación existe en package.json.
+ *  - cada comando `npm run …` que cita la documentación existe en package.json;
+ *  - cada script, workflow o archivo que cita existe, salvo los que todavía no
+ *    han llegado (`PENDING`, con su porqué).
  */
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { makeApp } from "../helpers/app.js";
+import { deploymentV2, writeDeployments } from "../helpers/deployments.js";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const read = (path: string): string => readFileSync(join(ROOT, path), "utf8").replace(/\r\n/g, "\n");
@@ -192,14 +196,61 @@ describe("lo que la documentación cita existe", () => {
     expect([...cited].filter(([script]) => !scripts.includes(script)).map(([script, file]) => `${file}: npm run ${script}`)).toEqual([]);
   });
 
-  it("cada script y cada workflow que cita la documentación del E1 está en el repositorio", () => {
+  it("cada script y cada workflow que cita la documentación del E1 está en el repositorio, salvo lo que se cita porque todavía no ha llegado", () => {
     const missing: string[] = [];
+    const pendingCited = new Set<string>();
     for (const doc of ["README.md", "docs/api.md", "docs/build.md", "docs/data-inventory.md", "docs/deployment.md", "docs/invite-code.md", "docs/operations.md", "docs/threat-model.md"]) {
       for (const match of read(doc).matchAll(/(?<![\w./-])((?:scripts|src|test|config|\.github\/workflows)\/[\w./-]+\.(?:ts|mjs|sh|yml|yaml|json|db))(?![\w/-])/g)) {
         const path = match[1] as string;
-        if (!existsSync(join(ROOT, path))) missing.push(`${doc}: ${path}`);
+        if (PENDING.has(path)) pendingCited.add(path);
+        else if (!existsSync(join(ROOT, path))) missing.push(`${doc}: ${path}`);
       }
     }
     expect(missing).toEqual([]);
+    // La excepción vale mientras el archivo no está. Cuando llegue, sobra: quítalo de PENDING.
+    for (const path of PENDING.keys()) {
+      expect(existsSync(join(ROOT, path)), `${path} ya está en el repositorio: quítalo de PENDING`).toBe(false);
+      expect(pendingCited.has(path), `${path} ya no se cita: quítalo de PENDING`).toBe(true);
+    }
+  });
+
+  it("cada ruta que registra la app con un despliegue de esquema 2 está en docs/api.md y en el README", async () => {
+    const v2 = deploymentV2();
+    const app = await makeApp({ env: { DEPLOYMENTS_FILE: writeDeployments(v2.json), RELAYER_SIGNER_SECRET: v2.operator.secret() } });
+    const routes = routesOf(app.printRoutes({ commonPrefix: false }));
+    await app.close();
+    expect(routes.sort()).toEqual([
+      "GET /v1/events",
+      "GET /v1/health",
+      "GET /v1/live",
+      "GET /v1/metrics/contribution",
+      "GET /v1/operator/invites",
+      "POST /v1/faucet",
+      "POST /v1/invites/redeem",
+      "POST /v1/mint-resident",
+      "POST /v1/operator/credentials/revoke",
+      "POST /v1/operator/invites",
+      "POST /v1/operator/invites/revoke",
+      "POST /v1/operator/merchants/deregister",
+      "POST /v1/operator/territories",
+      "POST /v1/register-merchant",
+      "POST /v1/vault/deposit",
+      "POST /v1/vault/redeem",
+    ]);
+    for (const doc of ["docs/api.md", "README.md"]) {
+      const text = read(doc);
+      for (const route of routes) expect(text, `${doc}: ${route}`).toContain(`\`${route}\``);
+    }
   });
 });
+
+/**
+ * Archivos que la documentación cita y que todavía no están en el repositorio,
+ * con el porqué. Solo lo que va a llegar con otro trabajo, no lo que se borró.
+ */
+const PENDING = new Map<string, string>([
+  [
+    "config/deployments.v2.testnet.json",
+    "el despliegue de v2 de testnet: lo escribe el workflow deploy-testnet del monorepo, que todavía no ha corrido; la sonda se salta v2 mientras no está",
+  ],
+]);

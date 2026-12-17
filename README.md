@@ -7,6 +7,12 @@ USDC y movimientos del vault — para que el **APK release ya no lleve la clave 
 Es el entregable **D1 "Admin Relayer"** del SOW con Instaward. Solo funciona contra **testnet** y
 se niega a arrancar con cualquier otra red.
 
+Desde la 0.5.0 habla también con los **contratos v2** de Protocolo RAÍZ: el
+[archivo de despliegue](docs/deployment.md#el-archivo-de-despliegue-deployments_file) dice con
+cuáles (esquema 1, v1; esquema 2, v2). Las dos versiones conviven hasta el 22-ene-2027: la app de
+Fly `raiz-relayer`, con la 0.3.1, sigue sirviendo a v1 y a la app 0.4.0, y el relayer de v2 va en
+otra, [`raiz-relayer-v2`](docs/deployment.md#la-050-en-flyio-la-app-raiz-relayer-v2).
+
 Es un **servicio público de testnet**, como friendbot: la app no manda credenciales (desde la 0.3.0
 no hay API key) y lo que acota el abuso son **cupos del lado del servidor** (ver
 [Límites y cupos](docs/api.md#límites-y-cupos)). La excepción, desde la 0.4.0, es la credencial de residente:
@@ -28,6 +34,9 @@ llave propia (ver [Invitaciones](docs/operations.md#invitaciones)).
 - La IP se seudonimiza, no se anonimiza.
 - El índice de eventos puede tener huecos si el relayer estuvo caído más que la retención del RPC; se reportan.
 - No se afirma reproducibilidad bit a bit de la imagen.
+- Lo de v2 se escribió contra la interfaz de los contratos v2 y sus vectores, y se prueba contra una
+  red de mentira que conoce sus reglas. No se ha probado contra el despliegue de v2 de testnet, que
+  todavía no existe.
 
 Qué quiere decir cada uno, qué más no impide este servicio y qué sí promete, con el test que lo
 respalda: [modelo de amenazas](docs/threat-model.md).
@@ -141,8 +150,10 @@ RELAYER_URL=https://raiz-relayer.fly.dev ./scripts/smoke.sh   # desplegado
 ```
 
 Con los valores de ejemplo no se firma nada, pero cada pasada gasta algo de cupo, el de tu IP y el
-global: 1 de registro y 2 de vault (se rechazan al simular; ver
-[Límites y cupos](docs/api.md#límites-y-cupos)), y uno de los diez canjes rechazados por hora de tu IP. No
+global: 1 de registro (se rechaza al simular; ver
+[Límites y cupos](docs/api.md#límites-y-cupos)) y uno de los diez canjes rechazados por hora de tu IP. Las dos
+llamadas a la bóveda responden `404` sin gastar nada, porque desde la 0.5.0 está apagada por
+defecto; con `VAULT_ENDPOINTS_ENABLED=true` se rechazan al simular y gastan 2 de su cupo. No
 emite ni canjea invitaciones de verdad: para eso hace falta una llave de operador.
 
 ## Tests
@@ -214,30 +225,44 @@ solo existe en la memoria del proceso.
 **Sonda** contra la red real, **sin secretos** y sin enviar nada (`scripts/sonda.ts`):
 
 ```bash
-npm run sonda                        # testnet; RPC_URL / HORIZON_URL opcionales
+npm run sonda                        # testnet, v1 y v2; RPC_URL / HORIZON_URL opcionales
 SONDA_OUT=sonda.json npm run sonda   # además deja el resultado en JSON
+SONDA_ESQUEMA=1 npm run sonda        # solo v1 (con 2, solo v2)
+SONDA_V2_DEPLOYMENTS_FILE=/ruta/deployments.json npm run sonda   # v2 con otro archivo
 ```
+
+**Vigila los dos despliegues mientras conviven** (hasta el 22-ene-2027): cada paso corre con el de
+v1 (esquema 1, `config/deployments.testnet.json`, del que depende la demo pública) y con el de v2
+(esquema 2, `config/deployments.v2.testnet.json`). El de v2 lo escribe el workflow `deploy-testnet`
+del monorepo, que todavía no ha corrido; hasta que se copie a ese archivo, la parte de v2 se salta,
+lo dice y no falla. Una ruta pedida con `SONDA_V2_DEPLOYMENTS_FILE` que no existe, en cambio, falla.
 
 Responde a lo que los tests unitarios no pueden ver —¿esta versión, con el SDK del lockfile,
 entiende la red de hoy?— ejecutando los caminos del servicio: `getHealth` y `getNetwork`,
 `networkInfo()`, `getLatestLedger()` decodificando el ledger (el canario del XDR), `GET /v1/health`
 con la app real en memoria y un firmante desechable (por eso ahí sale `signerAuthorized: false`),
-`Pool.get_merchant` por simulación, la lectura previa del canje de una invitación
-(`Governance.mint_resident` simulada para una dirección nueva y para un territorio que no existe;
-con `SONDA_RESIDENTE=<dirección>`, también para una que ya es residente), y las lecturas con las
+`Pool.get_merchant` por simulación (`MerchantNotFound` es el #4 en v1 y el #104 en v2), la lectura
+previa del canje de una invitación con el mismo método del servicio que usa la ruta, parado antes de
+la cola (en v1, `Governance.mint_resident`; en v2, `Pool.get_territory` y después
+`Governance.issue_credential`), para una dirección nueva y para un territorio que no existe (con
+`SONDA_RESIDENTE=<dirección>` en v1 o `SONDA_RESIDENTE_V2` en v2, también para una que ya es
+residente), y las lecturas con las
 que el [diario](docs/operations.md#cómo-se-decide-qué-pasó-con-un-sobre) decide qué pasó con un sobre: `getTransaction` de un hash que la red no conoce (con la hora del
-último ledger y la del más antiguo que conserva el RPC), la secuencia de la cuenta admin y la
+último ledger y la del más antiguo que conserva el RPC), la secuencia de la cuenta firmante y la
 búsqueda por hash en Horizon. Después corre el [indexador de eventos](docs/operations.md#índice-de-eventos) de
-producción contra el `getEvents` de la red, sobre una base en memoria: lee desde lo más antiguo que
+producción, con las fuentes del esquema (en v2, `payment_v2`, `execution_v2`, `credential_issued` y
+`credential_revoked`), contra el `getEvents` de la red, sobre una base en memoria: lee desde lo más antiguo que
 conserva el RPC hasta la punta, vuelve a preguntar en la punta, comprueba que un punto de partida
-anterior a la retención deja anotado su hueco y, como el Pool y el Treasury pueden no haber emitido
-nada esa semana, lee con el mismo filtro los `transfer` del SAC de USDC: eventos reales, que tienen
+anterior a la retención deja anotado su hueco y, como los contratos pueden no haber emitido
+nada esa semana, lee con el decodificador de pagos del esquema los `transfer` del SAC del activo: eventos reales, que tienen
 que pasar las comprobaciones de cabecera y quedar anotados como no decodificables. Al final mide —no calcula— el TTL de la instancia y del
-código de cada contrato de `deployments`, con la cadencia real de la red. Sale con código 1 si
-alguna comprobación falla; con `SONDA_TTL_MIN_DIAS=7` también si a alguna entrada le quedan menos
-de 7 días.
+código de los cinco contratos del despliegue, con la cadencia real de la red. Sale con código 1 si
+alguna comprobación de cualquiera de los dos falla; con `SONDA_TTL_MIN_DIAS=7` también si a alguna
+entrada, de v1 o de v2, le quedan menos de 7 días. Cada línea, cada anotación de Actions y el
+resumen del job dicen de qué esquema son.
 
-Si el TTL sale corto o archivado, el remedio es el [runbook de TTL](docs/operations.md#runbook-restaurar-y-extender-el-ttl-de-la-demo).
+Si el TTL de v1 sale corto o archivado, el remedio es el [runbook de TTL](docs/operations.md#runbook-restaurar-y-extender-el-ttl-de-la-demo)
+(`ttl-demo`); para v2, ese mismo runbook dice qué hacer.
 
 En CI es el workflow [`sonda`](.github/workflows/sonda.yml): corre en cada PR, en cada push a
 `main` y **a diario**. Testnet estrena cada protocolo semanas antes que mainnet, así que un upgrade
@@ -287,7 +312,7 @@ Tres workflows prueban la imagen y `compose.yaml`, que `npm test` no puede levan
   pasada cuenta los suyos en su propia base, que se borra al terminar.
 - [`release`](.github/workflows/release.yml), **al empujar un tag `v*`**: comprueba que el tag lo
   firma una llave de [`allowed_signers`](allowed_signers) y que es el de la versión de
-  `package.json` (`v0.4.0`, o un ensayo `v0.4.0-rc.1`); corre los tests y el informe de
+  `package.json` (`v0.5.0`, o un ensayo `v0.5.0-rc.1`); corre los tests y el informe de
   afirmaciones de ese commit; publica la imagen en GHCR con procedencia y SBOM y genera su
   atestación; llama a `testnet-e2e` con esa imagen, traída por su digest; y deja un **Release en
   borrador** con el informe, el JUnit, el SBOM, el digest, `compose.yaml`, la evidencia del canje y
@@ -363,6 +388,62 @@ Y en este repo: `git grep -E "S[A-Z0-9]{55}"` → 0 resultados.
 
 ## Notas de versión
 
+- **0.5.0 — compatible con los contratos v2, y con v1 como en la 0.4.0.**
+  **El límite:** solo testnet, sin auditoría de seguridad, no apto para dinero real. Lo de v2 se
+  escribió contra la interfaz de los contratos v2 (sección 4 del plan del SOW 2) y sus vectores, y
+  se prueba contra una red de mentira que conoce sus reglas: no se ha probado contra el despliegue de
+  v2 de testnet, que todavía no existe.
+  **v2 y el operador:** además del archivo de despliegue de v1, el relayer lee uno de
+  [esquema 2](docs/deployment.md#el-archivo-de-despliegue-deployments_file)
+  (`"schema": "raiz-deployments/2"`), y con él firma por la cuenta del **operador**: la clave nunca
+  es la del admin (si deriva a `admin`, no arranca). La variable de la clave pasa a llamarse
+  `RELAYER_SIGNER_SECRET`; `RELAYER_ADMIN_SECRET` sigue valiendo. Los errores de los contratos de v2
+  salen de su tabla de vectores, `config/vectors/errors.json`, que se comprueba por su SHA-256 al
+  arrancar. `/v1/health` añade `deploymentsSchema`, `signerAccount`, `asset`, `blendPool` y, con el
+  esquema 2, `release`.
+  **Comercios:** con el esquema 2, `POST /v1/register-merchant` registra con la interfaz de v2
+  —territorio, coordenadas en milésimas de grado y el hash de un consentimiento de la lista
+  `CONSENT_HASHES`; sin la lista, el registro está apagado—, y `POST /v1/operator/merchants/deregister`,
+  firmada con una llave `registry`, da de baja.
+  **Credenciales:** el canje de una invitación emite con `Governance.issue_credential`, y
+  `POST /v1/operator/credentials/revoke`, firmada con una llave `credentials`, revoca con
+  `revoke_credential`; los dos, solo en los territorios sin admin propio.
+  **Territorios:** `POST /v1/operator/territories`, firmada con una llave `registry`, da de alta un
+  territorio en el Pool.
+  **Índice y métrica:** el índice lee las fuentes de v2 (`payment_v2`, `execution_v2`,
+  `credential_issued` y `credential_revoked`); `GET /v1/metrics/contribution?fromLedger=&toLedger=`
+  da la métrica del aporte, con sus conteos y `complete`; `GET /v1/events`,
+  `GET /v1/metrics/contribution` y `GET /v1/health` llevan CORS de solo lectura.
+  **Conciliación:** `raiz-relayer audit reconcile` cruza las credenciales emitidas y revocadas en
+  cadena con los canjes y las revocaciones de la base
+  ([cómo](docs/operations.md#conciliar-las-credenciales-v2)). Sale con **0** si todo cuadra y el
+  índice cubre el rango; **1** si hay descuadres; **2** si el uso es incorrecto; **3** si no hay
+  descuadres pero no todo se puede afirmar (sin cobertura, sin atribuir, en curso o nada que
+  conciliar), y **4** si no se pudo conciliar (archivo de esquema 1, o una base que no existe o no
+  está al día).
+  **Una base nueva para el relayer de v2** (recomendado, no obligatorio): desde esta versión la
+  tarea de cada canje y de cada revocación anota el Governance contra el que se hizo, y
+  `audit reconcile` cuenta por él. Con una base que viene de la 0.4.0, sus canjes y revocaciones
+  quedan "sin atribuir" y la orden sale con 3. Además, como la carga de la tarea lleva ahora el
+  Governance, cambia la huella de la petición: si se reutiliza la base, un canje o una revocación que
+  se repite con la `idempotency-key` de una tarea aceptada antes de actualizar responde
+  `422 IDEMPOTENCY_MISMATCH` mientras el diario la recuerde (24 h desde que terminó,
+  `IDEMPOTENCY_TTL_MS`). Con una base nueva no pasa.
+  **El rendimiento, apagado por defecto:** `VAULT_ENDPOINTS_ENABLED` pasa a `false`. `/v1/vault/*`
+  responde `404 NOT_FOUND` sin gastar cupo y `/v1/health` dice `vaultEndpoints: false`. Con el valor
+  por defecto los usaba la pantalla de rendimiento de la app 0.4.0 para mover fondos: lo lee de
+  `/v1/health` y deja esa sección en modo lectura; el APY y las posiciones los lee de la cadena y
+  siguen. La app de Fly `raiz-relayer` sigue en la 0.3.1, que los tiene encendidos. Para
+  conservarlos, `VAULT_ENDPOINTS_ENABLED=true`.
+  **Sonda:** cada paso corre con el despliegue de v1 y con el de v2, y la alarma de TTL salta por
+  los dos (ver [Tests](#tests)).
+  **Qué no cambia para quien usa v1:** con el archivo de v1 el relayer hace lo de la 0.4.0: las
+  mismas rutas, cuerpos, códigos y cupos, el canje con `mint_resident`, el registro de comercios de
+  v1, el faucet de USDC, `faucet.adminUsdcStroops` en `/v1/health` y ninguna ruta con CORS. No trae
+  migraciones: la base de la 0.4.0 sirve tal cual. Cambia solo lo dicho arriba: la bóveda apagada
+  por defecto, los campos nuevos de `/v1/health` (solo se añaden) y la huella de un canje que se
+  repite con una llave de antes de actualizar, que responde `422 IDEMPOTENCY_MISMATCH` durante esas
+  24 h. Cómo se actualiza: [De la 0.4.0 a la 0.5.0](docs/deployment.md#de-la-040-a-la-050).
 - **0.4.0 — estado durable, invitaciones, índice de eventos y despliegue de referencia.** Capa de SQLite (`node:sqlite`, WAL,
   `synchronous=FULL`), migraciones versionadas con checksum, y los comandos `raiz-relayer migrate`,
   `backup` y `restore`. El servidor exige una base migrada al arrancar (`DATABASE_PATH`,
@@ -454,7 +535,8 @@ Y en este repo: `git grep -E "S[A-Z0-9]{55}"` → 0 resultados.
   `RaizErrorCode`, timeouts, idempotencia, health como feature-flag, faucet a G… vs C…, vault)
   están en [`docs/SESION_B_APP.md`](docs/SESION_B_APP.md).
 - Decisiones de arquitectura: `Protocolo_Raiz/docs/PLAN_CLAUDE_CODE_SOW.md` (WP1). Los endpoints
-  `vault/*` son una extensión fuera del SOW, apagable con `VAULT_ENDPOINTS_ENABLED=false`.
+  `vault/*` son una extensión fuera del SOW, apagados por defecto desde la 0.5.0: se encienden con
+  `VAULT_ENDPOINTS_ENABLED=true`.
 - Notas del SDK 17 (API XDR distinta a la de versiones anteriores): [`docs/SDK17_XDR.md`](docs/SDK17_XDR.md).
 
 ## Licencia
