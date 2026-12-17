@@ -1,0 +1,60 @@
+# fly.v2.toml — raiz-relayer-v2: el relayer de los contratos v2 (Stellar testnet)
+#
+# Es otra app que la de fly.toml, que sirve a los contratos v1 con la 0.3.1 y no se toca.
+#
+# DESPLEGAR SIEMPRE con la imagen publicada, por su digest, y en una sola máquina:
+#
+#   fly deploy --config fly.v2.toml --image ghcr.io/juanwimmin/raiz-relayer@sha256:<digest> --ha=false
+#
+# Una sola máquina: el relayer pone en cola todas sus transacciones porque firma con una sola cuenta, y
+# su base vive en un volumen que solo monta una máquina. Con dos habría dos colas y dos bases.
+#
+# El único secreto es RELAYER_SIGNER_SECRET, la clave de la cuenta del operador de v2 (nunca la del
+# admin). Los pasos, en docs/deployment.md, "La 0.5.0 en Fly.io".
+
+app = "raiz-relayer-v2"
+primary_region = "iad"
+# Margen para que SIGTERM drene la cola (un job puede tardar hasta JOB_TIMEOUT_MS = 90 s).
+kill_timeout = 120
+
+[env]
+  NETWORK = "testnet"
+  PORT = "8080"
+  LOG_LEVEL = "info"
+  DEPLOYMENTS_FILE = "config/deployments.v2.testnet.json"
+  # El release_command de Fly corre sin el volumen: la base se migra al arrancar.
+  MIGRATE_ON_START = "true"
+  # De dónde sale la IP del cliente: lo mismo que en fly.toml, medido en la app de v1.
+  CLIENT_IP_SOURCE = "header"
+  CLIENT_IP_HEADER = "fly-client-ip"
+  TRUSTED_PROXY_CIDRS = "172.16.0.0/12"
+  # Claves PÚBLICAS de las llaves del operador, una por función. No son secretos.
+  OPERATOR_KEYS = '[{"id":"op-invitaciones-2026-12","publicKey":"GDLJ4DTLAS6RZBAKO6A2NMAWOOGNDLT6ABHTYQIKFW5URDNEFDJDGKLG","purpose":"invites","status":"active"},{"id":"op-registro-2026-12","publicKey":"GCIMY5NLHJ3HLDSPE73O7TGULKL42YXU5LEUUREYEMA2YO6CHXQB5KB4","purpose":"registry","status":"active"},{"id":"op-credenciales-2026-12","publicKey":"GBDP72HE4AX7LSXIECWCAS6QTLTDZWT6YQ3D2XPMN7TWCIGZTMNWJ22P","purpose":"credentials","status":"active"}]'
+  # SHA-256 del manifiesto del consentimiento vigente (docs/consent/merchant-v1.json de Protocolo_Raiz).
+  CONSENT_HASHES = "d5557e806d4d67321451e89df8906b18ed92b007e3bd41726b51dca1d2ec69e8"
+  VAULT_ENDPOINTS_ENABLED = "false"
+
+[mounts]
+  source = "raiz_relayer_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Nunca apagar la máquina: la cola vive en memoria.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  # /v1/live dice que el proceso responde, sin tocar Stellar. No apuntar a /v1/health: devuelve 503
+  # cuando cae el RPC y el proxy sacaría al relayer.
+  [[http_service.checks]]
+    grace_period = "15s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/v1/live"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

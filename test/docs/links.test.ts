@@ -248,9 +248,4 @@ describe("lo que la documentación cita existe", () => {
  * Archivos que la documentación cita y que todavía no están en el repositorio,
  * con el porqué. Solo lo que va a llegar con otro trabajo, no lo que se borró.
  */
-const PENDING = new Map<string, string>([
-  [
-    "config/deployments.v2.testnet.json",
-    "el despliegue de v2 de testnet: lo escribe el workflow deploy-testnet del monorepo, que todavía no ha corrido; la sonda se salta v2 mientras no está",
-  ],
-]);
+const PENDING = new Map<string, string>();
