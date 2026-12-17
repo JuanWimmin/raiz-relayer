@@ -29,7 +29,7 @@ class NoSendQueue extends SerialQueue {
 }
 
 /** El RPC tal cual, salvo `sendTransaction`, que no llega a la red. */
-function withoutSend(rpc: Clients["rpc"]): Clients["rpc"] {
+export function withoutSend(rpc: Clients["rpc"]): Clients["rpc"] {
   return new Proxy(rpc, {
     get(target, prop) {
       if (prop === "sendTransaction") return () => Promise.reject(new Error(`${NO_SEND}: sendTransaction está cortado`));

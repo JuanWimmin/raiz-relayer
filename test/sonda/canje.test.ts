@@ -8,7 +8,7 @@
  */
 import type { Horizon, rpc as sdkRpc } from "@stellar/stellar-sdk";
 import { describe, expect, it } from "vitest";
-import { canjePreflight, readOnlyService } from "../../scripts/sonda/canje.js";
+import { canjePreflight, readOnlyService, withoutSend } from "../../scripts/sonda/canje.js";
 import type { Config } from "../../src/config.js";
 import { createLogger } from "../../src/logger.js";
 import { freshAddr, testConfig } from "../helpers/app.js";
@@ -98,5 +98,19 @@ describe("la lectura previa del canje de la sonda, por el camino de producción"
     await expect(attempt).rejects.toThrow(/la sonda no firma ni envía/);
     expect(chain.sendAttempts).toEqual([]);
     expect(chain.seen(), "la red no vio ningún sobre").toEqual([]);
+  });
+
+  it("el RPC de la sonda corta sendTransaction por sí solo, sin la cola delante; lo demás llega al RPC", async () => {
+    const calls: string[] = [];
+    const rpc = {
+      sendTransaction: async () => void calls.push("sendTransaction"),
+      getHealth: async () => void calls.push("getHealth"),
+    } as unknown as sdkRpc.Server;
+
+    const cut = withoutSend(rpc);
+    await expect((cut.sendTransaction as () => Promise<unknown>)()).rejects.toThrow(/la sonda no firma ni envía/);
+    await cut.getHealth();
+
+    expect(calls).toEqual(["getHealth"]);
   });
 });

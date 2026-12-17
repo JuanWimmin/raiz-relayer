@@ -42,6 +42,15 @@ describe("qué despliegues mira la sonda", () => {
     expect(exitCodeOf([{ label: "v1", schema: 1, file: V1_DEPLOYMENTS_FILE, outcome: "ran", checks: [ok("rpc.getHealth")] }, { ...skipped!, outcome: "skipped", checks: [] }])).toBe(0);
   });
 
+  it("v1 no se salta nunca: si su archivo no está, se corre igual y falla al leerlo", () => {
+    const v1 = { label: "v1", schema: 1, file: V1_DEPLOYMENTS_FILE };
+    for (const env of [{}, { SONDA_ESQUEMA: "1" }]) {
+      const plan = planTargets(env, exists());
+      expect(plan.run).toEqual([v1]);
+      expect(plan.skipped.map((s) => s.label)).not.toContain("v1");
+    }
+  });
+
   it("con SONDA_V1_DEPLOYMENTS_FILE o SONDA_V2_DEPLOYMENTS_FILE la ruta es esa, y si no existe no se salta: se corre y falla al leerla", () => {
     const plan = planTargets({ SONDA_V1_DEPLOYMENTS_FILE: "/tmp/v1.json", SONDA_V2_DEPLOYMENTS_FILE: "/tmp/no-esta.json" }, exists("/tmp/v1.json"));
     expect(plan.run).toEqual([
