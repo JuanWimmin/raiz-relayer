@@ -934,6 +934,68 @@ firmó, cuándo y con qué resultado.
 - **No compara el censo** que guarda Governance (`get_census`), que no depende de la retención del
   RPC: necesitaría leer la cadena.
 
+## La lista de credenciales para la CLI de TTL (v2)
+
+La CLI de TTL del monorepo (`tools/ttl`) mantiene vivas las entradas de los cinco contratos v2. Casi
+todas las encuentra leyendo la cadena; las credenciales de residente (`Credential(dirección)` de
+Governance), no: el contrato no guarda ninguna lista de residentes, así que esa CLI necesita que se
+la den (`--list credentials=<archivo>`). `raiz-relayer audit ttl-list` la saca del
+[índice](#las-fuentes-de-v2): una credencial está viva si el último evento de su residente en el
+Governance del despliegue es `credential_issued`. Quién la emitió no importa: también cuentan las
+del admin de un territorio.
+
+Lee lo mismo que [`audit reconcile`](#conciliar-las-credenciales-v2): la base, en solo lectura, y el
+archivo de despliegue (`DEPLOYMENTS_FILE`). No usa la red ni escribe nada. Por la salida estándar va
+solo la lista, en el formato que lee la CLI de TTL (`raiz-ttl-list/1`); el resumen y los avisos, por
+la salida de errores.
+
+```bash
+node dist/cli.js audit ttl-list > credenciales.json
+node dist/cli.js audit ttl-list --from-ledger 1200000 > credenciales.json   # el ledger del despliegue del Governance
+```
+
+```json
+{
+  "schema": "raiz-ttl-list/1",
+  "list": "credentials",
+  "contract": "<el Governance del despliegue>",
+  "variant": "Credential",
+  "ledger": 1300000,
+  "items": [["G…"], ["G…"]]
+}
+```
+
+`ledger` es hasta dónde leyeron las dos fuentes de credenciales (`credential_issued` y
+`credential_revoked`); lo que una haya leído más allá entra en la próxima. Los residentes van
+ordenados y sin repetir.
+
+**Sácala justo antes de usarla.** La CLI de TTL comprueba que cada credencial de la lista existe en
+la red: si una se revocó después de `ledger`, su entrada ya no está y esa CLI se niega a seguir
+(`MISSING`). Basta con sacar la lista otra vez.
+
+**El límite es el de la conciliación: lo que el índice no vio no está en la lista.** Si una fuente
+no cubre el tramo que va del principio a `ledger` —un [hueco](#huecos), lo que todavía no leyó, o un
+índice que empezó después del despliegue—, la lista sale igual, el aviso dice qué tramo falta y por
+qué, y la orden sale con 3. El principio es `--from-ledger`, si se da: con el ledger del despliegue
+del Governance, la orden sabe si el índice empezó tarde. Sin él, el principio es lo más antiguo que
+conoce la base (el `startLedger` de las fuentes, el primer evento y el primer canje o la primera
+revocación de ese Governance), y solo un canje anterior al índice delata que empezó tarde. Una
+credencial emitida en un tramo sin cobertura no está en la lista y la CLI de TTL no la extiende: lo
+perdido no se recupera desde el relayer ([runbook](#runbook-una-fuente-con-huecos)), y esas
+credenciales hay que buscarlas en la cadena (un explorador, o `get_credential` de cada dirección
+candidata).
+
+| Código | Qué significa |
+|---|---|
+| 0 | La lista está completa: el índice cubre el tramo entero, en las dos fuentes |
+| 2 | Uso incorrecto: una opción que no va con la orden o un `--from-ledger` que no es un entero de 1 a 2 147 483 647. No lee nada |
+| 3 | La lista sale, pero puede estar incompleta: un tramo sin cobertura en una fuente, la fuente de las revocaciones que falta o no ha leído nada, o eventos sin un residente legible |
+| 4 | No hay lista y la salida estándar queda vacía: el archivo de despliegue no se lee o es de esquema 1, la base no existe o no está al día (`Error [CÓDIGO]: …`), el índice no tiene las emisiones de ese Governance o no ha leído nada, o `--from-ledger` queda después de lo leído |
+
+La lista dice qué direcciones son residentes. Está en la cadena, pero junta y legible abarata hacer
+el censo de un territorio; por eso [`GET /v1/events` no sirve las credenciales](api.md#las-credenciales-no-se-sirven).
+Guárdala solo mientras haga falta y no la publiques.
+
 ## Runbook: rotación de la clave del admin
 
 Es el runbook de un despliegue v1, donde la cuenta firmante es la del admin. En v2 la clave del
@@ -1112,8 +1174,10 @@ contratos (72,5 KB): mantenerlo vivo cuesta del orden de 1,5 XLM al día.
 
 `ttl-demo` es de v1: descubre las claves con `Pool.list_barrios` y las demás lecturas de v1, y no
 sirve para los contratos v2. La herramienta de v2 es la CLI de TTL del monorepo (`tools/ttl`, D-40 y
-sección 10.2 del plan del SOW 2), que **todavía no existe**. Mientras tanto, si la sonda avisa por
-v2, lo que marca `ttl.contratos` son la instancia y el Wasm de sus cinco contratos: se extienden con
+sección 10.2 del plan del SOW 2; su README dice cómo se usa). Las credenciales de residente las
+enumera con la lista que saca este relayer ([cómo](#la-lista-de-credenciales-para-la-cli-de-ttl-v2)).
+Si la sonda avisa por v2, lo que marca `ttl.contratos` son la instancia y el Wasm de sus cinco
+contratos: se extienden con
 `ExtendFootprintTTL` (o se restauran con `RestoreFootprint`, si ya se archivaron), que puede enviar
 cualquier cuenta, sin ninguna clave del proyecto. `ttl.restauracion` dice si la lectura de la lista
 de territorios (`Pool.list_territories`) tendría algo que restaurar.

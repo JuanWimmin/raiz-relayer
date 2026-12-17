@@ -11,12 +11,14 @@
  *   raiz-relayer audit verify       recorre la cadena de auditoría
  *   raiz-relayer audit tail         los últimos eventos de auditoría
  *   raiz-relayer audit reconcile    cruza las credenciales de la cadena con los canjes y las revocaciones (v2)
+ *   raiz-relayer audit ttl-list     la lista de las credenciales vivas para la CLI de TTL del monorepo (v2)
  *
  * Estos no cargan la configuración del servidor: no firman nada y no necesitan
  * RELAYER_SIGNER_SECRET. Solo leen `DATABASE_PATH` (o `--db`) y no tocan la
  * red: lo que pasó con una transacción lo comprueba quien opera, en un
- * explorador, antes de cerrarla. `audit reconcile` lee además el archivo de
- * despliegue (`DEPLOYMENTS_FILE`), para saber cuál es el Governance.
+ * explorador, antes de cerrarla. `audit reconcile` y `audit ttl-list` leen
+ * además el archivo de despliegue (`DEPLOYMENTS_FILE`), para saber cuál es el
+ * Governance.
  *
  * Contra un relayer, por HTTP, desde la máquina del operador (src/cli/invites.ts):
  *
@@ -31,7 +33,9 @@
  * Códigos de salida: 0 bien, 1 el comando falló, 2 uso incorrecto. `audit
  * reconcile` tiene los suyos (src/cli/reconcile.ts): 0 todo cuadra, 1 hay
  * descuadres, 2 uso incorrecto, 3 sin descuadres pero algo no se puede
- * afirmar, 4 no se pudo conciliar.
+ * afirmar, 4 no se pudo conciliar. `audit ttl-list`, la misma convención
+ * (src/cli/ttlList.ts): 0 la lista está completa, 2 uso incorrecto, 3 la lista
+ * sale pero puede estar incompleta, 4 no hay lista.
  */
 import { parseArgs } from "node:util";
 import { AuditLog } from "../audit/log.js";
@@ -47,6 +51,7 @@ import { sqliteState } from "../state.js";
 import { VERSION } from "../version.js";
 import { CliUsageError, type InvitesFlags, runInvites } from "./invites.js";
 import { runReconcile } from "./reconcile.js";
+import { runTtlList } from "./ttlList.js";
 
 export interface CliIo {
   env: NodeJS.ProcessEnv;
@@ -91,6 +96,15 @@ Uso:
                                     Sale con 0 si todo cuadra y el rango está cubierto entero, 1 si hay descuadres,
                                     2 si el uso es incorrecto, 3 si no hay descuadres pero algo no se puede afirmar
                                     y 4 si no pudo conciliar.
+  raiz-relayer audit ttl-list       Escribe por la salida estándar la lista de las credenciales vivas del Governance
+                                    del despliegue (DEPLOYMENTS_FILE), según el índice de eventos, en el formato que
+                                    lee la CLI de TTL del monorepo (raiz-ttl-list/1). El resumen y los avisos van por
+                                    la salida de errores. Solo lectura y sin red.
+                                      --from-ledger <n>          el índice debe cubrir desde ese ledger: el del despliegue
+                                                                 del Governance (por defecto, lo más antiguo que se conoce)
+                                    Sale con 0 si la lista está completa, 2 si el uso es incorrecto, 3 si la lista sale
+                                    pero puede estar incompleta (huecos, o un índice que empezó tarde) y 4 si no hay
+                                    lista (entonces la salida estándar queda vacía).
 
 Invitaciones (desde la máquina del operador, contra un relayer por HTTP):
   raiz-relayer invites keygen       Crea la llave del operador. --out <archivo> guarda ahí la clave secreta
@@ -394,6 +408,7 @@ const OPTIONS_OF: Readonly<Record<string, readonly string[]>> = {
   "audit verify": ["db", "checkpoint"],
   "audit tail": ["db", "limit", "json"],
   "audit reconcile": ["db", "from-ledger", "to-ledger", "admin-territory", "json"],
+  "audit ttl-list": ["db", "from-ledger"],
   "invites keygen": ["out", "key-id"],
   "invites issue": [...CONNECTION_OPTIONS, "territory", "count", "expires-in", "json"],
   "invites list": [...CONNECTION_OPTIONS, "batch", "issuer", "status", "after", "limit", "json"],
@@ -583,7 +598,15 @@ function runLocal({ values, command, rest }: Parsed, io: CliIo): number {
           }
           return runReconcile(() => openCurrent(dbPath, true, io), { fromLedger, toLedger, adminTerritories, json: values.json === true }, io);
         }
-        return usageError("audit recibe una acción: verify, tail o reconcile.");
+        if (action === "ttl-list") {
+          if (args.length > 0) return usageError("audit ttl-list no recibe argumentos.");
+          const fromLedger = parseLedger(values["from-ledger"]);
+          if (values["from-ledger"] !== undefined && fromLedger === undefined) {
+            return usageError(`--from-ledger debe ser un número de ledger: un entero de 1 a ${MAX_LEDGER}.`);
+          }
+          return runTtlList(() => openCurrent(dbPath, true, io), { fromLedger }, io);
+        }
+        return usageError("audit recibe una acción: verify, tail, reconcile o ttl-list.");
       }
       default:
         return usageError(`comando desconocido "${command}".`);

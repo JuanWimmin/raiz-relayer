@@ -42,7 +42,8 @@ const MISMATCH_LABEL: Record<MismatchType, string> = {
 };
 const ROW_LABEL: Record<RowType, string> = { redemption: "canje", revocation: "revocación" };
 const SIDE_LABEL: Record<CredentialSide, string> = { issued: "emisión", revoked: "revocación" };
-const REASON_LABEL: Record<UncoveredReason, string> = {
+/** Por qué el índice no cubre un tramo, en palabras. Lo usa también `audit ttl-list`. */
+export const REASON_LABEL: Record<UncoveredReason, string> = {
   no_source: "el índice no tiene esta fuente de este Governance",
   not_read: "la fuente todavía no ha leído ningún ledger",
   before_start: "antes de que empezara el índice",
