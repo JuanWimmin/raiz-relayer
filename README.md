@@ -233,9 +233,9 @@ SONDA_V2_DEPLOYMENTS_FILE=/ruta/deployments.json npm run sonda   # v2 con otro a
 
 **Vigila los dos despliegues mientras conviven** (hasta el 22-ene-2027): cada paso corre con el de
 v1 (esquema 1, `config/deployments.testnet.json`, del que depende la demo pública) y con el de v2
-(esquema 2, `config/deployments.v2.testnet.json`). El de v2 lo escribe el workflow `deploy-testnet`
-del monorepo, que todavía no ha corrido; hasta que se copie a ese archivo, la parte de v2 se salta,
-lo dice y no falla. Una ruta pedida con `SONDA_V2_DEPLOYMENTS_FILE` que no existe, en cambio, falla.
+(esquema 2, `config/deployments.v2.testnet.json`). El de v2 es la copia literal del que escribe el
+workflow `deploy-testnet` del monorepo; si el archivo no está, la parte de v2 se salta, lo dice y no
+falla. Una ruta pedida con `SONDA_V2_DEPLOYMENTS_FILE` que no existe, en cambio, falla.
 
 Responde a lo que los tests unitarios no pueden ver —¿esta versión, con el SDK del lockfile,
 entiende la red de hoy?— ejecutando los caminos del servicio: `getHealth` y `getNetwork`,

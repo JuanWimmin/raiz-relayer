@@ -246,9 +246,8 @@ que encender ([De la 0.4.0 a la 0.5.0](#de-la-040-a-la-050)).
 **Esquema 2.** Lo escribe el workflow de despliegue de v2 (`deploy-testnet`, en el monorepo), con
 esta forma exacta (4.5 del plan del SOW 2); todos los campos son obligatorios. El de testnet va en
 este repo, copia literal, en `config/deployments.v2.testnet.json`: así entra en la imagen, que lleva
-la carpeta `config/`, y lo vigila la [sonda](../README.md#tests). **Todavía no está:** ese workflow
-no ha corrido. Llega con un PR que lo copia; hasta entonces la sonda se salta la parte de v2 y lo
-dice.
+la carpeta `config/`, y lo vigila la [sonda](../README.md#tests). Cada despliegue nuevo de v2 se
+copia aquí con un PR.
 
 ```json
 {
@@ -776,10 +775,11 @@ flujo admin. El `HEALTHCHECK` del Dockerfile sigue el mismo criterio.
 
 ### La 0.5.0 en Fly.io: la app `raiz-relayer-v2`
 
-**Sin probar.** Ni la 0.4.0 ni la 0.5.0 se han desplegado en Fly. Lo que sigue es lo que hace falta
-según la documentación de Fly y lo que exige el relayer; hay que comprobarlo en la app nueva antes
-de darle tráfico. **Los pasos los da una persona**: ningún workflow de este repositorio despliega en
-Fly.
+**Ensayado el 16-dic-2026** en esta misma app, con unos contratos v2 de prueba y cuentas
+desechables: la base se creó en el volumen, el relayer registró un territorio y diez comercios,
+emitió una credencial con una invitación, y después de reiniciar la máquina seguía todo. La imagen
+de ese ensayo la construyó Fly desde el commit `758148d`, no es la publicada. **Los pasos los da una
+persona**: ningún workflow de este repositorio despliega en Fly.
 
 Es la segunda app del plan del SOW 2 (sección 8): `raiz-relayer-v2`, con volumen y una sola
 máquina, para el relayer de v2. La app `raiz-relayer` no se toca.
@@ -797,9 +797,9 @@ máquina, para el relayer de v2. La app `raiz-relayer` no se toca.
    fly volumes create raiz_relayer_data --app raiz-relayer-v2 --region iad --size 1
    ```
 
-3. **Su configuración**, en un archivo aparte (por ejemplo `fly.v2.toml`, fuera de este
-   repositorio o en un PR propio): el `fly.toml` de este repositorio es el de la app de v1. Parte de
-   ese archivo y cambia esto:
+3. **Su configuración** es [`fly.v2.toml`](../fly.v2.toml): el `fly.toml` de este repositorio es el
+   de la app de v1. Lo que cambia entre los dos es esto, con las llaves del operador de este
+   despliegue:
 
    ```toml
    app = "raiz-relayer-v2"
@@ -819,10 +819,12 @@ máquina, para el relayer de v2. La app `raiz-relayer` no se toca.
 
    `NETWORK`, `PORT`, `LOG_LEVEL`, la IP del cliente, el `kill_timeout`, `[http_service]` y el
    sondeo de `/v1/live` quedan como en el `fly.toml` de este repositorio.
-4. **El secreto**, sin desplegar todavía:
+4. **El secreto**, sin desplegar todavía. Entra por la entrada estándar, así que no queda en el
+   historial del shell ni en la lista de procesos. Con la clave en una identidad de la CLI de Stellar:
 
    ```bash
-   fly secrets set --app raiz-relayer-v2 --stage RELAYER_SIGNER_SECRET=S…
+   printf 'RELAYER_SIGNER_SECRET=%s\n' "$(stellar keys secret <identidad>)" \
+     | fly secrets import --app raiz-relayer-v2 --stage
    ```
 
 5. **El despliegue**, con la imagen publicada por su digest ([comprobarla antes](build.md)) y una
@@ -839,7 +841,9 @@ máquina, para el relayer de v2. La app `raiz-relayer` no se toca.
    cuenta tenga saldo, `/v1/health` dice `faucet.enabled: false`. Se fondea con el
    [runbook de re-fondeo](operations.md#runbook-re-fondear-el-faucet), que no requiere ninguna clave del
    proyecto. Ese runbook está escrito para la cuenta admin de v1 y el USDC de Blend: para v2, el
-   destino del pago es la cuenta del operador y el activo, el de `asset`. **Sin probar** con v2.
+   destino del pago es la cuenta del operador y el activo, el de `asset`. La primera vez hay un camino
+   más corto, probado en el ensayo: la cuenta del operador pide ella misma el faucet de Blend, que le
+   crea la línea de confianza y le da 1 000 USDC. Solo se puede una vez por cuenta.
 
 Lo que exige el relayer en Fly, con cualquier versión desde la 0.4.0:
 
@@ -859,10 +863,9 @@ Lo que exige el relayer en Fly, con cualquier versión desde la 0.4.0:
 - **Migración al arrancar.** El `release_command` de Fly corre en una máquina temporal **sin
   volúmenes**, así que no puede migrar la base. En Fly va `MIGRATE_ON_START = "true"` en `[env]`:
   el relayer migra al arrancar, con su instantánea previa en el volumen.
-- **El dueño del volumen.** La imagen corre como el usuario `node`. No está comprobado que un
-  volumen recién creado en Fly le deje escribir en `/data`: es lo primero que hay que mirar en
-  `fly logs` al arrancar la app nueva. Si no puede abrir la base, el relayer sale con código 1 y
-  lo dice.
+- **El dueño del volumen.** La imagen corre como el usuario `node`, y Fly monta el volumen a su
+  nombre (`uid: 1000`, en `fly logs`): comprobado el 16-dic-2026 con un volumen recién creado. Si no
+  pudiera abrir la base, el relayer saldría con código 1 y lo diría.
 - **`OPERATOR_KEYS`** puede ir en `[env]`, entre comillas simples: son claves públicas.
 - **La IP del cliente**, el `kill_timeout` y el sondeo de `/v1/live` son los del `fly.toml` de
   este repositorio.
