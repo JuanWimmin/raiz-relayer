@@ -389,10 +389,13 @@ Y en este repo: `git grep -E "S[A-Z0-9]{55}"` → 0 resultados.
 ## Notas de versión
 
 - **0.5.0 — compatible con los contratos v2, y con v1 como en la 0.4.0.**
-  **El límite:** solo testnet, sin auditoría de seguridad, no apto para dinero real. Lo de v2 se
-  escribió contra la interfaz de los contratos v2 (sección 4 del plan del SOW 2) y sus vectores, y
-  se prueba contra una red de mentira que conoce sus reglas: no se ha probado contra el despliegue de
-  v2 de testnet, que todavía no existe.
+  **El límite:** solo testnet, sin auditoría de seguridad, no apto para dinero real.
+  **Dónde corre y qué se probó:** `https://raiz-relayer-v2.fly.dev` sirve los contratos v2 de testnet,
+  `v0.5.0-alpha.1` de Protocolo RAÍZ, con [`fly.v2.toml`](fly.v2.toml). Antes se ensayó en esa misma
+  app, con otros contratos v2 de testnet y cuentas desechables: el alta de un territorio, el registro
+  de comercios, el faucet, el canje de una invitación, la métrica del aporte, `audit reconcile` y un
+  reinicio sin perder datos. La baja de un comercio y la revocación de una credencial solo se han
+  probado con los tests, contra una red de mentira que conoce las reglas de los contratos.
   **v2 y el operador:** además del archivo de despliegue de v1, el relayer lee uno de
   [esquema 2](docs/deployment.md#el-archivo-de-despliegue-deployments_file)
   (`"schema": "raiz-deployments/2"`), y con él firma por la cuenta del **operador**: la clave nunca
@@ -421,6 +424,9 @@ Y en este repo: `git grep -E "S[A-Z0-9]{55}"` → 0 resultados.
   descuadres pero no todo se puede afirmar (sin cobertura, sin atribuir, en curso o nada que
   conciliar), y **4** si no se pudo conciliar (archivo de esquema 1, o una base que no existe o no
   está al día).
+  **Vigencia de las credenciales:** `raiz-relayer audit ttl-list` saca del índice las credenciales
+  vivas, en el formato que lee la CLI de TTL de Protocolo RAÍZ
+  ([cómo](docs/operations.md#la-lista-de-credenciales-para-la-cli-de-ttl-v2)).
   **Una base nueva para el relayer de v2** (recomendado, no obligatorio): desde esta versión la
   tarea de cada canje y de cada revocación anota el Governance contra el que se hizo, y
   `audit reconcile` cuenta por él. Con una base que viene de la 0.4.0, sus canjes y revocaciones
