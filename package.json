@@ -42,6 +42,11 @@
     "typescript": "^5.9.3",
     "vitest": "^4.1.12"
   },
+  "overrides": {
+    "@stellar/stellar-sdk": {
+      "axios": "1.22.0"
+    }
+  },
   "bin": {
     "raiz-relayer": "dist/cli.js"
   }
