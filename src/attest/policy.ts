@@ -6,8 +6,9 @@
  *   B   lo impone Android: hay que fiarse del sistema operativo
  *
  * Todo lo que falta, sobra o se contradice es un motivo de rechazo. Las reglas
- * son las comprobaciones 3, 6, 7 y 8 de la sección 6 de la especificación, y las
- * dos de la propia llave: creada en el hardware y solo para firmar.
+ * son las comprobaciones 3, 6, 7 y 8 de la sección 6 de la especificación, y tres
+ * de la propia llave: del mismo hardware seguro que su atestación, creada en él y
+ * solo para firmar.
  */
 import type { Reason, RejectionCode } from "./errors.js";
 import type { KeyDescription } from "./keyDescription.js";

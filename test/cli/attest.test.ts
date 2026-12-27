@@ -1,6 +1,7 @@
 /** `raiz-relayer attest verify`, con la cadena de un teléfono de verdad. */
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { AttestationReport } from "../../src/attest/verify.js";
 import { type CliIo, runCli, runCliAsync } from "../../src/cli/run.js";
@@ -61,6 +62,17 @@ describe("attest verify", () => {
     expect((await run([...args, "--revocation-list", list], { fetch: offline, now: () => CAPTURED_AT.getTime() })).report?.live).toBe(false);
   });
 
+  it.each(["moto-g04", "samsung-tab-s10-fe", "oppo-cph2759"])("la salida publicada de %s se repite con su fecha y su lista: solo cambia `live`", async (name) => {
+    const evidence = (file: string): string => fileURLToPath(new URL(`../../docs/evidencia/attest_2026-12-26/${file}`, import.meta.url));
+    const published = JSON.parse(readFileSync(evidence(`${name}.json`), "utf8")) as AttestationReport & { live: boolean };
+    const { packageName, signingDigest } = published.app;
+    const args = ["--challenge", published.challenge, "--app", `${packageName}:${signingDigest}`, "--at", published.date, "--revocation-list", evidence("revocation-list.json")];
+    const { code, report } = await run(args, {}, readFileSync(evidence(`${name}.bundle`)));
+    expect(code).toBe(0);
+    expect(published.live).toBe(true);
+    expect(report).toEqual({ ...published, live: false });
+  });
+
   it("sin la lista de revocación, sale rechazado y con 1", async () => {
     const { code, report, err } = await run(["--challenge", singleUse.challenge, ...APP, ...AT], { fetch: (() => Promise.reject(new TypeError("fetch failed"))) as typeof fetch });
     expect(code).toBe(1);
@@ -88,7 +100,8 @@ describe("attest verify", () => {
     ["con un bolsillo corto", "--pocket es el identificador", ["--contract", POCKET.contract, "--pocket", "abcd"]],
     ["con una app sin huella", "--app tiene la forma", ["--challenge", singleUse.challenge, "--app", "com.raiz.app"]],
     ["con una fecha sin hora", "--at es una fecha en UTC", ["--challenge", singleUse.challenge, "--at", "2026-12-26"]],
-    ["con una fecha imposible", "--at es una fecha en UTC", ["--challenge", singleUse.challenge, "--at", "2026-13-26T00:00:00Z"]],
+    ["con un mes que no existe", "--at es una fecha en UTC", ["--challenge", singleUse.challenge, "--at", "2026-13-26T00:00:00Z"]],
+    ["con un día que no existe", "--at es una fecha en UTC", ["--challenge", singleUse.challenge, "--at", "2026-02-30T00:00:00Z"]],
     ["con una opción de otra orden", "la opción --json no va con attest verify", ["--challenge", singleUse.challenge, "--json"]],
     ["con dos archivos", "recibe un argumento", ["otro.bin", "--challenge", singleUse.challenge]],
   ])("es un uso incorrecto %s", async (_, message, args) => {

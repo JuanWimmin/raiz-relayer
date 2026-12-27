@@ -1,7 +1,6 @@
 /**
  * El verificador de atestaciones: de un paquete de certificados, al nivel de
- * cada llave. Es la librería que usan la CLI (`raiz-relayer attest verify`) y la
- * ruta de los recibos.
+ * cada llave. Es la librería de la CLI (`raiz-relayer attest verify`).
  *
  * El informe es estable y lo pueden leer otros programas (docs/attestation.md).
  * No falla: lo que no se puede comprobar sale rechazado, con su motivo.
@@ -91,7 +90,7 @@ function verifyKey(chain: readonly Uint8Array[], index: number, expected: Expect
       result: "level" in verdict && point !== undefined ? verdict.level : "rejected",
       reasons,
       warnings: expired
-        ? [{ code: "expired_factory_certificate", message: "Ha vencido un certificado de la llave con la que atestigua el teléfono. Es de fábrica, y Google pide seguir aceptándola." }]
+        ? [{ code: "expired_factory_certificate", message: "Ha vencido un certificado de la cadena. La llave con la que atestigua el teléfono es de fábrica, y Google pide seguir aceptándola." }]
         : [],
       publicKey: point ?? null,
       securityLevel: description.attestationSecurityLevel,

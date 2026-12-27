@@ -17,6 +17,8 @@ config/vectors/errors.json -text
 # Lo mismo con las raíces de Google (src/attest/roots.ts) y con las cadenas de prueba copiadas de su repositorio.
 config/attestation-roots/*.json -text
 test/fixtures/attest/google/** -text
+# Y con la lista de revocación guardada: los informes de esa carpeta llevan su SHA-256.
+docs/evidencia/*/revocation-list.json -text
 *.bundle binary
 # Lo lee ssh-keygen al verificar la firma de un tag.
 allowed_signers text eol=lf

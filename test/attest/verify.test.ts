@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { REVOCATION_LIST_URL } from "../../src/attest/revocation.js";
 import { type VerifyOptions, verifyAttestation } from "../../src/attest/verify.js";
-import { TEST_APP, TEST_CHALLENGE, TEST_NOW, bundleOf, issue, keyDescription, linksOf, rootOf } from "../helpers/attest.js";
+import { type Link, TEST_APP, TEST_CHALLENGE, TEST_NOW, bundleOf, issue, keyDescription, linksOf, pointOf, rootOf } from "../helpers/attest.js";
 
 const links = linksOf("remote", keyDescription());
 const bundle = bundleOf([issue(links), issue(links)]);
@@ -25,8 +25,7 @@ async function verify(body: string | undefined, options: Partial<VerifyOptions> 
 describe("el informe", () => {
   it("dice qué se verificó, con qué y cuándo", async () => {
     const { report, urls } = await verify(LIST);
-    const key = links[0]?.key.publicKey.export({ format: "jwk" }) as { x: string; y: string };
-    const publicKey = `04${Buffer.from(key.x + key.y, "base64url").toString("hex")}`;
+    const publicKey = pointOf((links[0] as Link).key.publicKey);
     expect(urls).toEqual([REVOCATION_LIST_URL]);
     expect(JSON.parse(JSON.stringify(report))).toEqual({
       format: "raiz-attest/1",
@@ -37,7 +36,7 @@ describe("el informe", () => {
         result: "A",
         reasons: [],
         warnings: [],
-        publicKey: expect.stringMatching(/^04[0-9a-f]{128}$/) as string,
+        publicKey,
         securityLevel: "TrustedEnvironment",
         provisioning: "remote",
         root: "test-root",
@@ -49,7 +48,6 @@ describe("el informe", () => {
       roots: "google-2026-12-26",
       revocationList: { sha256: createHash("sha256").update(LIST).digest("hex"), size: 1 },
     });
-    expect(report.keys[0]?.publicKey?.slice(2, 66)).toBe(publicKey.slice(2, 66));
   });
 
   it("sin la lista de revocación no acepta nada, y dice por qué", async () => {
@@ -72,7 +70,7 @@ describe("el informe", () => {
       {
         result: "rejected",
         reasons: [{ code: "wrong_security_level" }],
-        publicKey: expect.stringMatching(/^04[0-9a-f]{128}$/) as string,
+        publicKey: pointOf((mixed[0] as Link).key.publicKey),
         securityLevel: "TrustedEnvironment",
         provisioning: "remote",
         root: "test-root",

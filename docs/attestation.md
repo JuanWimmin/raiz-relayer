@@ -8,17 +8,25 @@ Un bolsillo del pago diferido guarda llaves que firman una sola vez. Quién impo
 | **B** | Lo impone Android: hay que fiarse del sistema operativo |
 | **rejected** | Falta la prueba, no se puede comprobar o se contradice. El bolsillo no recibe ningún recibo |
 
-Las reglas y los formatos están en la [especificación](https://github.com/JuanWimmin/Protocolo_Raiz/blob/main/docs/protocol/pocket-envelope-v1.md#6-la-atestación-de-las-llaves). El código es una librería, [`src/attest/`](../src/attest/verify.ts), que usa la orden de aquí.
+Los formatos y las ocho comprobaciones están en la [especificación](https://github.com/JuanWimmin/Protocolo_Raiz/blob/main/docs/protocol/pocket-envelope-v1.md#6-la-atestación-de-las-llaves). El verificador exige además, para los dos niveles:
+
+- que la llave sea del mismo hardware seguro que la atestigua (TEE o StrongBox), y que naciera en él;
+- que solo sirva para firmar, y que sea P-256;
+- que la cadena tenga una de las dos formas que da Android: cuatro certificados si la llave de atestación es de fábrica, cinco si se renueva por internet. Con la propia llave del bolsillo se puede firmar otro certificado y colgarlo de una cadena auténtica;
+- que la extensión de la atestación esté una sola vez, en el certificado de la llave;
+- que cómo arrancó el teléfono lo diga el hardware, y no Android.
+
+El código es una librería, [`src/attest/`](../src/attest/verify.ts), que usa la orden de aquí.
 
 ## Usarlo
 
-No hacen falta la base de datos, un relayer ni ninguna clave. Solo Node 24 y red para descargar la lista de revocación de Google:
+No hacen falta la base de datos, un relayer ni ninguna clave. Solo Node 24, este repositorio con `npm ci` hecho, y red para descargar la lista de revocación de Google:
 
 ```bash
-raiz-relayer attest verify paquete.bin --contract C… --pocket <64 caracteres hex>
+npm run -s cli -- attest verify paquete.bin --contract C… --pocket <64 caracteres hex>
 ```
 
-`paquete.bin` es el paquete de atestación del bolsillo, tal como lo define la especificación. El contrato y el bolsillo dicen con qué reto se tienen que haber creado las llaves; con `--challenge` se da el reto directamente. Las demás opciones están en `raiz-relayer --help`. En [`docs/evidencia/attest_2026-12-26`](evidencia/attest_2026-12-26/README.md) hay tres paquetes de teléfonos reales para probar.
+`paquete.bin` es el paquete de atestación del bolsillo, tal como lo define la especificación. El contrato y el bolsillo dicen con qué reto se tienen que haber creado las llaves; con `--challenge` se da el reto directamente. Las demás opciones las da `npm run -s cli -- --help`. En [`docs/evidencia/attest_2026-12-26`](evidencia/attest_2026-12-26/README.md) hay tres paquetes de teléfonos reales para probar.
 
 El informe sale en JSON por la salida estándar, y un resumen, por la de errores.
 
@@ -29,7 +37,7 @@ El informe sale en JSON por la salida estándar, y un resumen, por la de errores
 | 2 | La orden está mal escrita |
 | 4 | No se pudo leer un archivo. La salida estándar queda vacía |
 
-La orden no mira el bolsillo en la cadena de bloques. Para saber que el paquete es el suyo hay que comparar dos cosas con lo que devuelve `status` en el contrato: `bundleSha256` con `attestation_hash`, y el `publicKey` de cada llave con el de su índice.
+La orden no mira el bolsillo en la cadena de bloques. Para saber que el paquete es el suyo hay que comparar tres cosas con lo que devuelve `status` en el contrato: `bundleSha256` con `attestation_hash`, cuántas llaves hay, y el `publicKey` de cada una con el de su índice.
 
 ## El informe
 
@@ -65,7 +73,7 @@ La orden no mira el bolsillo en la cadena de bloques. Para saber que el paquete 
 | `accepted` | Si todas las llaves tienen nivel. Con una rechazada, el bolsillo entero no recibe recibos |
 | `reasons` | Por qué se rechaza el paquete, si no se llegó a mirar cada llave |
 | `keys[].result` | `A`, `B` o `rejected` |
-| `keys[].reasons` | Todos los [motivos](#motivos) del rechazo. Cada uno, con un código y un mensaje |
+| `keys[].reasons` | Los [motivos](#motivos) del rechazo, cada uno con un código y un mensaje. Si falla la cadena, o no se entiende la extensión, solo el primero; si falla lo que declara la llave, todos |
 | `keys[].warnings` | Lo que hay que saber aunque la llave valga. Hoy, solo `expired_factory_certificate` |
 | `keys[].publicKey` | La clave atestiguada: 65 bytes sin comprimir. `null` si no se llegó a comprobar |
 | `keys[].provisioning` | De dónde sacó el teléfono la llave con la que atestigua: `factory`, de fábrica, o `remote`, de Google por internet |
@@ -100,17 +108,23 @@ Los códigos y los campos se pueden ampliar, no renombrar. Si algo cambia de sen
 
 ## Repetir una verificación
 
-Los certificados que un teléfono renueva por internet duran unas semanas. Para repetir una verificación vieja se da la fecha con `--at` y, si se guardó, la lista de revocación de ese día con `--revocation-list`. El informe sale con `live: false`: dice qué habría salido entonces, no si la llave vale hoy.
+Los certificados que un teléfono renueva por internet duran unas semanas. Para repetir una verificación vieja se da con `--at` la fecha de su informe y, con `--revocation-list`, la lista de revocación de aquel día. El informe sale con `live: false`: dice qué habría salido entonces, no si la llave vale hoy.
+
+Google solo publica la lista vigente, y el informe lleva su SHA-256, no la lista. Para poder repetir una verificación más adelante hay que guardarla aparte y verificar con ese archivo:
+
+```bash
+curl -fsS -o lista.json https://android.googleapis.com/attestation/status
+```
 
 ## Raíces
 
 Están en [`config/attestation-roots/`](../config/attestation-roots/), copiadas de <https://android.googleapis.com/attestation/root>, y su SHA-256 está fijado en [`src/attest/roots.ts`](../src/attest/roots.ts), con los pasos para cambiarlas. Son tres: la RSA de siempre y dos más nuevas, ECDSA P-384 y ML-DSA-87.
 
-De la RSA cuelgan llaves de atestación que los teléfonos traen de fábrica. [Google pide seguir aceptándolas](https://developer.android.com/privacy-and-security/security-key-attestation#expired_factory_keys) cuando sus certificados vencen: valen, con el aviso `expired_factory_certificate`.
+De la RSA cuelgan llaves de atestación que los teléfonos traen de fábrica. [Google pide seguir aceptándolas](https://developer.android.com/privacy-and-security/security-key-attestation#expired_factory_keys) cuando sus certificados vencen: valen, con el aviso `expired_factory_certificate`. El certificado de la llave del bolsillo suele llevar la misma fecha que el de la llave que la atestigua, y se le aplica la misma regla.
 
 ## Vectores
 
-[`docs/vectors/raiz-attest-v1.json`](vectors/raiz-attest-v1.json) trae paquetes firmados con una raíz de prueba y lo que tiene que decir de cada uno un verificador: los ocho casos del SOW 3 y los demás motivos que dependen de lo que declara el teléfono. Los escribe `npm run attest:vectors`.
+[`docs/vectors/raiz-attest-v1.json`](vectors/raiz-attest-v1.json) trae paquetes firmados con una raíz de prueba y lo que tiene que decir de cada uno un verificador: los ocho casos del SOW 3, un certificado falso en cada puesto de la cadena y los demás motivos por los que se rechaza una llave. No trae paquetes ni certificados que no se puedan leer. Los escribe `npm run attest:vectors`.
 
 ## Lo que no dice
 

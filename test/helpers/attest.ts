@@ -183,6 +183,9 @@ export function issue(links: readonly Link[]): Buffer[] {
   });
 }
 
+/** El punto de una clave de curva elíptica, sin comprimir y en hexadecimal: lo último de su DER. */
+export const pointOf = (key: KeyObject): string => key.export({ type: "spki", format: "der" }).subarray(-65).toString("hex");
+
 /** La raíz de prueba, tal como la espera el verificador. */
 export function rootOf(links: readonly Link[], expiredFactoryKeys = false): AttestationRoot {
   const publicKey = (links.at(-1) as Link).key.publicKey;

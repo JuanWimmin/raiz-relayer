@@ -36,7 +36,8 @@ export interface AttestFlags {
 
 const HEX32_RE = /^[0-9a-f]{64}$/i;
 const APP_RE = /^([A-Za-z][\w.]*):([0-9a-f]{64})$/i;
-const DATE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+/** Con milisegundos o sin ellos: el informe los trae. */
+const DATE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/;
 
 /** El reto con el que se tienen que haber creado las llaves: el del bolsillo, o el que se dé. */
 function challengeOf({ contract, pocket, passphrase, challenge }: AttestFlags): Buffer {
@@ -60,7 +61,8 @@ function appOf(text: string | undefined): AppIdentity {
 
 function dateOf(text: string): Date {
   const date = new Date(text);
-  if (!DATE_RE.test(text) || Number.isNaN(date.getTime())) throw new CliUsageError("--at es una fecha en UTC, como 2026-12-26T18:00:00Z.");
+  // Para `Date`, el 30 de febrero es el 2 de marzo: se nota al volver a escribirlo.
+  if (!DATE_RE.test(text) || Number.isNaN(date.getTime()) || date.toISOString().slice(0, 19) !== text.slice(0, 19)) throw new CliUsageError("--at es una fecha en UTC, como 2026-12-26T18:00:00Z.");
   return date;
 }
 
