@@ -4,7 +4,8 @@
 
 Lo que necesita quien lleva el relayer día a día: cómo decide qué pasó con cada transacción, cómo
 se emiten y se auditan las invitaciones, qué llave firma qué, cómo se da de alta un territorio en
-v2, cómo se lee el índice de eventos, cómo se concilian las credenciales de v2 y qué hacer cuando algo se tuerce. Ponerlo en marcha, respaldarlo y actualizarlo está en
+v2, cómo se lee el índice de eventos, cómo se concilian las credenciales de v2, cómo se firman los
+recibos del pago diferido y qué hacer cuando algo se tuerce. Ponerlo en marcha, respaldarlo y actualizarlo está en
 [`docs/deployment.md`](deployment.md).
 
 Qué mirar a diario, sin entrar en la máquina (`GET /v1/health`):
@@ -995,6 +996,41 @@ candidata).
 La lista dice qué direcciones son residentes. Está en la cadena, pero junta y legible abarata hacer
 el censo de un territorio; por eso [`GET /v1/events` no sirve las credenciales](api.md#las-credenciales-no-se-sirven).
 Guárdala solo mientras haga falta y no la publiques.
+
+## Los recibos del pago diferido (v2)
+
+El relayer comprueba la atestación de las llaves de un bolsillo y firma un recibo por llave
+([la ruta](api.md#post-v1pocketsidreceipts--los-recibos-de-un-bolsillo-esquema-2)). Con un despliegue de esquema 2 se enciende así:
+
+1. **La clave.** Una propia, que solo firma recibos. No hace falta crear su cuenta en la red.
+
+   ```bash
+   stellar keys generate raiz-recibos
+   stellar keys public-key raiz-recibos    # la pública: la app la lleva fijada
+   ```
+
+2. **La configuración.** `POCKET_DEPLOYMENT_FILE` dice qué contrato es, y `RECEIPT_SIGNING_SECRET`,
+   con qué clave se firma ([variables](deployment.md#variables-de-entorno)).
+3. **La comprobación.** `curl -s http://127.0.0.1:8080/v1/health | jq .pocket` tiene que dar el
+   contrato y la clave pública que lleva la app. Con otra clave, sus recibos no le sirven.
+
+En el log, cada bolsillo que recibe recibos deja una línea `recibos firmados`, con el nivel de cada
+llave (`levels`). `recibos: no se pudo descargar la lista de revocación de Google` avisa de que
+Google no responde: hasta que vuelva no se firman recibos nuevos, y los que ya se dieron se siguen
+dando.
+
+### Si la clave de los recibos se compromete
+
+Quien la tenga puede firmar un recibo de un bolsillo que no existe, y un comercio sin señal lo daría
+por bueno. No puede mover fondos ni cobrar nada.
+
+1. Quita `RECEIPT_SIGNING_SECRET` y reinicia: el relayer deja de firmar.
+2. Crea otra clave y publica una versión de la app que la lleve. Las versiones anteriores seguirán
+   aceptando recibos de la clave comprometida.
+3. Pon la clave nueva. Los bolsillos que ya tenían recibos reciben otros, firmados con ella.
+
+La base guarda los que firmó el relayer (`pocket_receipts`): uno que no está ahí no es suyo. Cambiar
+la clave sin que nadie tenga que actualizar la app no está resuelto.
 
 ## Runbook: rotación de la clave del admin
 

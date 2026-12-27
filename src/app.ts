@@ -29,6 +29,9 @@
  * un despliegue de esquema 2, el alta de territorios (src/routes/territories.ts)
  * y la revocación de credenciales (src/routes/credentials.ts).
  *
+ * Los recibos del pago diferido (src/routes/pockets.ts) no siguen el flujo de
+ * los demás POST: no mandan nada a la red, así que no son una tarea.
+ *
  * La IP del cliente no se guarda ni se escribe en un log. De dónde sale lo
  * decide la configuración (src/clientIp.ts) y lo único que se usa de ella es su
  * seudónimo del día (`req.clientKey`, src/pseudonym.ts): es la clave de los
@@ -73,6 +76,8 @@ import Fastify, {
   type FastifyRequest,
 } from "fastify";
 import rateLimit from "@fastify/rate-limit";
+import type { Keypair } from "@stellar/stellar-sdk";
+import type { VerifyOptions } from "./attest/verify.js";
 import { createClientIpResolver } from "./clientIp.js";
 import type { Config } from "./config.js";
 import { addCorsHook } from "./cors.js";
@@ -92,6 +97,7 @@ import { registerMerchantOperatorRoutes } from "./routes/merchants.js";
 import { registerMetricRoutes } from "./routes/metrics.js";
 import { registerMintResidentRoute } from "./routes/mintResident.js";
 import { registerOperatorRoutes } from "./routes/operator.js";
+import { registerReceiptRoute } from "./routes/pockets.js";
 import { registerRegisterMerchantRoute } from "./routes/registerMerchant.js";
 import { registerTerritoryRoutes } from "./routes/territories.js";
 import { registerVaultRoutes } from "./routes/vault.js";
@@ -127,6 +133,10 @@ export interface AppDeps {
   state?: RelayerState | undefined;
   /** Reloj inyectable (milisegundos Unix) para los cupos y el seudónimo. */
   now?: (() => number) | undefined;
+  /** La llave que firma los recibos del pago diferido (`RECEIPT_SIGNING_SECRET`). Sin ella, su ruta no existe. */
+  receiptKeypair?: Keypair | undefined;
+  /** De dónde sale la lista de revocación y en qué raíces se confía. Solo para los tests: por defecto, lo de Google. */
+  attestation?: Pick<VerifyOptions, "fetch" | "roots"> | undefined;
 }
 
 export interface RelayOptions<T> {
@@ -285,11 +295,10 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   app.server.on("checkExpectation", (req, res) => app.routing(req, res));
 
   /* Lo que el router rechaza sin llegar a una ruta: una URL que no se puede
-   * decodificar (`FST_ERR_BAD_URL`). Fastify manda aquí también un parámetro
-   * de ruta demasiado largo y una restricción asíncrona que falla, pero
-   * ninguna ruta de esta app tiene parámetros ni restricciones (si alguna los
-   * tuviera, lo primero saldría como VALIDATION_ERROR y lo segundo como
-   * INTERNAL). La petición que llega aquí es la
+   * decodificar (`FST_ERR_BAD_URL`) o un parámetro de ruta de más de 100
+   * caracteres (`FST_ERR_MAX_PARAM_LENGTH`). Fastify manda aquí también una
+   * restricción asíncrona que falla, pero ninguna ruta de esta app tiene
+   * restricciones (saldría como INTERNAL). La petición que llega aquí es la
    * básica de Fastify, sin hooks y sin `clientKey`, y su "incoming request"
    * sale sin seudónimo. Se hace a mano lo que en las demás hace el ciclo de
    * vida: contar en el cupo por IP, responder con el envelope y dejar una
@@ -401,6 +410,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   if (config.deploymentsSchema === 2) await app.register(async (scope) => registerMerchantOperatorRoutes(scope, ctx));
   /* Governance de v1 no puede retirar una credencial: lo mismo con la revocación. */
   if (config.deploymentsSchema === 2) await app.register(async (scope) => registerCredentialRoutes(scope, ctx));
+  /* Los recibos del pago diferido: hacen falta el contrato `pocket` y una llave que los firme. */
+  if (config.pocket !== undefined && deps.receiptKeypair !== undefined) {
+    const { contract, app: allowed } = config.pocket;
+    registerReceiptRoute(app, ctx, { contract, app: allowed, signer: deps.receiptKeypair, attestation: deps.attestation });
+  }
 
   return app;
 }

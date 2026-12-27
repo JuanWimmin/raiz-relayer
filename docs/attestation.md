@@ -16,7 +16,7 @@ Los formatos y las ocho comprobaciones están en la [especificación](https://gi
 - que la extensión de la atestación esté una sola vez, en el certificado de la llave;
 - que cómo arrancó el teléfono lo diga el hardware, y no Android.
 
-El código es una librería, [`src/attest/`](../src/attest/verify.ts), que usa la orden de aquí.
+El código es una librería, [`src/attest/`](../src/attest/verify.ts), que usan la orden de aquí y la [ruta que firma los recibos](api.md#post-v1pocketsidreceipts--los-recibos-de-un-bolsillo-esquema-2).
 
 ## Usarlo
 
@@ -37,7 +37,7 @@ El informe sale en JSON por la salida estándar, y un resumen, por la de errores
 | 2 | La orden está mal escrita |
 | 4 | No se pudo leer un archivo. La salida estándar queda vacía |
 
-La orden no mira el bolsillo en la cadena de bloques. Para saber que el paquete es el suyo hay que comparar tres cosas con lo que devuelve `status` en el contrato: `bundleSha256` con `attestation_hash`, cuántas llaves hay, y el `publicKey` de cada una con el de su índice.
+La orden no mira el bolsillo en la cadena de bloques; la ruta de los recibos, sí. Para saber que el paquete es el suyo hay que comparar tres cosas con lo que devuelve `status` en el contrato: `bundleSha256` con `attestation_hash`, cuántas llaves hay, y el `publicKey` de cada una con el de su índice.
 
 ## El informe
 

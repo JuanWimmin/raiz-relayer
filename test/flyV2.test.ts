@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Keypair } from "@stellar/stellar-sdk";
 import { describe, expect, it } from "vitest";
+import { RAIZ_APP } from "../src/attest/policy.js";
 import { loadConfig } from "../src/config.js";
 
 const read = (path: string): string => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/\r\n/g, "\n");
@@ -28,14 +29,18 @@ describe("fly.v2.toml", () => {
     expect(toml).toMatch(/^\s*min_machines_running = 1$/m);
   });
 
-  it("el relayer la acepta sin avisos: contratos v2, bóveda apagada y la IP, de la cabecera de Fly", () => {
+  it("el relayer la acepta sin avisos: contratos v2, pago diferido, bóveda apagada y la IP, de la cabecera de Fly", () => {
+    const inRepo = (name: string): string => fileURLToPath(new URL(`../${declared[name]}`, import.meta.url));
     const { config, warnings } = loadConfig({
       ...declared,
-      DEPLOYMENTS_FILE: fileURLToPath(new URL(`../${declared["DEPLOYMENTS_FILE"]}`, import.meta.url)),
+      DEPLOYMENTS_FILE: inRepo("DEPLOYMENTS_FILE"),
+      POCKET_DEPLOYMENT_FILE: inRepo("POCKET_DEPLOYMENT_FILE"),
       RELAYER_SIGNER_SECRET: Keypair.random().secret(),
+      RECEIPT_SIGNING_SECRET: Keypair.random().secret(),
     });
     expect(warnings).toEqual([]);
     expect(config.deploymentsSchema).toBe(2);
+    expect(config.pocket).toMatchObject({ contract: "CB3DKXZDCHI4PPX2FOPRXAEOJ3CJMDJ6EPXOURMI7H7ZAYRKWWHCKKZ3", app: RAIZ_APP });
     expect(config.vaultEndpointsEnabled).toBe(false);
     expect(config.clientIp).toEqual({ source: "header", header: "fly-client-ip", trustedProxies: ["172.16.0.0/12"] });
   });

@@ -433,4 +433,11 @@ describe("lo que el logger redacta", () => {
     expect(logs.text()).not.toContain(secret);
     expect(logs.text()).not.toContain(alias);
   });
+
+  it("la clave de los recibos sale como [redactado]", () => {
+    const logs = captureLogs();
+    const secret = Keypair.random().secret();
+    logs.logger.info({ env: { RECEIPT_SIGNING_SECRET: secret } }, "entorno");
+    expect(logs.lines().map((line) => line["env"])).toEqual([{ RECEIPT_SIGNING_SECRET: "[redactado]" }]);
+  });
 });

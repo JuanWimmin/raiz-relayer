@@ -109,6 +109,7 @@ export function createLogger(level: string, pretty = false, destination?: Destin
         "*.RELAYER_SIGNER_SECRET",
         "*.RELAYER_ADMIN_SECRET",
         "*.RELAYER_APP_KEY",
+        "*.RECEIPT_SIGNING_SECRET",
         "*._secretKey",
         "*._secretSeed",
       ],

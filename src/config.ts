@@ -35,7 +35,9 @@
  * sea su maestra no se detecta: los firmantes de esa cuenta no se leen.
  *
  * El secreto nunca sale de este módulo como string: `loadConfig()` devuelve el
- * Keypair aparte del objeto `Config` (que sí puede loguearse).
+ * Keypair aparte del objeto `Config` (que sí puede loguearse). Lo mismo con
+ * RECEIPT_SIGNING_SECRET, la clave que firma los recibos del pago diferido y
+ * nada más: si es otra de las que conoce el relayer, no arranca.
  *
  * `OPERATOR_KEYS` trae solo claves PÚBLICAS: las de la llave emisora del
  * operador, con la que una persona firma las peticiones de invitaciones
@@ -47,11 +49,13 @@
 import { readFileSync } from "node:fs";
 import { Asset, Keypair, Networks, StrKey } from "@stellar/stellar-sdk";
 import { z } from "zod";
+import { type AppIdentity, RAIZ_APP, parseApp } from "./attest/policy.js";
 import { type ClientIpConfig, parseClientIpConfig } from "./clientIp.js";
 import { resolveDatabasePath } from "./db/path.js";
 import { ErrorVectorsError, errorVectors } from "./errorVectors.js";
 import type { ContractRole } from "./errors.js";
 import { type OperatorKeyConfig, OperatorKeysError, parseOperatorKeys } from "./operator/keys.js";
+import { readPocketContract } from "./pockets/deployment.js";
 import { VERSION } from "./version.js";
 
 const NETWORK_PASSPHRASES = {
@@ -109,8 +113,8 @@ const boolFromEnv = z
 const intFromEnv = (def: number, min = 0) =>
   z.coerce.number().int().min(min).default(def);
 
-/** Una de las dos variables de la clave: si está, tiene que ser una seed válida (el mensaje no repite el valor). */
-const signerSecretFromEnv = (name: "RELAYER_SIGNER_SECRET" | "RELAYER_ADMIN_SECRET") =>
+/** Una variable con una clave: si está, tiene que ser una seed válida (el mensaje no repite el valor). */
+const secretFromEnv = (name: "RELAYER_SIGNER_SECRET" | "RELAYER_ADMIN_SECRET" | "RECEIPT_SIGNING_SECRET") =>
   z
     .string()
     .refine((s) => StrKey.isValidEd25519SecretSeed(s), {
@@ -124,8 +128,8 @@ const envSchema = z.object({
   }),
   // La clave con la que firma el relayer, y su nombre de la 0.4.0. Que esté al
   // menos una, y que no se contradigan, lo comprueba `signerSecretProblem`.
-  RELAYER_SIGNER_SECRET: signerSecretFromEnv("RELAYER_SIGNER_SECRET"),
-  RELAYER_ADMIN_SECRET: signerSecretFromEnv("RELAYER_ADMIN_SECRET"),
+  RELAYER_SIGNER_SECRET: secretFromEnv("RELAYER_SIGNER_SECRET"),
+  RELAYER_ADMIN_SECRET: secretFromEnv("RELAYER_ADMIN_SECRET"),
   RPC_URL: z.url().default("https://soroban-testnet.stellar.org"),
   HORIZON_URL: z.url().default("https://horizon-testnet.stellar.org"),
   PORT: intFromEnv(8080, 1),
@@ -199,6 +203,10 @@ const envSchema = z.object({
     }),
   // Los consentimientos que acepta el registro de comercios con el esquema 2. Los lee `parseConsentHashes`.
   CONSENT_HASHES: z.string().optional(),
+  // Pago diferido, con el esquema 2. Las lee `pocketConfig`.
+  POCKET_DEPLOYMENT_FILE: z.string().optional(),
+  POCKET_APP: z.string().optional(),
+  RECEIPT_SIGNING_SECRET: secretFromEnv("RECEIPT_SIGNING_SECRET"),
 });
 
 /** Esquema 1: el archivo de v1, sin `schema`. Se lee exactamente como en la 0.4.0. */
@@ -486,6 +494,17 @@ export interface Config {
    * Con el esquema 1 no se usa.
    */
   consentHashes: readonly string[];
+  /** El pago diferido. `undefined` sin `POCKET_DEPLOYMENT_FILE`: está apagado y sus rutas no existen. */
+  pocket: PocketConfig | undefined;
+}
+
+export interface PocketConfig {
+  /** El contrato `pocket` (`C…`). */
+  contract: string;
+  /** La app que tiene que haber creado las llaves de un bolsillo para que reciba recibos: RAÍZ, salvo que `POCKET_APP` diga otra. */
+  app: AppIdentity;
+  /** La clave pública con la que se firman los recibos (`G…`). `undefined` sin `RECEIPT_SIGNING_SECRET`: no se firma ninguno. */
+  receiptKey: string | undefined;
 }
 
 export interface EventIndexConfig {
@@ -628,6 +647,43 @@ function parseConsentHashes(raw: string | undefined): string[] {
   return hashes;
 }
 
+/** El pago diferido: el contrato, la app y la clave de los recibos, comprobados contra el resto de la configuración. */
+function pocketConfig(
+  e: Pick<z.infer<typeof envSchema>, "POCKET_DEPLOYMENT_FILE" | "POCKET_APP">,
+  receiptKey: string | undefined,
+  relayer: { deployments: Deployments; rolesByAddress: Readonly<Record<string, ContractRole>>; otherKeys: readonly string[] },
+): PocketConfig | undefined {
+  const invalid = (message: string): ConfigError => new ConfigError(`Configuración inválida:\n  - ${message}`);
+  const { deployments, rolesByAddress, otherKeys } = relayer;
+  if (!e.POCKET_DEPLOYMENT_FILE) {
+    if (receiptKey !== undefined) throw invalid("RECEIPT_SIGNING_SECRET: falta POCKET_DEPLOYMENT_FILE, que dice de qué contrato son los recibos.");
+    return undefined;
+  }
+  if (deployments.schema !== 2) throw invalid("POCKET_DEPLOYMENT_FILE: `pocket` paga a través del Pool de v2, y DEPLOYMENTS_FILE es de v1.");
+
+  let contract: string;
+  try {
+    contract = readPocketContract(e.POCKET_DEPLOYMENT_FILE, {
+      network: "testnet",
+      networkPassphrase: NETWORK_PASSPHRASES.testnet,
+      pool: deployments.contracts.pool,
+      asset: deployments.asset,
+    });
+  } catch (err) {
+    throw invalid((err as Error).message);
+  }
+  // Los errores de contrato se atribuyen por la dirección: una sola dirección no puede ser dos contratos.
+  const role = rolesByAddress[contract];
+  if (role !== undefined) throw invalid(`POCKET_DEPLOYMENT_FILE: id es el contrato ${role} de DEPLOYMENTS_FILE.`);
+
+  const app = e.POCKET_APP ? parseApp(e.POCKET_APP) : RAIZ_APP;
+  if (app === undefined) throw invalid("POCKET_APP: tiene la forma <paquete>:<SHA-256 del certificado de su firma, 64 caracteres hexadecimales>.");
+  if (receiptKey !== undefined && otherKeys.includes(receiptKey)) {
+    throw invalid("RECEIPT_SIGNING_SECRET: es una clave que ya tiene otro uso (firma transacciones, es la del admin o es una llave del operador). Los recibos se firman con una propia.");
+  }
+  return { contract, app, receiptKey };
+}
+
 /** Qué falla en el par de variables de la clave, sin mirar ni repetir sus valores; `undefined` si nada. */
 function signerSecretProblem(env: NodeJS.ProcessEnv): string | undefined {
   const current = env.RELAYER_SIGNER_SECRET;
@@ -654,6 +710,8 @@ function signerSecretProblem(env: NodeJS.ProcessEnv): string | undefined {
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): {
   config: Config;
   signerKeypair: Keypair;
+  /** La que firma los recibos del pago diferido, si la hay. */
+  receiptKeypair: Keypair | undefined;
   warnings: string[];
 } {
   const parsed = envSchema.safeParse(env);
@@ -736,6 +794,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): {
   for (const role of INVOKABLE_ROLES) rolesByAddress[contracts[role]] = role;
   if (deployments.blendPool) rolesByAddress[deployments.blendPool] = "blend_pool";
 
+  const receiptKeypair = e.RECEIPT_SIGNING_SECRET === undefined ? undefined : Keypair.fromSecret(e.RECEIPT_SIGNING_SECRET);
+  const pocket = pocketConfig(e, receiptKeypair?.publicKey(), {
+    deployments,
+    rolesByAddress,
+    otherKeys: [
+      signerKeypair.publicKey(),
+      deployments.admin,
+      ...(deployments.schema === 2 ? [deployments.operator] : []),
+      ...operatorKeys.map((key) => key.publicKey),
+    ],
+  });
+  if (pocket !== undefined) rolesByAddress[pocket.contract] = "pocket";
+
   const config: Config = {
     version: VERSION,
     network: "testnet",
@@ -789,6 +860,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): {
       startLedger: e.EVENT_INDEX_START_LEDGER,
     },
     consentHashes,
+    pocket,
   };
   if (config.faucetAmountStroops <= 0n) throw new ConfigError("FAUCET_AMOUNT_STROOPS debe ser > 0.");
   // submit.ts solo inicia una llamada RPC si quedan > rpcRequestTimeoutMs de
@@ -803,7 +875,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): {
         `(= ${config.jobDeadlineMs} + ${config.rpcRequestTimeoutMs} + ${JOB_TIMEOUT_MARGIN_MS} = ${minJobTimeoutMs}).`,
     );
   }
-  return { config, signerKeypair, warnings };
+  return { config, signerKeypair, receiptKeypair, warnings };
 }
 
 /** Versión segura para logs (URLs reducidas al origen por si llevan credenciales o tokens en el path). */

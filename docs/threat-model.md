@@ -14,6 +14,7 @@ fuera ha revisado este diseño ni este código.
 | Qué | Por qué importa |
 |---|---|
 | La firma por la cuenta firmante (`RELAYER_SIGNER_SECRET`): el admin en v1, el operador en v2 | Con ella se puede hacer todo lo que los contratos le dejan a esa cuenta: en v1, todo lo del admin; en v2, lo del operador, porque la clave del admin no entra en el relayer. Es lo único que este servicio guarda de verdad: existe para que no viaje en el APK |
+| La clave de los recibos del pago diferido (`RECEIPT_SIGNING_SECRET`) | Con ella se puede firmar un recibo de un bolsillo que no existe, y un comercio sin señal lo daría por bueno. No firma transacciones ni mueve fondos |
 | La credencial de residente | Es intransferible y da voto en su barrio. El contrato v1 no tiene forma de retirarla; Governance de v2 deja revocarla a la autoridad de su territorio, que, en los territorios sin admin propio, es la cuenta por la que firma el relayer |
 | El saldo de la cuenta firmante | El activo del faucet (USDC de testnet) y XLM para las comisiones. No es dinero, pero sin él la demo se para |
 | El estado del relayer | Cupos, diario de tareas, invitaciones, auditoría e índice de eventos: de él depende que una operación no se aplique dos veces y que un código valga una sola vez |
@@ -26,8 +27,9 @@ fuera ha revisado este diseño ni este código.
 | Cualquiera en internet | Nada: los endpoints de la app no piden credenciales | Lo que dice [Qué puede hacer cualquiera](#qué-puede-hacer-cualquiera), dentro de los cupos |
 | Quien tiene un código de invitación | El código, que es al portador | Canjearlo una vez, para la dirección que quiera, en el territorio del código |
 | El operador | La clave secreta de una llave de `OPERATOR_KEYS`, en su máquina | Con una llave `invites`, emitir, consultar y revocar invitaciones; con un despliegue de esquema 2, dar de alta territorios con una `registry` y revocar credenciales de residente con una `credentials`, operaciones que el relayer hace firmando por la cuenta firmante ([propósitos](operations.md#llaves-del-operador-y-sus-propósitos)). No puede firmar transacciones ni leer la base |
-| Quien opera el relayer | La máquina, el volumen y `RELAYER_SIGNER_SECRET` | Todo lo que puede el relayer, y firmar por la cuenta firmante sin pasar por él (en v1, la cuenta admin). Contra esta persona no hay defensa: lo que hay es registro, la [auditoría](operations.md#auditoría) encadenada, con su punto de control en `/v1/health` |
+| Quien opera el relayer | La máquina, el volumen, `RELAYER_SIGNER_SECRET` y `RECEIPT_SIGNING_SECRET` | Todo lo que puede el relayer, firmar por la cuenta firmante sin pasar por él (en v1, la cuenta admin) y firmar el recibo que quiera. Contra esta persona no hay defensa: lo que hay es registro, la [auditoría](operations.md#auditoría) encadenada, con su punto de control en `/v1/health` |
 | El RPC y Horizon de testnet | Lo que el relayer les pregunta | Se confía en lo que responden. El relayer no decide que un sobre «no se aplicó» sin una prueba suya ([cómo se decide](operations.md#cómo-se-decide-qué-pasó-con-un-sobre)) |
+| Google | Las raíces de la atestación de Android, fijadas en el código, y la lista de lo que revoca, que el relayer descarga antes de firmar recibos | Se confía en que solo certifica teléfonos de verdad y en que revoca los que se rompen |
 | GitHub | Actions construye y firma la imagen; GHCR la guarda | Se confía en ellos para la procedencia. Lo que puede comprobar quien recibe una versión está en [`docs/build.md`](build.md) |
 
 ## Límites
@@ -130,7 +132,7 @@ falla.
 
 | ID | Afirmación | Dónde se prueba |
 |---|---|---|
-| TM-LOG-01 | Los logs no contienen IP en claro, nombres, coordenadas ni códigos | `test/adversarial/privacidad-eventos.test.ts`, `test/invites/redeem.test.ts`, `test/privacy.test.ts` |
+| TM-LOG-01 | Los logs no contienen IP en claro, nombres, coordenadas ni códigos | `test/adversarial/privacidad-eventos.test.ts`, `test/invites/redeem.test.ts`, `test/pockets/receiptsRoute.test.ts`, `test/privacy.test.ts` |
 | TM-DB-01 | La base no guarda IP en claro; sales y ventanas vencidas se purgan | `test/maintenance.test.ts` |
 
 ### Índice de eventos
@@ -220,12 +222,19 @@ creadas (D-22 del plan)— es del contrato, no del relayer
 
 | ID | Afirmación | Dónde se prueba |
 |---|---|---|
+| TM-PKT-26 | Los recibos se firman solo para un bolsillo que está en la cadena, con el paquete que se anotó al abrirlo y con sus claves en su orden: sin el bolsillo, o con un paquete, una clave o un índice cambiados, no se firma ninguno | `test/pockets/receiptsRoute.test.ts` |
 | TM-PKT-27 | El verificador da nivel A, nivel B o rechazado a cada vector de una raíz de prueba: límite impuesto por el hardware, por Android o ausente, reto de otro bolsillo, raíz ajena, certificado vencido, llave revocada y otra app | `test/attest/vectors.test.ts` |
 | TM-PKT-28 | Las cadenas reales de los teléfonos de prueba dan su nivel con las raíces de Google, y se rechazan sin límite, para otro bolsillo, para otra app, vencidas y revocadas | `test/attest/phones.test.ts` |
 
 Los números anteriores son del contrato `pocket` y los prueban sus tests, en el monorepo. Qué no
 puede saber el verificador está en [Verificar la atestación de un
 bolsillo](attestation.md#lo-que-no-dice).
+
+Qué no promete la TM-PKT-26:
+
+- **Que el RPC diga la verdad.** El recibo repite lo que el relayer leyó en él.
+- **Que la llave esté sin usar.** El recibo no lo dice, y sin señal el comercio no lo puede saber.
+- **Retirar un recibo.** Los que ya se dieron valen aunque Google revoque después el teléfono.
 
 ## Abuso: qué se puede hacer y qué lo acota
 
@@ -250,6 +259,11 @@ los cupos:
 - **Mover el fondo ocioso** de un barrio entre líquido y Blend (`vault/deposit`, `vault/redeem`),
   siempre dentro del colchón que impone el contrato. No puede sacarlo del protocolo. Desde la 0.5.0
   solo si quien opera la enciende (`VAULT_ENDPOINTS_ENABLED=true`): por defecto está apagada.
+
+Y sin que el relayer firme ninguna transacción, si tiene encendido el pago diferido (esquema 2):
+
+- **Pedir los recibos de un bolsillo**, suyo o de otro. Hace falta el paquete de atestación cuyo hash
+  está en la cadena. Lo que recibe es lo que dice la cadena, con el nivel de las llaves.
 
 **Lo que ya no puede cualquiera: acuñar un residente.** Hasta la 0.3.1 bastaba un `curl` para dar a
 cualquier dirección el soulbound de cualquier barrio, y un residente vota. Desde la 0.4.0 la
@@ -407,6 +421,10 @@ dinero.
   para emitir ni para revocar, y no toca los eventos que ya están ni los de lo que sí se acepta.
   De paso, el `audit.count` de `/v1/health` sube con cada rechazo auditado: desde fuera se puede
   saber si un id de llave consta, aunque el `401` sea siempre el mismo.
+- **Hacer trabajar al relayer con la atestación de un bolsillo.** Mientras un bolsillo no tenga
+  recibos, cada petición con su paquete descarga la lista de Google (unos 190 KB) y comprueba hasta
+  16 cadenas de certificados. Quien abra un bolsillo con llaves que no valen puede repetirla. Solo lo
+  acota el cupo por IP y minuto.
 - **Gastar el cupo de vault desde una sola IP.** Su cupo por IP es igual al global por defecto
   (20): una IP puede consumir las operaciones del día y dejar la pantalla Yield sin poder mover
   fondos hasta las 00:00 UTC. No se pierde nada, pero se bloquea.

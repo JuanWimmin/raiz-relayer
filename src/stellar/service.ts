@@ -40,6 +40,7 @@ import { RelayerError, assetMessages, errorContext, withErrorContext } from "../
 import { createResolver } from "../journal/resolve.js";
 import type { Journal } from "../journal/store.js";
 import type { Logger } from "../logger.js";
+import type { PocketReading } from "../pockets/status.js";
 import { SerialQueue } from "../queue.js";
 import type {
   DeregisterMerchantInput,
@@ -81,6 +82,7 @@ import {
   merchantExists,
   networkInfo,
   readCredential,
+  readPocket,
   signerAssetBalanceStroops,
   territoryExists,
 } from "./reads.js";
@@ -414,6 +416,11 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
       const barrio = bytes32ToScVal(bytes32FromHex(input.barrioId));
       const shares = i128ToScVal(input.shares);
       return run(sorobanSpec(config.contracts.pool, "redeem_from_vault", [addressToScVal(signerAccount), barrio, shares]), hooks);
+    },
+
+    async pocketStatus(pocketId: string): Promise<PocketReading | undefined> {
+      if (config.pocket === undefined) throw new RelayerError("INTERNAL", "Este relayer no tiene ningún contrato `pocket` configurado.");
+      return readPocket(clients.rpc, config, config.pocket.contract, pocketId, logger);
     },
 
     async health(): Promise<HealthSnapshot> {

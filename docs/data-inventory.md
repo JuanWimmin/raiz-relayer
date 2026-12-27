@@ -31,6 +31,7 @@ contratos por su cuenta no está aquí.
 | `/v1/operator/invites*` | hashes de códigos, un territorio, un vencimiento; la firma del operador | las invitaciones y el evento de auditoría, con el id de la llave que firmó | nada |
 | `POST /v1/operator/territories` (esquema 2) | el id y el nombre de un territorio; la firma del operador | el id y el nombre, en la tarea y en su sobre firmado, hasta que la tarea se borra; el evento de auditoría, con el id de la llave y del territorio, **sin** el nombre | el territorio y su nombre, en el contrato Pool: público |
 | `POST /v1/operator/credentials/revoke` (esquema 2) | una dirección; la firma del operador | la dirección, el territorio de su credencial y cuándo se emitió, en la tarea y en su sobre firmado, hasta que la tarea se borra; los dos eventos de auditoría (aceptada y aplicada), con el id de la llave, eso mismo y la transacción | la revocación de la credencial de esa dirección, en el contrato Governance: pública |
+| `POST /v1/pockets/:id/receipts` (esquema 2) | el identificador de un bolsillo y el paquete con la atestación de sus llaves: certificados que da el teléfono, con su versión de Android y sus parches | los recibos: el bolsillo, y de cada llave el índice, el nivel y la firma. **No** el paquete ni nada de los certificados | nada |
 | Cualquiera | la IP de la conexión y la cabecera `idempotency-key`, si la manda | el seudónimo del día de la IP; la `idempotency-key`, en la tarea | nada |
 
 La `idempotency-key` la elige el cliente y se guarda tal cual mientras dure la tarea: no conviene
@@ -52,6 +53,7 @@ esa máquina o a un respaldo.
 | `operator_nonces` | El nonce de cada petición del operador que se aceptó | Nada | Diez minutos |
 | `audit_events` | Altas y retiros de llaves del operador, emisiones, revocaciones, reservas, canjes, liberaciones, rechazos de códigos que existen, peticiones del operador rechazadas, altas de territorios aceptadas, registros y bajas de comercios aceptados (v2), revocaciones de credenciales aceptadas y aplicadas (v2) y cierres manuales de tareas, encadenados. El canje y la revocación aplicada llevan además el contrato Governance contra el que se hicieron | El id de la llave que firmó; en un canje, la dirección y la transacción; en un registro o una baja de un comercio, su dirección (y en el registro, el territorio y el hash del consentimiento); en la revocación de una credencial, la dirección, su territorio, cuándo se emitió y la transacción. De un rechazo, **no** la dirección que lo intentó. Nunca un código ni su hash, ni el nombre ni las coordenadas de un comercio | No se borra, y la tabla no admite `UPDATE` ni `DELETE` |
 | `event_sources`, `events`, `event_gaps` | Los pagos del Pool y las ejecuciones del Treasury, tal como están en la red, y los tramos que no se pudieron leer. Con un despliegue v2, también las credenciales que emite y revoca Governance | De un pago: el comercio, el monto (en v2, el precio, el aporte y si estaba encendido), la propina en v1, el territorio y el hash de la transacción, **sin la dirección de quien pagó** (en la red, una transacción v1 sí la dice). De una ejecución: la propuesta, el monto y el destinatario. De una credencial: la dirección del residente, su territorio y la fecha de emisión; no sale por ninguna ruta | No se borra |
+| `pocket_receipts` | Los recibos del pago diferido que firmó el relayer, uno por llave de cada bolsillo: el contrato, el bolsillo, la clave que lo firmó, el nivel, el ledger en el que se leyó, la firma y cuándo | El identificador del bolsillo lleva a la transacción que lo abrió, y con ella a la cuenta que puso los fondos. En la red son públicas las dos | No se borra |
 | `schema_migrations` | Qué migraciones se aplicaron, con su checksum | Nada | No se borra |
 
 Lo vencido lo borra una pasada de mantenimiento, al arrancar y después cada hora, haya tráfico o
@@ -63,9 +65,9 @@ misma pasada vacía el WAL.
 purga. Lo mismo una base dañada que `restore` apartó (`<base>.damaged-<fecha>`, con su `-wal` y su
 `-shm`). Quien quiera mantener esos plazos tiene que borrar las suyas.
 
-**Lo que no se borra** —invitaciones, auditoría e índice de eventos— es el registro de a quién se
-le emitió una credencial y con qué invitación (con v2, también a quién se le revocó), y una copia
-de eventos que ya son públicos. No hay
+**Lo que no se borra** —invitaciones, auditoría, índice de eventos y recibos— es el registro de a
+quién se le emitió una credencial y con qué invitación (con v2, también a quién se le revocó), una
+copia de eventos que ya son públicos y qué recibos firmó el relayer. No hay
 un procedimiento para borrar la fila de una persona: la tabla de auditoría no lo admite, y la
 credencial seguiría en la cadena.
 
@@ -113,6 +115,10 @@ resultado, no sus argumentos. Un test registra un comercio de punta a punta con 
 falla si en lo escrito aparece la IP, el nombre o una coordenada. Con el esquema 2 lo hace otro, que
 busca además en la auditoría y en la base (TM-V2-02, en el [modelo de amenazas](threat-model.md#interfaz-v2)).
 
+De los recibos de un bolsillo el log lleva los niveles y los avisos, y no dice qué bolsillo es. Su
+identificador lleva a la cuenta que lo abrió, y al lado del seudónimo de la IP diría desde qué red
+se conecta. Hay un test que lo busca (TM-LOG-01).
+
 ### Lo que esto no es
 
 - **Es seudonimización, no anonimato.** Mientras existe la sal de un día —dos días— quien tenga la
@@ -155,9 +161,9 @@ configuración: [Detrás de un proxy](deployment.md#detrás-de-un-proxy-de-dónd
   pero junto abarata el censo de un territorio: sale por la salida estándar de la orden, no por el
   log del relayer ni por ninguna ruta, y cuánto se guarda lo decide quien la corre
   ([la lista de credenciales](operations.md#la-lista-de-credenciales-para-la-cli-de-ttl-v2)).
-- **Hacia Google, con `attest verify`:** la descarga de su lista de certificados revocados. Google ve
-  la IP de quien corre la orden, y nada del teléfono, de la llave ni del bolsillo
-  ([verificar la atestación](attestation.md)).
+- **Hacia Google, con los recibos y con `attest verify`:** la descarga de su lista de certificados
+  revocados. Google ve la IP del relayer, o la de quien corre la orden, y nada del teléfono, de la
+  llave ni del bolsillo ([verificar la atestación](attestation.md)).
 - **En los logs:** lo que dice la tabla de arriba, a la salida estándar del proceso. Dónde acaban y
   cuánto se conservan lo decide quien opera el relayer; con `compose.yaml`, en los archivos de log
   de Docker de esa máquina, hasta 50 MB.

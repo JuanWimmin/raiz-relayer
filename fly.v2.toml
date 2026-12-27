@@ -9,8 +9,9 @@
 # Una sola máquina: el relayer pone en cola todas sus transacciones porque firma con una sola cuenta, y
 # su base vive en un volumen que solo monta una máquina. Con dos habría dos colas y dos bases.
 #
-# El único secreto es RELAYER_SIGNER_SECRET, la clave de la cuenta del operador de v2 (nunca la del
-# admin). Los pasos, en docs/deployment.md, "La 0.5.0 en Fly.io".
+# Los secretos son dos: RELAYER_SIGNER_SECRET, la clave de la cuenta del operador de v2 (nunca la del
+# admin), y RECEIPT_SIGNING_SECRET, la que firma los recibos del pago diferido y nada más. Los pasos, en
+# docs/deployment.md, "La 0.5.0 en Fly.io".
 
 app = "raiz-relayer-v2"
 primary_region = "iad"
@@ -22,6 +23,8 @@ kill_timeout = 120
   PORT = "8080"
   LOG_LEVEL = "info"
   DEPLOYMENTS_FILE = "config/deployments.v2.testnet.json"
+  # El contrato del pago diferido, contra el Pool de ese archivo.
+  POCKET_DEPLOYMENT_FILE = "config/deployments.pocket.testnet.json"
   # El release_command de Fly corre sin el volumen: la base se migra al arrancar.
   MIGRATE_ON_START = "true"
   # De dónde sale la IP del cliente: lo mismo que en fly.toml, medido en la app de v1.

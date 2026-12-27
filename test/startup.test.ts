@@ -19,7 +19,8 @@ import { MIGRATIONS } from "../src/db/migrations/index.js";
 import { openDatabase } from "../src/db/open.js";
 import { DEFAULT_DATABASE_PATH } from "../src/db/path.js";
 import { EVENT_INDEX_NO_SOURCES_WARNING } from "../src/events/sources.js";
-import { deploymentV2, writeDeployments } from "./helpers/deployments.js";
+import { deploymentV2, newContract, writeDeployments } from "./helpers/deployments.js";
+import { pocketDeployment, writePocketDeployment } from "./helpers/pocket.js";
 import { closing, tmpDir } from "./helpers/tmp.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -264,6 +265,33 @@ describe("arranque con un despliegue de esquema 2", () => {
     // Y no inventó nada: sin saber qué conserva el RPC, no hay fuentes ni cursor.
     const db = closing(openDatabase(file, { readOnly: true }));
     expect(db.prepare("SELECT count(*) AS n FROM event_sources").get()).toEqual({ n: 0 });
+  });
+
+  it("con `pocket` y la llave de los recibos, el servidor los atiende; sin la llave no, y lo avisa", { timeout: 90_000 }, async () => {
+    const NO_KEY = "pago diferido sin RECEIPT_SIGNING_SECRET";
+    const v2 = deploymentV2();
+    const secret = Keypair.random().secret();
+    const start = (port: number, extra: Record<string, string>): Promise<LogLine[]> =>
+      runUntil(
+        v2ServerEnv(v2.operator.secret(), writeDeployments(v2.json), {
+          DATABASE_PATH: join(tmpDir(), "relayer.db"),
+          MIGRATE_ON_START: "true",
+          EVENT_INDEX_ENABLED: "false",
+          PORT: String(port),
+          POCKET_DEPLOYMENT_FILE: writePocketDeployment(pocketDeployment(v2.json, newContract())),
+          ...extra,
+        }),
+        (line) => line.msg.includes(`escuchando en 127.0.0.1:${port}`),
+      );
+    // Sin cuerpo: 400 si la ruta existe, 404 si no.
+    const ask = async (port: number): Promise<number> =>
+      (await fetch(`http://127.0.0.1:${port}/v1/pockets/${"ab".repeat(32)}/receipts`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).status;
+
+    const [signing, silent] = await Promise.all([start(18088, { RECEIPT_SIGNING_SECRET: secret }), start(18089, {})]);
+    expect(await Promise.all([ask(18088), ask(18089)])).toEqual([400, 404]);
+    expect(signing.filter((line) => line.msg.startsWith(NO_KEY))).toEqual([]);
+    expect(silent.filter((line) => line.msg.startsWith(NO_KEY)).map((line) => line.level)).toEqual([40]);
+    expect(JSON.stringify(signing)).not.toContain(secret);
   });
 });
 

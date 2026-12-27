@@ -31,6 +31,14 @@ export const RAIZ_APP: AppIdentity = {
   signingDigest: "be90e9b939095dea6658ddabe746507cfa42023381a58e2c7725a95f7f6f0b65",
 };
 
+const APP_RE = /^([A-Za-z][\w.]*):([0-9a-f]{64})$/i;
+
+/** Otra app, escrita como `<paquete>:<SHA-256 del certificado de su firma>`. `undefined` si no tiene esa forma. */
+export function parseApp(text: string): AppIdentity | undefined {
+  const [, packageName, signingDigest] = APP_RE.exec(text) ?? [];
+  return packageName === undefined || signingDigest === undefined ? undefined : { packageName, signingDigest: signingDigest.toLowerCase() };
+}
+
 /** Con qué se compara la atestación. */
 export interface Expected {
   /** El reto del bolsillo (`attestationChallenge`). */
