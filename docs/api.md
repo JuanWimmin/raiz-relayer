@@ -2,7 +2,7 @@
 
 > **Solo testnet, sin auditoría de seguridad, no apto para dinero real.**
 
-La API HTTP de la versión 0.5.0: rutas, respuestas, errores, idempotencia y cupos. Quien integra la
+La API HTTP de la versión 0.6.0: rutas, respuestas, errores, idempotencia y cupos. Quien integra la
 app Android tiene además [`docs/SESION_B_APP.md`](SESION_B_APP.md), con lo que afecta al
 código Kotlin.
 
@@ -231,7 +231,7 @@ Es lo que sondean el `[[http_service.checks]]` de `fly.toml` y el `HEALTHCHECK` 
       "invites": { "enabled": true, "audience": "testnet:GBLS7PL5…", "rejected": { "malformed": 0, "unknown": 0 } },
       "audit": { "count": 42, "head": "<hex64>" },
       "events": { "enabled": true, "throughLedger": 6155229, "gaps": 0 },
-      "version": "0.5.0", "uptimeSeconds": 123 }
+      "version": "0.6.0", "uptimeSeconds": 123 }
 
 // Con un archivo de despliegue v2 (esquema 2): lo que cambia
 200 { …, "deploymentsSchema": 2, "release": "v0.5.0-alpha.1",

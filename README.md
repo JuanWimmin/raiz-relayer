@@ -11,7 +11,13 @@ Desde la 0.5.0 habla también con los **contratos v2** de Protocolo RAÍZ: el
 [archivo de despliegue](docs/deployment.md#el-archivo-de-despliegue-deployments_file) dice con
 cuáles (esquema 1, v1; esquema 2, v2). Las dos versiones conviven hasta el 22-ene-2027: la app de
 Fly `raiz-relayer`, con la 0.3.1, sigue sirviendo a v1 y a la app 0.4.0, y el relayer de v2 va en
-otra, [`raiz-relayer-v2`](docs/deployment.md#la-050-en-flyio-la-app-raiz-relayer-v2).
+otra, [`raiz-relayer-v2`](docs/deployment.md#el-relayer-de-v2-en-flyio-la-app-raiz-relayer-v2).
+
+Desde la 0.6.0 lleva la parte del servidor del
+[**pago diferido**](https://github.com/JuanWimmin/Protocolo_Raiz/blob/main/docs/protocol/pocket-envelope-v1.md),
+que deja pagarle a un comercio sin señal: [firma los
+recibos](docs/api.md#post-v1pocketsidreceipts--los-recibos-de-un-bolsillo-esquema-2) de un bolsillo y
+[cobra sus sobres](docs/api.md#post-v1envelopes--cobrar-un-sobre-esquema-2).
 
 Es un **servicio público de testnet**, como friendbot: la app no manda credenciales (desde la 0.3.0
 no hay API key) y lo que acota el abuso son **cupos del lado del servidor** (ver
@@ -34,9 +40,8 @@ llave propia (ver [Invitaciones](docs/operations.md#invitaciones)).
 - La IP se seudonimiza, no se anonimiza.
 - El índice de eventos puede tener huecos si el relayer estuvo caído más que la retención del RPC; se reportan.
 - No se afirma reproducibilidad bit a bit de la imagen.
-- Lo de v2 se escribió contra la interfaz de los contratos v2 y sus vectores, y se prueba contra una
-  red de mentira que conoce sus reglas. No se ha probado contra el despliegue de v2 de testnet, que
-  todavía no existe.
+- Los tests de v2 y del pago diferido corren contra una red de mentira que conoce las reglas de los
+  contratos. Qué se ha probado en testnet lo dicen las [notas de cada versión](#notas-de-versión).
 
 Qué quiere decir cada uno, qué más no impide este servicio y qué sí promete, con el test que lo
 respalda: [modelo de amenazas](docs/threat-model.md).
@@ -321,7 +326,7 @@ Tres workflows prueban la imagen y `compose.yaml`, que `npm test` no puede levan
   pasada cuenta los suyos en su propia base, que se borra al terminar.
 - [`release`](.github/workflows/release.yml), **al empujar un tag `v*`**: comprueba que el tag lo
   firma una llave de [`allowed_signers`](allowed_signers) y que es el de la versión de
-  `package.json` (`v0.5.0`, o un ensayo `v0.5.0-rc.1`); corre los tests y el informe de
+  `package.json` (`v0.6.0`, o un ensayo `v0.6.0-rc.1`); corre los tests y el informe de
   afirmaciones de ese commit; publica la imagen en GHCR con procedencia y SBOM y genera su
   atestación; llama a `testnet-e2e` con esa imagen, traída por su digest; y deja un **Release en
   borrador** con el informe, el JUnit, el SBOM, el digest, `compose.yaml`, la evidencia del canje y
@@ -397,6 +402,35 @@ Y en este repo: `git grep -E "S[A-Z0-9]{55}"` → 0 resultados.
 
 ## Notas de versión
 
+- **0.6.0 — el pago diferido: recibos, cobro de sobres y verificador de la atestación.**
+  **El límite:** solo testnet, sin auditoría de seguridad, no apto para dinero real.
+  **Qué es:** con el [pago
+  diferido](https://github.com/JuanWimmin/Protocolo_Raiz/blob/main/docs/protocol/pocket-envelope-v1.md)
+  alguien deja fondos en un bolsillo, un contrato de testnet, y después paga sin señal con un sobre que
+  firma su teléfono. El comercio lo cobra cuando vuelve a tener señal. Esta versión trae la parte del
+  servidor. Ninguna versión publicada de la app lo usa todavía.
+  **Cobrar:** [`POST /v1/envelopes`](docs/api.md#post-v1envelopes--cobrar-un-sobre-esquema-2) comprueba
+  un sobre, lo cobra y paga la comisión. El mismo sobre se puede mandar las veces que haga falta: se paga
+  una sola vez y la respuesta dice cómo quedó.
+  **Recibos:** [`POST
+  /v1/pockets/:id/receipts`](docs/api.md#post-v1pocketsidreceipts--los-recibos-de-un-bolsillo-esquema-2)
+  comprueba, contra las raíces de Google, que las llaves del bolsillo viven en el hardware de un teléfono
+  de verdad, y firma un recibo por cada una. Con él, un comercio sin señal sabe que el bolsillo existe.
+  **Sin ningún relayer:** `raiz-relayer redeem` [cobra un sobre desde una
+  terminal](docs/operations.md#cobrar-un-sobre-desde-una-terminal), con cualquier cuenta que tenga XLM, y
+  `raiz-relayer attest verify` [comprueba la atestación](docs/attestation.md) de unas llaves.
+  **Cómo se enciende:** con el esquema 2, `POCKET_DEPLOYMENT_FILE` enciende el cobro, y los recibos piden
+  además una clave propia, `RECEIPT_SIGNING_SECRET`. `/v1/health` añade `pocket`, que dice qué contrato
+  es y con qué clave se firman los recibos.
+  **Migración:** trae una, la 0004. Una base ya migrada no la abre la 0.5.0, así que hay que sacar un
+  respaldo antes: [De la 0.5.0 a la 0.6.0](docs/deployment.md#de-la-050-a-la-060).
+  **Qué se probó en testnet:** el cobro, por la ruta y por la terminal, con una copia de los contratos y
+  cuentas desechables: carreras entre dos cuentas, el relayer matado a mitad de un cobro, la cuenta sin
+  XLM y un bolsillo vencido. Y el verificador, con [las llaves de tres
+  teléfonos](docs/evidencia/attest_2026-12-26/README.md). Los recibos de un bolsillo abierto desde un
+  teléfono solo los prueban los tests: los pedirá la app.
+  **Qué no cambia:** con el archivo de v1, o sin `POCKET_DEPLOYMENT_FILE`, el relayer hace lo de la 0.5.0.
+  `axios` sube a la 1.22.0 por dos avisos de seguridad.
 - **0.5.0 — compatible con los contratos v2, y con v1 como en la 0.4.0.**
   **El límite:** solo testnet, sin auditoría de seguridad, no apto para dinero real.
   **Dónde corre y qué se probó:** `https://raiz-relayer-v2.fly.dev` sirve los contratos v2 de testnet,

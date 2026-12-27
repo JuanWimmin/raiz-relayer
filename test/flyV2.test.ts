@@ -1,5 +1,5 @@
 /**
- * `fly.v2.toml`, la configuración de `raiz-relayer-v2` (docs/deployment.md, "La 0.5.0 en Fly.io").
+ * `fly.v2.toml`, la configuración de `raiz-relayer-v2` (docs/deployment.md, "El relayer de v2 en Fly.io").
  * Lo que declara tiene que ser lo que el relayer acepta: si no, se descubriría al desplegar.
  */
 import { readFileSync } from "node:fs";
