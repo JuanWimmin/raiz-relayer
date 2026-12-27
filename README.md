@@ -160,8 +160,8 @@ emite ni canjea invitaciones de verdad: para eso hace falta una llave de operado
 
 ```bash
 npm run typecheck   # tsc sobre src/ y test/
-npm test            # vitest: cupos (memoria y SQLite), seudónimo y origen de la IP, logs, cola, idempotencia, diario de tareas (matriz de caídas y SIGKILL real), invitaciones, índice de eventos (RPC falso y SIGKILL real), firma del operador, auditoría, encode ScVal, errores, firmante (Horizon falso), submit (RPC falso), rutas (fastify.inject), base de datos y CLI
-npm run test:ci     # lo mismo con cobertura (umbral del 90 % en src/db, src/journal, src/invites, src/operator, src/audit y src/events) y reporte JUnit en reports/junit.xml; es lo que corre CI
+npm test            # vitest: cupos (memoria y SQLite), seudónimo y origen de la IP, logs, cola, idempotencia, diario de tareas (matriz de caídas y SIGKILL real), invitaciones, índice de eventos (RPC falso y SIGKILL real), firma del operador, auditoría, encode ScVal, errores, firmante (Horizon falso), submit (RPC falso), rutas (fastify.inject), atestación de llaves de Android (cadenas de teléfonos reales), base de datos y CLI
+npm run test:ci     # lo mismo con cobertura (umbral del 90 % en src/db, src/journal, src/invites, src/operator, src/audit, src/attest y src/events) y reporte JUnit en reports/junit.xml; es lo que corre CI
 ```
 
 Los tests que respaldan una afirmación del modelo de amenazas llevan su identificador en el nombre,
@@ -169,6 +169,12 @@ por ejemplo `[TM-DUR-04]`. Los de la base de datos trabajan sobre archivos reale
 temporal, con los mismos ajustes que producción; algunos lanzan un segundo proceso de Node para
 comprobar el comportamiento entre procesos (base en uso, `SIGKILL`) y cinco arrancan el servidor de
 verdad. Ninguno usa la red.
+
+Los de la atestación (`test/attest/`) verifican cadenas de certificados que dieron teléfonos reales,
+copiadas del [verificador de Google](https://github.com/android/keyattestation), y comprueban que en
+ellas se lee lo mismo que lee él. Los casos que ningún teléfono da (una firma mala, un certificado
+revocado, una cadena alargada) se fabrican al momento con una raíz de prueba. La fecha y la lista de
+revocación las pone cada test.
 
 Los del diario de tareas (`test/journal/`) usan una red de mentira que se comporta como la de
 verdad en lo que importa: aplica cada sobre como mucho una vez, exige la secuencia siguiente y

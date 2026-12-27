@@ -14,5 +14,8 @@ docs/vectors/*.json text eol=lf
 # Copia byte a byte del archivo de vectores de los contratos: el relayer comprueba su SHA-256,
 # que es el de los bytes. Git no le cambia el fin de línea ni al guardarlo ni al sacarlo.
 config/vectors/errors.json -text
+# Lo mismo con las raíces de Google (src/attest/roots.ts) y con las cadenas de prueba copiadas de su repositorio.
+config/attestation-roots/*.json -text
+test/fixtures/attest/google/** -text
 # Lo lee ssh-keygen al verificar la firma de un tag.
 allowed_signers text eol=lf
