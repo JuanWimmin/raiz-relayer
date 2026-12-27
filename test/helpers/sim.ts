@@ -15,7 +15,7 @@ export const simOk = (): SimResponse =>
     id: "1",
     latestLedger: 100,
     events: [],
-    transactionData: new SorobanDataBuilder(),
+    transactionData: new SorobanDataBuilder().setResourceFee(100),
     minResourceFee: "100",
     result: { auth: [], retval: xdr.ScVal.scvVoid() },
   }) as sdkRpc.Api.SimulateTransactionSuccessResponse;

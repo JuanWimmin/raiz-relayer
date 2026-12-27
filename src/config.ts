@@ -110,6 +110,9 @@ const boolFromEnv = z
   .optional()
   .transform((v) => (v === undefined ? undefined : /^(1|true|yes|on)$/i.test(v)));
 
+/** El SDK de Stellar no admite http. */
+const httpsUrl = z.url({ protocol: /^https$/, error: "debe ser una dirección https" });
+
 const intFromEnv = (def: number, min = 0) =>
   z.coerce.number().int().min(min).default(def);
 
@@ -130,8 +133,8 @@ const envSchema = z.object({
   // menos una, y que no se contradigan, lo comprueba `signerSecretProblem`.
   RELAYER_SIGNER_SECRET: secretFromEnv("RELAYER_SIGNER_SECRET"),
   RELAYER_ADMIN_SECRET: secretFromEnv("RELAYER_ADMIN_SECRET"),
-  RPC_URL: z.url().default("https://soroban-testnet.stellar.org"),
-  HORIZON_URL: z.url().default("https://horizon-testnet.stellar.org"),
+  RPC_URL: httpsUrl.default("https://soroban-testnet.stellar.org"),
+  HORIZON_URL: httpsUrl.default("https://horizon-testnet.stellar.org"),
   PORT: intFromEnv(8080, 1),
   HOST: z.string().default("0.0.0.0"),
   FAUCET_AMOUNT_STROOPS: z

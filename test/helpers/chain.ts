@@ -196,7 +196,7 @@ type SendRes = sdkRpc.Api.SendTransactionResponse;
 type GetRes = sdkRpc.Api.GetTransactionResponse;
 const GetTxStatus = sdkRpc.Api.GetTransactionStatus;
 
-const txResult = (r: xdr.TransactionResultResult): xdr.TransactionResult =>
+export const txResult = (r: xdr.TransactionResultResult): xdr.TransactionResult =>
   new xdr.TransactionResult({ feeCharged: 100n, result: r, ext: xdr.TransactionResultExt.v0() });
 
 export const hashOf = (tx: Transaction): string => Buffer.from(tx.hash()).toString("hex");

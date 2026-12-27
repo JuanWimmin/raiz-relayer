@@ -10,6 +10,7 @@
  * de la propia llave: del mismo hardware seguro que su atestación, creada en él y
  * solo para firmar.
  */
+import { visible } from "../text.js";
 import type { Reason, RejectionCode } from "./errors.js";
 import type { KeyDescription } from "./keyDescription.js";
 
@@ -78,7 +79,7 @@ export function levelOf(key: KeyDescription, expected: Expected): { level: Level
   // Qué app creó la llave lo escribe Android, y por eso está siempre en `softwareEnforced`.
   const { app } = software;
   if (!only(app?.packages, expected.app.packageName) || !only(app?.signingDigests, expected.app.signingDigest)) {
-    const found = app === undefined ? "no consta qué app la creó" : `la creó ${app.packages.join(", ")}, con la firma ${app.signingDigests.join(", ")}`;
+    const found = app === undefined ? "no consta qué app la creó" : `la creó ${visible(app.packages.join(", "))}, con la firma ${app.signingDigests.join(", ")}`;
     refuse("wrong_app", `La llave no es de ${expected.app.packageName} con la firma ${expected.app.signingDigest}: ${found}.`);
   }
 

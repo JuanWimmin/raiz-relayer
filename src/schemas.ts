@@ -13,6 +13,7 @@ import { EVENT_KINDS } from "./events/sources.js";
 import { EVENT_LIST_MAX } from "./events/store.js";
 import { INVITE_BATCH_MAX, INVITE_LIST_MAX } from "./invites/store.js";
 import { OPERATOR_KEY_ID_RE } from "./operator/keys.js";
+import { visible } from "./text.js";
 import { MERCHANT_CATEGORIES } from "./types.js";
 
 /* Mensajes por defecto de zod en español (los custom ya lo están). Es un
@@ -308,6 +309,7 @@ function parseInput<T>(schema: z.ZodType<T>, input: unknown, what: string, root:
     const path = issue.path.length > 0 ? issue.path.map(String).join(".") : root;
     return `${path}: ${issue.message}`;
   });
-  const joined = issues.join("; ");
+  // Cita el nombre de las llaves que no conoce, y ese texto es de quien manda el body.
+  const joined = visible(issues.join("; "));
   throw new RelayerError("VALIDATION_ERROR", `${what}: ${joined}`, { issues: joined });
 }

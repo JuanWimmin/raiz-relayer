@@ -13,9 +13,11 @@
  */
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { Keypair } from "@stellar/stellar-sdk";
 import { describe, expect, it } from "vitest";
 import { BOOT_BACKUP_FILE } from "../../scripts/deploy/boot.js";
 import { ASSETS, CHECKSUMS } from "../../scripts/release-assets.mjs";
+import { loadConfig } from "../../src/config.js";
 import { bash } from "../helpers/bash.js";
 import { tmpDir } from "../helpers/tmp.js";
 
@@ -301,6 +303,13 @@ describe("la red del despliegue de referencia", () => {
     expect(config).toContain('"https://horizon-testnet.stellar.org"');
     expect(read("src/stellar/client.ts")).not.toContain("allowHttp");
     expect(code(read("compose.yaml")).some((line) => /RPC_URL|HORIZON_URL/.test(line))).toBe(false);
+  });
+
+  it("con un RPC o un Horizon por http, la configuración no vale y dice cuál es", () => {
+    for (const name of ["RPC_URL", "HORIZON_URL"]) {
+      const env = { NETWORK: "testnet", RELAYER_SIGNER_SECRET: Keypair.random().secret(), [name]: "http://localhost:8000" };
+      expect(() => loadConfig(env), name).toThrow(`${name}: debe ser una dirección https`);
+    }
   });
 });
 
