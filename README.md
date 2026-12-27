@@ -422,6 +422,8 @@ Y en este repo: `git grep -E "S[A-Z0-9]{55}"` → 0 resultados.
   **Cómo se enciende:** con el esquema 2, `POCKET_DEPLOYMENT_FILE` enciende el cobro, y los recibos piden
   además una clave propia, `RECEIPT_SIGNING_SECRET`. `/v1/health` añade `pocket`, que dice qué contrato
   es y con qué clave se firman los recibos.
+  **USDC de prueba:** `raiz-relayer-v2` da 30 por pedido, y no 20, porque un sobre de 26 bloquea 26,52.
+  El valor por defecto de `FAUCET_AMOUNT_STROOPS` sigue siendo de 20 USDC.
   **Migración:** trae una, la 0004. Una base ya migrada no la abre la 0.5.0, así que hay que sacar un
   respaldo antes: [De la 0.5.0 a la 0.6.0](docs/deployment.md#de-la-050-a-la-060).
   **Qué se probó en testnet:** el cobro, por la ruta y por la terminal, con una copia de los contratos y

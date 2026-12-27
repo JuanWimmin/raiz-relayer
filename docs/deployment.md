@@ -867,6 +867,7 @@ máquina, para el relayer de v2. La app `raiz-relayer` no se toca.
      CONSENT_HASHES = "<hash del manifiesto de consentimiento>"
      # El fly.toml de v1 la enciende para la app 0.4.0; en v2 va apagada, como pide el plan.
      VAULT_ENDPOINTS_ENABLED = "false"
+     FAUCET_AMOUNT_STROOPS = "300000000"   # 30 USDC de prueba: con 20 no se abre un sobre de 26
 
    [mounts]
      source = "raiz_relayer_data"

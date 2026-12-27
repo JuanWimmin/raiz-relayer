@@ -42,6 +42,7 @@ describe("fly.v2.toml", () => {
     expect(config.deploymentsSchema).toBe(2);
     expect(config.pocket).toMatchObject({ contract: "CB3DKXZDCHI4PPX2FOPRXAEOJ3CJMDJ6EPXOURMI7H7ZAYRKWWHCKKZ3", app: RAIZ_APP });
     expect(config.vaultEndpointsEnabled).toBe(false);
+    expect(config.faucetAmountStroops).toBeGreaterThanOrEqual(265_200_000n); // con un pedido se abre un sobre de 26 USDC
     expect(config.clientIp).toEqual({ source: "header", header: "fly-client-ip", trustedProxies: ["172.16.0.0/12"] });
   });
 
