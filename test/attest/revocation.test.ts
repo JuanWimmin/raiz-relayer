@@ -28,11 +28,12 @@ describe("la lista", () => {
   });
 
   it("un número de serie que no se puede buscar no se da por bueno", () => {
-    expect(["-01", "", "0x1"].map((serial) => parse({ entries: {} }).has(serial))).toEqual([true, true, true]);
+    expect(["-01", "", "0x1"].map((serial) => parse({ entries: { a1: REVOKED } }).has(serial))).toEqual([true, true, true]);
   });
 
   it.each([
-    ["sin entradas", {}],
+    ["sin `entries`", {}],
+    ["vacía", { entries: {} }],
     ["con las entradas en una lista", { entries: [] }],
     ["con una entrada que no es hexadecimal", { entries: { a1: REVOKED, "serie 7": REVOKED } }],
     ["con una entrada sin estado", { entries: { a1: {} } }],
@@ -57,9 +58,9 @@ describe("la descarga", () => {
   });
 
   it("se pide de nuevo en cada verificación", async () => {
-    const { fetch, calls } = answer(JSON.stringify({ entries: {} }));
-    await fetchRevocationList({ fetch }).catch(() => undefined);
-    await fetchRevocationList({ fetch }).catch(() => undefined);
+    const { fetch, calls } = answer(JSON.stringify({ entries: { a1: REVOKED } }));
+    await fetchRevocationList({ fetch });
+    await fetchRevocationList({ fetch });
     expect(calls).toHaveLength(2);
   });
 

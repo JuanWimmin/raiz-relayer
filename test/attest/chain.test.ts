@@ -183,6 +183,12 @@ describe("la forma de la cadena", () => {
     rejects("unexpected_chain", "remote", (links) => (at(links, -2).subject = [["O", "Otra"], ["CN", "Droid CA2"]]));
   });
 
+  it("se mira antes que las firmas: comprobar las de unos certificados de más puede costar un segundo", () => {
+    for (const kind of KINDS) {
+      rejects("unexpected_chain", kind, (links) => links.unshift({ ...at(linksOf(kind, ATTESTATION), 0), signer: newKey().privateKey }));
+    }
+  });
+
   it("los nombres de una forma no valen con el número de certificados de la otra", () => {
     rejects("unexpected_chain", "factory", (links) => (at(links, -2).subject = [["O", "Google LLC"], ["CN", "Droid CA2"]]));
     rejects("unexpected_chain", "remote", (links) => (at(links, -2).subject = [["serialNumber", "87f4514475ba0a2b"]]));

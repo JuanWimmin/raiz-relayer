@@ -104,19 +104,21 @@ export function verifyChain(chain: readonly Uint8Array[], { roots, revoked, now 
   if (chain.length === 0 || chain.length > MAX_CERTIFICATES) reject("unexpected_chain", `La cadena trae ${chain.length} certificados.`);
   const certificates = chain.map(parse);
 
-  // De la raíz a la llave: nada de lo que dice un certificado vale hasta saber quién lo firmó.
   const top = certificates.at(-1) as X509Certificate;
   const topKey = keySha256(top.publicKey);
   const root = roots.find(({ keySha256: known }) => known === topKey);
   if (root === undefined || !top.verify(root.publicKey)) return reject("untrusted_root", "La cadena no acaba en una raíz de Google.");
+
+  // Antes que las firmas: de la llave se puede colgar cualquier certificado, y los hay muy caros de comprobar.
+  const provisioning = provisioningOf(certificates);
+
+  // De la raíz a la llave: nada de lo que dice un certificado vale hasta saber quién lo firmó.
   for (let index = certificates.length - 2; index >= 0; index--) {
     const [certificate, issuer] = [certificates[index], certificates[index + 1]] as [X509Certificate, X509Certificate];
     if (certificate.issuer !== issuer.subject || !certificate.verify(issuer.publicKey)) {
       reject("broken_chain", `${nth(index)} no está firmado por el siguiente.`);
     }
   }
-
-  const provisioning = provisioningOf(certificates);
 
   let expired = false;
   for (const [index, certificate] of certificates.entries()) {

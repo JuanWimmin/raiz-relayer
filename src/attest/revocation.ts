@@ -60,6 +60,8 @@ export function parseRevocationList(bytes: Uint8Array): RevocationList {
     if (serial === undefined || !isObject(entry) || typeof entry.status !== "string") throw unavailable(`la entrada "${key}" no se entiende`);
     serials.add(serial);
   }
+  // La de verdad trae más de mil: una vacía es un fallo, y daría por buena cualquier llave.
+  if (serials.size === 0) throw unavailable("está vacía");
   return {
     sha256: createHash("sha256").update(bytes).digest("hex"),
     size: serials.size,

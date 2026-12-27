@@ -189,6 +189,8 @@ export function rootOf(links: readonly Link[], expiredFactoryKeys = false): Atte
   return { id: "test-root", publicKey, keySha256: keySha256(publicKey), expiredFactoryKeys };
 }
 
-/** Una lista de revocación con esos números de serie. */
+/** Una lista de revocación con esos números de serie, y siempre con otro que no es de nadie: vacía no valdría. */
 export const revokedList = (...serials: string[]): RevocationList =>
-  parseRevocationList(Buffer.from(JSON.stringify({ entries: Object.fromEntries(serials.map((serial) => [serial, { status: "REVOKED", reason: "KEY_COMPROMISE" }])) })));
+  parseRevocationList(
+    Buffer.from(JSON.stringify({ entries: Object.fromEntries(["ffff", ...serials].map((serial) => [serial, { status: "REVOKED", reason: "KEY_COMPROMISE" }])) })),
+  );
