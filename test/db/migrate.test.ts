@@ -80,6 +80,7 @@ describe("migraciones", () => {
       "operator_keys",
       "operator_nonces",
       "pocket_receipts",
+      "pocket_settlements",
       "quota_windows",
       "schema_migrations",
     ]);
@@ -243,7 +244,7 @@ describe("las migraciones no cambian sin que se note", () => {
     expect(migrationChecksum(migration0003)).toBe("390de8cea5c239fd30216fb34ee73b3ca423bdae25bb404cda6719df6f1c372c");
     expect(migration0004.version).toBe(4);
     expect(migration0004.name).toBe("pockets");
-    expect(migrationChecksum(migration0004)).toBe("96b10abe87c6a94a8186e78d2b1f886c9568167a5fc9faa7d5383bd0dca5de65");
+    expect(migrationChecksum(migration0004)).toBe("e24a9979f509e293b08e93295bee5dca95f9d9b1e85aac8e8430c7a3948a76fb");
     // Una migración nueva se fija aquí en el mismo PR que la añade.
     expect(MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4]);
   });

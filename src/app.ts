@@ -64,8 +64,9 @@
  * (invitación, dirección), y la pone la ruta (`RelayOptions.idempotencyKey`).
  * Tampoco en el alta de un territorio, que va firmada y cuya llave es el alta
  * misma (src/routes/territories.ts), ni en la revocación de una credencial, cuya
- * llave es la credencial que se revoca (src/routes/credentials.ts). Y la baja de
- * un comercio no tiene llave (`null`): cada petición es su propia tarea
+ * llave es la credencial que se revoca (src/routes/credentials.ts), ni en el
+ * cobro de un sobre, cuya llave es su digest (src/routes/envelopes.ts). Y la baja
+ * de un comercio no tiene llave (`null`): cada petición es su propia tarea
  * (src/routes/merchants.ts).
  */
 import Fastify, {
@@ -89,6 +90,7 @@ import { ClientPseudonyms } from "./pseudonym.js";
 import { OperatorAuth, operatorAudience } from "./operator/auth.js";
 import { makeLimits, RateLimiter, type LimitHandle, type Limits } from "./rateLimit.js";
 import { registerCredentialRoutes } from "./routes/credentials.js";
+import { registerEnvelopeRoute } from "./routes/envelopes.js";
 import { registerEventRoutes } from "./routes/events.js";
 import { registerFaucetRoute } from "./routes/faucet.js";
 import { registerHealthRoute } from "./routes/health.js";
@@ -410,10 +412,13 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   if (config.deploymentsSchema === 2) await app.register(async (scope) => registerMerchantOperatorRoutes(scope, ctx));
   /* Governance de v1 no puede retirar una credencial: lo mismo con la revocación. */
   if (config.deploymentsSchema === 2) await app.register(async (scope) => registerCredentialRoutes(scope, ctx));
-  /* Los recibos del pago diferido: hacen falta el contrato `pocket` y una llave que los firme. */
-  if (config.pocket !== undefined && deps.receiptKeypair !== undefined) {
+  /* El pago diferido: con el contrato `pocket` se cobran sobres, y con una llave que los firme, además, se dan recibos. */
+  if (config.pocket !== undefined) {
     const { contract, app: allowed } = config.pocket;
-    registerReceiptRoute(app, ctx, { contract, app: allowed, signer: deps.receiptKeypair, attestation: deps.attestation });
+    registerEnvelopeRoute(app, ctx, contract);
+    if (deps.receiptKeypair !== undefined) {
+      registerReceiptRoute(app, ctx, { contract, app: allowed, signer: deps.receiptKeypair, attestation: deps.attestation });
+    }
   }
 
   return app;
@@ -428,7 +433,7 @@ export function sendRelayerError(reply: FastifyReply, err: RelayerError): Fastif
   return reply.status(err.http).send(err.toBody());
 }
 
-export function rateLimited(handle: LimitHandle, retryAfterMs: number): RelayerError {
+export function rateLimited(handle: Pick<LimitHandle, "name">, retryAfterMs: number): RelayerError {
   const retryAfterSeconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
   return new RelayerError(
     "RATE_LIMITED",
@@ -480,6 +485,9 @@ function neverSent(): RelayerError {
 
 async function relay<T>(deps: RelayDeps, req: FastifyRequest, opts: RelayOptions<T>): Promise<T> {
   const { state, service } = deps;
+  /* Las líneas que nombran la tarea de una transacción que puede aplicarse van sin
+   * el id de la petición, que lleva al seudónimo de quien la hizo. */
+  const { log } = req.server;
   const journal = state.journal;
   const key = opts.idempotencyKey === null ? undefined : (opts.idempotencyKey ?? idempotencyKeyOf(req));
   const requestHash = hashBody(opts.idempotencyKey === undefined ? req.body : opts.payload);
@@ -537,7 +545,7 @@ async function relay<T>(deps: RelayDeps, req: FastifyRequest, opts: RelayOptions
        * y lo que se responde es eso, diga lo que diga el error original. */
       if (jobId === undefined || journal.fail(jobId, e)) throw e;
       const pending = journal.pendingAttempt();
-      req.log.warn(
+      log.warn(
         { jobId, txHash: pending?.txHash, code: isRelayerError(e) ? e.code : "INTERNAL" },
         "la tarea sigue en vuelo: su sobre todavía puede aplicarse",
       );
@@ -556,7 +564,7 @@ async function relay<T>(deps: RelayDeps, req: FastifyRequest, opts: RelayOptions
       try {
         await service.settlePending?.();
       } catch (e) {
-        req.log.warn({ jobId: job.id, err: e }, "no se pudo resolver ahora el sobre pendiente");
+        log.warn({ jobId: job.id, err: e }, "no se pudo resolver ahora el sobre pendiente");
       }
       job = journal.get(job.id) ?? job;
     }

@@ -47,10 +47,12 @@ describe("la configuración del pago diferido", () => {
   });
 
   it("con él, el contrato entra en la tabla de direcciones y la app es la de RAÍZ; sin llave no se firma ningún recibo", () => {
-    const { pocket, env } = setup();
+    const { v2, pocket, env } = setup();
     const { config, receiptKeypair } = loadConfig(env());
     expect(config.pocket).toEqual({ contract: pocket.id, app: RAIZ_APP, receiptKey: undefined });
     expect(config.rolesByAddress[pocket.id]).toBe("pocket");
+    // Y en la lista de los que el relayer puede llamar, junto a los del despliegue.
+    expect(config.contracts).toMatchObject({ pocket: pocket.id, pool: v2.json.contracts.pool.id, usdc_sac: v2.json.asset.contract });
     expect(receiptKeypair).toBeUndefined();
   });
 

@@ -84,7 +84,12 @@ async function relayer(
       RECEIPT_SIGNING_SECRET: VECTORS_OPERATOR.secret(),
       ...env,
     },
-    service: fakeService({ pocketStatus: async () => (chain.pocket === undefined ? undefined : { pocket: chain.pocket, ledger: chain.ledger }) }),
+    service: fakeService({
+      pocketStatus: async () => {
+        if (chain.pocket === undefined) throw new RelayerError("POCKET_NOT_FOUND", "No hay ningún bolsillo con ese identificador.");
+        return { pocket: chain.pocket, ledger: chain.ledger };
+      },
+    }),
     logger: logs.logger,
     state,
     receiptKeypair: VECTORS_OPERATOR,
@@ -111,10 +116,11 @@ describe("POST /v1/pockets/:id/receipts", () => {
   it("firma un recibo por llave, con lo que dice la cadena y el nivel que da la atestación", async () => {
     const bundle = bundleOf("two_levels");
     const pocket = pocketOf(bundle);
-    const { ask, google, logs } = await relayer(pocket);
+    const { ask, google, logs, state } = await relayer(pocket);
     const response = await ask(bundle);
 
     expect(response.statusCode).toBe(200);
+    expect(state.quotas.size(), "pedir recibos no gasta ningún cupo diario").toBe(0);
     const body = response.json<{ receipts: { signature: string }[] }>();
     expect(body).toEqual({
       ok: true,

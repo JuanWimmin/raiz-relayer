@@ -52,6 +52,7 @@ import { type Db, openDatabase } from "../db/open.js";
 import { resolveDatabasePath } from "../db/path.js";
 import { restoreBackup } from "../db/restore.js";
 import { type Job, type JobState, Journal, type StoredError } from "../journal/store.js";
+import { REDEEM_JOB_KIND } from "../pockets/settlements.js";
 import { sqliteState } from "../state.js";
 import { VERSION } from "../version.js";
 import { type AttestFlags, runAttest } from "./attest.js";
@@ -293,6 +294,14 @@ function cmdJobsSettle(dbPath: string, id: number, outcome: { applied: true; led
   try {
     const state = sqliteState(db, { now: io.now });
     const journal = state.journal;
+    // `--applied` haría que la pasarela diera el sobre por pagado sin volver a mirar la cadena.
+    if (outcome.applied && journal.get(id)?.kind === REDEEM_JOB_KIND) {
+      io.err(
+        `Error: la tarea #${id} es el cobro de un sobre. Ciérrala con --not-applied, también si se aplicó o si no lo pudiste comprobar: ` +
+          "si el sobre está pagado lo dirá la cadena, y el contrato no lo paga dos veces.",
+      );
+      return 1;
+    }
     const found = state.atomic((): Job | undefined | "settled" => {
       const job = journal.get(id);
       const attempt = journal.attempts(id).at(-1);

@@ -1,5 +1,5 @@
 /**
- * Migración 0004: los recibos del pago diferido.
+ * Migración 0004: los recibos y los cobros del pago diferido.
  *
  * Como en las anteriores, el texto de `sql` es parte del contrato: su SHA-256
  * queda guardado en cada base migrada. Desde el primer tag que la incluya no se
@@ -25,5 +25,16 @@ CREATE TABLE pocket_receipts (
   issued_at       INTEGER NOT NULL,
   PRIMARY KEY (contract_id, pocket_id, signer, key_index)
 ) STRICT, WITHOUT ROWID;
+
+-- Sobres que cobro este relayer, por su digest, y con que transaccion.
+CREATE TABLE pocket_settlements (
+  digest     TEXT    NOT NULL PRIMARY KEY CHECK (length(digest) = 64),
+  tx_hash    TEXT    NOT NULL CHECK (length(tx_hash) = 64),
+  ledger     INTEGER NOT NULL CHECK (ledger >= 1),
+  settled_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+-- Los cobros de una llave en el diario: se miran antes de mandar otro.
+CREATE INDEX jobs_pocket_redeem ON jobs (payload) WHERE kind = 'pocket_redeem';
 `,
 };

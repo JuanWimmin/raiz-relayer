@@ -19,10 +19,12 @@ import { MERCHANT_CATEGORIES } from "./types.js";
  * ajuste global del proceso; config.ts también se beneficia. */
 z.config(z.locales.es());
 
+const isAccountOrContract = (s: string): boolean => StrKey.isValidEd25519PublicKey(s) || StrKey.isValidContract(s);
+
 /** G… (cuenta) o C… (contrato): lo que devuelve `currentAccountId()` en la app. */
-export const strkey = z
-  .string()
-  .refine((s) => StrKey.isValidEd25519PublicKey(s) || StrKey.isValidContract(s), "address debe ser G… o C…");
+export const strkey = z.string().refine(isAccountOrContract, "address debe ser G… o C…");
+/** Lo mismo en un campo que no se llama `address`. */
+const accountOrContract = z.string().refine(isAccountOrContract, "debe ser una cuenta G… o un contrato C…");
 
 /** BytesN<32> en hex (barrio_id). */
 export const hex64 = z.string().regex(/^[0-9a-fA-F]{64}$/, "debe ser hex de 64 caracteres");
@@ -44,7 +46,8 @@ export const lngE6 = z.number().int().min(-180_000_000).max(180_000_000);
 const i128Positive = z
   .string()
   .regex(/^[1-9]\d{0,38}$/, "debe ser un entero positivo en stroops, como string decimal sin ceros a la izquierda")
-  .transform((s) => BigInt(s));
+  .transform((s) => BigInt(s))
+  .refine((v) => v < 1n << 127n, "no cabe en un i128");
 
 export const amountStroops = i128Positive;
 export const shares = i128Positive;
@@ -219,7 +222,7 @@ export type DeregisterMerchantBody = z.infer<typeof deregisterMerchantBody>;
 
 /** `POST /v1/operator/credentials/revoke`: la dirección que tiene la credencial, una cuenta G… o un contrato C…. Estricto. */
 export const revokeCredentialBody = z.strictObject({
-  resident: z.string().refine((s) => StrKey.isValidEd25519PublicKey(s) || StrKey.isValidContract(s), "debe ser una cuenta G… o un contrato C…"),
+  resident: accountOrContract,
 });
 export type RevokeCredentialBody = z.infer<typeof revokeCredentialBody>;
 
@@ -230,6 +233,19 @@ export const pocketParams = z.object({ id: hex64.transform((s) => s.toLowerCase(
 
 /** El paquete de atestación de las llaves del bolsillo (src/attest/bundle.ts), en base64. */
 export const receiptsBody = z.strictObject({ bundle: z.base64().min(1) });
+
+/** `POST /v1/envelopes`: los campos de un sobre firmado. Estricto: aquí no cabe una transacción armada por el cliente. */
+export const envelopeBody = z.strictObject({
+  /** El contrato `pocket` del que es el sobre: lo que se firma lo nombra. */
+  contract: z.string().refine((s) => StrKey.isValidContract(s), "debe ser un contrato C…"),
+  pocketId: hex64.transform((s) => s.toLowerCase()),
+  keyIndex: z.number().int().min(0).max(0xffff_ffff),
+  merchant: accountOrContract,
+  amount: i128Positive,
+  contribute: z.boolean(),
+  /** r ‖ s. */
+  signature: z.string().regex(/^[0-9a-fA-F]{128}$/, "debe ser hex de 128 caracteres"),
+});
 
 export const listInvitesQuery = z.strictObject({
   batchId: batchId.optional(),

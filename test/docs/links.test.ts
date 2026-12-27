@@ -233,6 +233,7 @@ describe("lo que la documentación cita existe", () => {
       "GET /v1/live",
       "GET /v1/metrics/contribution",
       "GET /v1/operator/invites",
+      "POST /v1/envelopes",
       "POST /v1/faucet",
       "POST /v1/invites/redeem",
       "POST /v1/mint-resident",

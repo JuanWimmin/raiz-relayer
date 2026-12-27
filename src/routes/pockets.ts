@@ -91,9 +91,7 @@ export function registerReceiptRoute(app: FastifyInstance, ctx: RouteContext, op
     const { id: pocketId } = parseParams(pocketParams, req.params);
     const bundle = Buffer.from(parseBody(receiptsBody, req.body).bundle, "base64");
 
-    const reading = await ctx.service.pocketStatus(pocketId);
-    if (reading === undefined) throw new RelayerError("POCKET_NOT_FOUND", "No hay ningún bolsillo con ese identificador.", { pocketId });
-    const { pocket, ledger } = reading;
+    const { pocket, ledger } = await ctx.service.pocketStatus(pocketId);
     if (createHash("sha256").update(bundle).digest("hex") !== pocket.attestationHash) {
       throw refused([{ code: "wrong_bundle", message: "El paquete de atestación no es el que se anotó al abrir el bolsillo." }]);
     }

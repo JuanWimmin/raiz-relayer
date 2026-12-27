@@ -20,6 +20,9 @@ Qué mirar a diario, sin entrar en la máquina (`GET /v1/health`):
 | `events.gaps` | no crece | [Huecos](#huecos) |
 | `audit.count` y `audit.head` | — | Guárdalos fuera de vez en cuando: son el [punto de control](#auditoría) |
 
+Lo que `/v1/health` no dice es cuánto XLM le queda a la cuenta firmante para las comisiones. Míralo en
+un explorador, con la dirección de `signerAccount`: sin XLM falla todo lo que firma.
+
 Los comandos de `raiz-relayer` (`migrate`, `backup`, `restore`, `jobs`, `audit`, `invites`) están
 descritos en [Comandos](deployment.md#comandos).
 
@@ -997,6 +1000,27 @@ La lista dice qué direcciones son residentes. Está en la cadena, pero junta y 
 el censo de un territorio; por eso [`GET /v1/events` no sirve las credenciales](api.md#las-credenciales-no-se-sirven).
 Guárdala solo mientras haga falta y no la publiques.
 
+## El cobro de sobres del pago diferido (v2)
+
+Con [`POCKET_DEPLOYMENT_FILE`](deployment.md#el-contrato-del-pago-diferido-pocket_deployment_file) el
+relayer cobra los sobres que le mandan ([la ruta](api.md#post-v1envelopes--cobrar-un-sobre-esquema-2)).
+Lo hace con la cuenta firmante, que paga cada comisión en XLM. No hay nada más que encender.
+
+- **Si se acaba el XLM**, los cobros fallan con `TX_FAILED` y `txInsufficientBalance`. Los sobres
+  siguen valiendo: se cobran al reponerlo, o con otra cuenta, mientras no venzan.
+- **Qué se cobró.** Cada cobro es una tarea `pocket_redeem` del
+  [diario](#diario-de-tareas), que `raiz-relayer jobs list` enseña durante 24 h. El digest de cada sobre
+  y su transacción se quedan en la tabla `pocket_settlements`. Quien tenga un sobre y no sepa cómo quedó
+  puede volver a mandarlo: si está pagado se lo dice, y si no, lo cobra.
+- **Una tarea `pocket_redeem` con `TX_FAILED` y un `ledger`** costó una comisión. Casi siempre es una
+  carrera: otra cuenta cobró esa llave antes. También puede ser que el comercio dejara de poder recibir
+  con la transacción de camino, y entonces la llave sigue sin usar. A la tercera de una misma llave el
+  relayer deja de mandarlas durante 24 h. No hay que hacer nada.
+- **Una en revisión** se cierra con `--not-applied`, se sepa o no qué pasó. No hay riesgo de pagar dos
+  veces, porque el contrato no deja, y si el sobre ya estaba pagado lo dirá la cadena. La orden no
+  admite `--applied`: la pasarela lo daría por pagado sin mirar. Mientras siga abierta, este relayer
+  no cobra ese sobre.
+
 ## Los recibos del pago diferido (v2)
 
 El relayer comprueba la atestación de las llaves de un bolsillo y firma un recibo por llave
@@ -1029,8 +1053,9 @@ por bueno. No puede mover fondos ni cobrar nada.
    aceptando recibos de la clave comprometida.
 3. Pon la clave nueva. Los bolsillos que ya tenían recibos reciben otros, firmados con ella.
 
-La base guarda los que firmó el relayer (`pocket_receipts`): uno que no está ahí no es suyo. Cambiar
-la clave sin que nadie tenga que actualizar la app no está resuelto.
+La base guarda los que firmó el relayer (`pocket_receipts`): uno que no está ahí no es suyo, salvo que
+se haya [restaurado un respaldo](deployment.md#respaldo-y-restauración) anterior a él. Cambiar la clave
+sin que nadie tenga que actualizar la app no está resuelto.
 
 ## Runbook: rotación de la clave del admin
 
@@ -1311,4 +1336,6 @@ la [auditoría](#auditoría) como `job.settled`. Si era la revocación de una cr
 [listado de las aplicadas](#revocar-una-credencial-v2).
 
 **Si no puedes comprobarlo, no la cierres.** Mientras siga en revisión la operación no se repite;
-cerrarla como «no aplicada» sin saberlo es lo único que puede acabar en una doble ejecución.
+cerrarla como «no aplicada» sin saberlo es lo único que puede acabar en una doble ejecución. La
+excepción es el [cobro de un sobre](#el-cobro-de-sobres-del-pago-diferido-v2) (`pocket_redeem`), que el
+contrato no paga dos veces: se cierra siempre con `--not-applied`.

@@ -7,9 +7,9 @@
  *
  * El diario de tareas, las invitaciones, las llaves del operador, la auditoría
  * (con las revocaciones de credenciales que se leen de ella), el índice de
- * eventos y los recibos del pago diferido no tienen una versión propia en
- * memoria: en `memoryState` corren sobre una base SQLite en memoria, con el mismo
- * esquema. Así sus reglas están escritas una sola vez.
+ * eventos y los recibos y los cobros del pago diferido no tienen una versión
+ * propia en memoria: en `memoryState` corren sobre una base SQLite en memoria, con
+ * el mismo esquema. Así sus reglas están escritas una sola vez.
  */
 import { AuditLog } from "./audit/log.js";
 import { CredentialRevocations } from "./credentials/revocations.js";
@@ -20,6 +20,7 @@ import { EventStore } from "./events/store.js";
 import { InviteStore } from "./invites/store.js";
 import { Journal } from "./journal/store.js";
 import { OperatorKeys } from "./operator/keys.js";
+import { SettlementStore } from "./pockets/settlements.js";
 import { ReceiptStore } from "./pockets/store.js";
 import { MemorySaltStore, type SaltStore, SqliteSaltStore } from "./pseudonym.js";
 import { MemoryQuotaStore, type QuotaStore, SqliteQuotaStore } from "./quotaStore.js";
@@ -45,6 +46,8 @@ export interface RelayerState {
   revocations: CredentialRevocations;
   /** Recibos del pago diferido que firmó este relayer. */
   receipts: ReceiptStore;
+  /** Sobres del pago diferido que cobró este relayer. Está suscrito al diario: el resultado se anota con el de su tarea. */
+  settlements: SettlementStore;
   /**
    * Corre `fn` como una sola unidad sobre todo el estado: si lanza, no queda
    * nada de lo que escribió (ni cupos consumidos ni tareas registradas). `fn`
@@ -62,7 +65,7 @@ export interface StateOptions {
 function onDatabase(
   db: Db,
   opts: StateOptions,
-): Pick<RelayerState, "journal" | "audit" | "operatorKeys" | "invites" | "events" | "revocations" | "receipts"> {
+): Pick<RelayerState, "journal" | "audit" | "operatorKeys" | "invites" | "events" | "revocations" | "receipts" | "settlements"> {
   const journal = new Journal(db, { now: opts.now });
   const audit = new AuditLog(db, { now: opts.now });
   const operatorKeys = new OperatorKeys(db, { audit, now: opts.now });
@@ -74,7 +77,9 @@ function onDatabase(
   journal.subscribe((job) => revocations.onJobClosed(job));
   const events = new EventStore(db, { now: opts.now });
   const receipts = new ReceiptStore(db, { now: opts.now });
-  return { journal, audit, operatorKeys, invites, events, revocations, receipts };
+  const settlements = new SettlementStore(db, { now: opts.now });
+  journal.subscribe((job) => settlements.onJobClosed(job));
+  return { journal, audit, operatorKeys, invites, events, revocations, receipts, settlements };
 }
 
 export function sqliteState(db: Db, opts: StateOptions = {}): RelayerState {

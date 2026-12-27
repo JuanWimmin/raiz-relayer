@@ -29,13 +29,32 @@ export interface PocketVectors {
   /** La clave del operador que firma los recibos de los vectores. */
   operatorKey: string;
   envelopes: {
-    valid: { name: string; keyIndex: number; receipt: { level: "A" | "B"; observedLedger: number; statement: string; signature: string } }[];
+    valid: (EnvelopeVector & {
+      digest: string;
+      receipt: { level: "A" | "B"; observedLedger: number; statement: string; signature: string };
+    })[];
+    /** Sobres que el contrato rechaza por su firma. `message` es lo que rearma con esos campos. */
+    invalid: (EnvelopeVector & { why: string })[];
   };
+}
+
+export interface EnvelopeVector {
+  name: string;
+  keyIndex: number;
+  merchant: string;
+  amount: string;
+  contribute: boolean;
+  /** Lo que firma la llave, en hexadecimal. */
+  message: string;
+  /** r ‖ s, en hexadecimal. */
+  signature: string;
 }
 
 export interface PocketContractVectors {
   calls: {
     function: string;
+    /** Los argumentos en orden, con su `ScVal` en base64. */
+    args: { name: string; xdr: string }[];
     /** El bolsillo como queda tras la llamada. `xdr` es lo que devuelve `status`, en base64. */
     status: {
       state: "Open" | "Refunded";

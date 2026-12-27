@@ -455,8 +455,8 @@ export interface Config {
   logLevel: z.infer<typeof envSchema>["LOG_LEVEL"];
   /** address → rol, para atribuir errores de contrato (incluye blend_pool). */
   rolesByAddress: Record<string, ContractRole>;
-  /** rol → address, solo los invocables: los cinco contratos y el del activo. */
-  contracts: Record<InvokableRole, string>;
+  /** rol → address, solo los invocables: los cinco contratos, el del activo y, si está configurado, `pocket`. */
+  contracts: Record<InvokableRole, string> & { pocket?: string };
   queueCap: number;
   /** Presupuesto de tiempo del pipeline de submit (por job). */
   jobDeadlineMs: number;
@@ -840,7 +840,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): {
     vaultEndpointsEnabled: e.VAULT_ENDPOINTS_ENABLED ?? false,
     logLevel: e.LOG_LEVEL,
     rolesByAddress,
-    contracts,
+    contracts: pocket === undefined ? contracts : { ...contracts, pocket: pocket.contract },
     queueCap: e.QUEUE_CAP,
     jobDeadlineMs: e.JOB_DEADLINE_MS,
     jobTimeoutMs: e.JOB_TIMEOUT_MS,

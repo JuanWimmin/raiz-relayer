@@ -132,7 +132,7 @@ falla.
 
 | ID | Afirmación | Dónde se prueba |
 |---|---|---|
-| TM-LOG-01 | Los logs no contienen IP en claro, nombres, coordenadas ni códigos | `test/adversarial/privacidad-eventos.test.ts`, `test/invites/redeem.test.ts`, `test/pockets/receiptsRoute.test.ts`, `test/privacy.test.ts` |
+| TM-LOG-01 | Los logs no contienen IP en claro, nombres, coordenadas ni códigos | `test/adversarial/privacidad-eventos.test.ts`, `test/invites/redeem.test.ts`, `test/pockets/gateway.test.ts`, `test/pockets/receiptsRoute.test.ts`, `test/privacy.test.ts` |
 | TM-DB-01 | La base no guarda IP en claro; sales y ventanas vencidas se purgan | `test/maintenance.test.ts` |
 
 ### Índice de eventos
@@ -222,13 +222,31 @@ creadas (D-22 del plan)— es del contrato, no del relayer
 
 | ID | Afirmación | Dónde se prueba |
 |---|---|---|
+| TM-PKT-20 | Si el relayer cae a mitad de un cobro, al volver averigua qué pasó y el sobre se paga una sola vez | `test/pockets/gateway.test.ts` |
+| TM-PKT-21 | El mismo sobre, repetido o a la vez, también con otra firma válida de su llave, se cobra una sola vez y da siempre el mismo resultado, aunque el diario ya borrara la tarea | `test/pockets/gateway.test.ts` |
+| TM-PKT-22 | Otro sobre de una llave que ya pagó recibe un conflicto, con el digest del que se pagó leído de la cadena, sin gastar comisión; si el nodo del RPC todavía no ha visto el pago, se pide reintentar y no se manda nada | `test/pockets/gateway.test.ts` |
+| TM-PKT-23 | Un sobre malformado, de otro contrato, por encima del tope, sin una firma válida o vencido se rechaza sin firmar ninguna transacción | `test/pockets/gateway.test.ts` |
+| TM-PKT-24 | Si otra cuenta cobra la llave mientras la transacción va de camino, hay un solo pago, el fallo queda en el diario y la respuesta es lo que dice la cadena: pagado si era el mismo sobre, conflicto si era otro | `test/pockets/gateway.test.ts` |
+| TM-PKT-25 | Si la cuenta del relayer no puede pagar la comisión, el cobro falla sin gastar la llave, y otra pasarela cobra el mismo sobre | `test/pockets/gateway.test.ts` |
 | TM-PKT-26 | Los recibos se firman solo para un bolsillo que está en la cadena, con el paquete que se anotó al abrirlo y con sus claves en su orden: sin el bolsillo, o con un paquete, una clave o un índice cambiados, no se firma ninguno | `test/pockets/receiptsRoute.test.ts` |
 | TM-PKT-27 | El verificador da nivel A, nivel B o rechazado a cada vector de una raíz de prueba: límite impuesto por el hardware, por Android o ausente, reto de otro bolsillo, raíz ajena, certificado vencido, llave revocada y otra app | `test/attest/vectors.test.ts` |
 | TM-PKT-28 | Las cadenas reales de los teléfonos de prueba dan su nivel con las raíces de Google, y se rechazan sin límite, para otro bolsillo, para otra app, vencidas y revocadas | `test/attest/phones.test.ts` |
+| TM-PKT-29 | Si tres transacciones de una llave fallan en la cadena sin que pague, no se manda otra en 24 h, y los sobres de las demás llaves se siguen cobrando | `test/pockets/gateway.test.ts` |
 
 Los números anteriores son del contrato `pocket` y los prueban sus tests, en el monorepo. Qué no
 puede saber el verificador está en [Verificar la atestación de un
 bolsillo](attestation.md#lo-que-no-dice).
+
+Las siete del cobro (de la TM-PKT-20 a la TM-PKT-25, y la TM-PKT-29) se prueban contra una red de
+mentira que reproduce las reglas de `redeem` en su orden, con firmas de verdad.
+
+Qué no prometen:
+
+- **Que el comercio cobre aquí.** La pasarela es una comodidad: puede estar caída o sin XLM. El sobre
+  lo puede cobrar cualquier otra cuenta hasta que venza.
+- **Que no se pierda una comisión.** Si otra cuenta cobra la llave antes, o el comercio deja de poder
+  recibir con la transacción de camino, el relayer paga la de una transacción que falla.
+- **Que el RPC diga la verdad.** Si un sobre está pagado o no, el relayer lo lee en él.
 
 Qué no promete la TM-PKT-26:
 
@@ -260,7 +278,15 @@ los cupos:
   siempre dentro del colchón que impone el contrato. No puede sacarlo del protocolo. Desde la 0.5.0
   solo si quien opera la enciende (`VAULT_ENDPOINTS_ENABLED=true`): por defecto está apagada.
 
-Y sin que el relayer firme ninguna transacción, si tiene encendido el pago diferido (esquema 2):
+Con el pago diferido encendido (esquema 2), además, y sin cupo diario:
+
+- **Cobrar un sobre.** Hacen falta un bolsillo con fondos y la firma de una de sus llaves, y el dinero
+  va al comercio que nombra. Lo que pone el relayer es la comisión. Quien cobre por su cuenta una llave
+  cuyo sobre acaba de mandar puede hacer que esa comisión se pierda; a él le cuesta otra. Un comercio
+  también puede, y sin gastar la llave: quita su trustline con la transacción de camino y después la
+  repone. Se comprobó en testnet el 27-dic-2026, y por eso hay un tope de tres por llave (TM-PKT-29).
+
+Y sin que el relayer firme ninguna transacción, también con el pago diferido encendido:
 
 - **Pedir los recibos de un bolsillo**, suyo o de otro. Hace falta el paquete de atestación cuyo hash
   está en la cadena. Lo que recibe es lo que dice la cadena, con el nivel de las llaves.
@@ -291,7 +317,9 @@ dinero.
     revocada y con otro código) y un comercio por dirección (`MERCHANT_EXISTS`);
   - globales por día: faucet 50, registro 20, credenciales 20, vault 20. Son el techo de lo que el
     relayer firma en un día, lo pida quien lo pida: 1 000 USDC de faucet, 20 comercios, 20
-    residentes.
+    residentes. El cobro de sobres no tiene cupo diario, que dejaría a los comercios sin cobrar. Lo
+    acota que alguien pagó por abrir el bolsillo, que cada llave paga una vez y que, si no llega a
+    pagar, lo más que le cuesta al relayer son tres transacciones fallidas al día.
 - **La credencial de residente exige una invitación** ([Invitaciones](operations.md#invitaciones)):
   - el endpoint anónimo está cerrado, con llaves de operador configuradas o sin ellas;
   - un código vale una vez: canjes simultáneos del mismo código acaban en una sola emisión, y uno
@@ -321,7 +349,7 @@ dinero.
   direcciones de contrato es gratis; desplegarlas cuesta XLM y una transacción por dirección, así
   que no sirven para rotar destinos y saltarse la ventana por address.
 - **Lista blanca de 6 contratos** (los 5 de RAÍZ + el SAC de USDC que exige el faucet; el SOW
-  decía "5", la desviación es esta): `submit()` rechaza cualquier otro `contractId`. El relayer no
+  decía "5", la desviación es esta), y `pocket` si está configurado: `submit()` rechaza cualquier otro `contractId`. El relayer no
   es un firmante genérico: solo construye las operaciones de arriba, con argumentos validados (zod
   estricto, body ≤ 8 KB) y `verified` / `admin` fijados por el servidor.
 - **CORS solo en tres lecturas, y solo JSON.** Con un despliegue v2, `GET /v1/events`,
@@ -366,6 +394,10 @@ dinero.
   sostenido la cuenta firmante se queda sin USDC y hay que rellenarla a mano
   ([runbook](operations.md#runbook-re-fondear-el-faucet)).
 - **Comercios falsos.** Hasta 20 al día.
+- **Ocupar la cola cobrando sobres propios.** Las transacciones salen de una en una. Quien abra
+  bastantes bolsillos y mande sus sobres sin parar deja a los demás con `QUEUE_FULL` mientras le duren,
+  a 16 sobres por bolsillo. El límite por IP y minuto no lo impide: deja pasar 60, y la cola cobra unos
+  12. Quien tenga un sobre que cobrar no depende de este relayer: puede cobrarlo con otra cuenta.
 - **Un código en manos de otra persona.** El código es al portador: quien lo tenga —porque se lo
   reenviaron, lo fotografió o lo encontró— lo canjea para su dirección, y el contrato v1 no tiene
   forma de retirar un soulbound. Con v2 el operador puede revocar esa credencial después, pero lo

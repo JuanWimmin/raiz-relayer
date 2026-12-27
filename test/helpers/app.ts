@@ -10,6 +10,7 @@ import type { FastifyInstance } from "fastify";
 import { onTestFinished, vi } from "vitest";
 import { type AppDeps, buildApp } from "../../src/app.js";
 import { type Config, loadConfig } from "../../src/config.js";
+import { RelayerError } from "../../src/errors.js";
 import { type Logger, createLogger } from "../../src/logger.js";
 import type { FaucetResult, HealthSnapshot, ServiceHooks, StellarService, SubmitResult } from "../../src/types.js";
 
@@ -90,7 +91,8 @@ export function fakeService(overrides: Partial<StellarService> = {}): StellarSer
     faucet: vi.fn(okWith(FAUCET_TX)),
     vaultDeposit: vi.fn(okWith(TX)),
     vaultRedeem: vi.fn(okWith(TX)),
-    pocketStatus: vi.fn(async () => undefined),
+    pocketStatus: vi.fn(async () => Promise.reject(new RelayerError("POCKET_NOT_FOUND", "No hay ningún bolsillo con ese identificador."))),
+    redeemEnvelope: vi.fn(okWith(TX)),
     health: vi.fn(async () => health),
     queuePending: vi.fn(() => 0),
     ...overrides,
