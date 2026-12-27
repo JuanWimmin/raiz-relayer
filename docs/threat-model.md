@@ -216,6 +216,17 @@ borra la credencial y baja el censo, sin tocar los votos ya dados ni el censo de
 creadas (D-22 del plan)— es del contrato, no del relayer
 ([revocar una credencial](operations.md#revocar-una-credencial-v2)).
 
+### Pago diferido
+
+| ID | Afirmación | Dónde se prueba |
+|---|---|---|
+| TM-PKT-27 | El verificador da nivel A, nivel B o rechazado a cada vector de una raíz de prueba: límite impuesto por el hardware, por Android o ausente, reto de otro bolsillo, raíz ajena, certificado vencido, llave revocada y otra app | `test/attest/vectors.test.ts` |
+| TM-PKT-28 | Las cadenas reales de los teléfonos de prueba dan su nivel con las raíces de Google, y se rechazan sin límite, para otro bolsillo, para otra app, vencidas y revocadas | `test/attest/phones.test.ts` |
+
+Los números anteriores son del contrato `pocket` y los prueban sus tests, en el monorepo. Qué no
+puede saber el verificador está en [Verificar la atestación de un
+bolsillo](attestation.md#lo-que-no-dice).
+
 ## Abuso: qué se puede hacer y qué lo acota
 
 Este servicio protege **una cosa**: que la clave admin no viaje en el APK. Todo lo demás son

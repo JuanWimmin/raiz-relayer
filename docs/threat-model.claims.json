@@ -43,6 +43,8 @@
     { "id": "TM-V2-22", "group": "interfaz v2", "claim": "Con un despliegue de esquema 2, el canje emite la credencial con `Governance.issue_credential` desde la cuenta del operador; un territorio que no está en el Pool o una dirección que ya tiene credencial se rechazan sin gastar el código ni el cupo" },
     { "id": "TM-V2-23", "group": "interfaz v2", "claim": "Donde el relayer no es la autoridad emisora (el territorio tiene admin propio, o el operador de Governance ya no es su cuenta), el canje y la revocación responden 403 `NOT_ISSUING_AUTHORITY` antes de firmar nada, el canje sin gastar el código, y si cambió el operador queda además un error en el log" },
     { "id": "TM-V2-24", "group": "interfaz v2", "claim": "Cada revocación aplicada queda una sola vez en la auditoría, con su transacción, la cierre la petición, la recuperación tras un corte o quien opera, y sigue en el listado de revocaciones aplicadas cuando el diario ya borró su tarea; una que no se aplica no consta" },
-    { "id": "TM-V2-25", "group": "interfaz v2", "claim": "Revocar una credencial no toca la invitación que la emitió: sigue canjeada, su código no vuelve a emitir y una credencial nueva exige otro código" }
+    { "id": "TM-V2-25", "group": "interfaz v2", "claim": "Revocar una credencial no toca la invitación que la emitió: sigue canjeada, su código no vuelve a emitir y una credencial nueva exige otro código" },
+    { "id": "TM-PKT-27", "group": "pago diferido", "claim": "El verificador da nivel A, nivel B o rechazado a cada vector de una raíz de prueba: límite impuesto por el hardware, por Android o ausente, reto de otro bolsillo, raíz ajena, certificado vencido, llave revocada y otra app" },
+    { "id": "TM-PKT-28", "group": "pago diferido", "claim": "Las cadenas reales de los teléfonos de prueba dan su nivel con las raíces de Google, y se rechazan sin límite, para otro bolsillo, para otra app, vencidas y revocadas" }
   ]
 }

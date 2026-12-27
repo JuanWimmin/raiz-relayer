@@ -155,6 +155,9 @@ configuración: [Detrás de un proxy](deployment.md#detrás-de-un-proxy-de-dónd
   pero junto abarata el censo de un territorio: sale por la salida estándar de la orden, no por el
   log del relayer ni por ninguna ruta, y cuánto se guarda lo decide quien la corre
   ([la lista de credenciales](operations.md#la-lista-de-credenciales-para-la-cli-de-ttl-v2)).
+- **Hacia Google, con `attest verify`:** la descarga de su lista de certificados revocados. Google ve
+  la IP de quien corre la orden, y nada del teléfono, de la llave ni del bolsillo
+  ([verificar la atestación](attestation.md)).
 - **En los logs:** lo que dice la tabla de arriba, a la salida estándar del proceso. Dónde acaban y
   cuánto se conservan lo decide quien opera el relayer; con `compose.yaml`, en los archivos de log
   de Docker de esa máquina, hasta 50 MB.

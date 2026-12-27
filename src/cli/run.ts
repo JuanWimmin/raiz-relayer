@@ -27,6 +27,10 @@
  *   raiz-relayer invites list       metadatos de las invitaciones
  *   raiz-relayer invites revoke     revoca invitaciones
  *
+ * Desde cualquier máquina, sin base ni relayer (src/cli/attest.ts):
+ *
+ *   raiz-relayer attest verify <archivo>  comprueba la atestación de las llaves de un bolsillo
+ *
  * `runCli` ejecuta los primeros y es síncrono. `runCliAsync` es la entrada del
  * binario: los ejecuta todos.
  *
@@ -35,7 +39,8 @@
  * descuadres, 2 uso incorrecto, 3 sin descuadres pero algo no se puede
  * afirmar, 4 no se pudo conciliar. `audit ttl-list`, la misma convención
  * (src/cli/ttlList.ts): 0 la lista está completa, 2 uso incorrecto, 3 la lista
- * sale pero puede estar incompleta, 4 no hay lista.
+ * sale pero puede estar incompleta, 4 no hay lista. `attest verify`: 0 todas las
+ * llaves tienen nivel, 1 alguna no, 2 uso incorrecto, 4 no se pudo leer un archivo.
  */
 import { parseArgs } from "node:util";
 import { AuditLog } from "../audit/log.js";
@@ -49,6 +54,7 @@ import { restoreBackup } from "../db/restore.js";
 import { type Job, type JobState, Journal, type StoredError } from "../journal/store.js";
 import { sqliteState } from "../state.js";
 import { VERSION } from "../version.js";
+import { type AttestFlags, runAttest } from "./attest.js";
 import { CliUsageError, type InvitesFlags, runInvites } from "./invites.js";
 import { runReconcile } from "./reconcile.js";
 import { runTtlList } from "./ttlList.js";
@@ -61,7 +67,7 @@ export interface CliIo {
   now?: (() => number) | undefined;
   /** Lista de migraciones inyectable. Solo para los tests; por defecto, la del código. */
   migrations?: readonly Migration[] | undefined;
-  /** `fetch` inyectable, para `invites`. Solo para los tests. */
+  /** `fetch` inyectable, para `invites` y `attest`. Solo para los tests. */
   fetch?: typeof fetch | undefined;
   /** Espera entre reintentos, para `invites issue`. Solo para los tests. */
   sleep?: ((ms: number) => Promise<void>) | undefined;
@@ -126,6 +132,23 @@ Invitaciones (desde la máquina del operador, contra un relayer por HTTP):
     --audience <red>:<cuenta>       RAIZ_OPERATOR_AUDIENCE    la de ese relayer (invites.audience en /v1/health)
     --secret-file <archivo>         RAIZ_OPERATOR_SECRET_FILE la clave secreta de tu llave; o, sin archivo,
                                     RAIZ_OPERATOR_SECRET. No hay opción para escribirla en la orden.
+
+Pago diferido (desde cualquier máquina, sin base ni claves):
+  raiz-relayer attest verify <archivo>
+                                    Comprueba la atestación de las llaves de un bolsillo y dice el nivel de cada una:
+                                    A si el hardware impone que firme una sola vez, B si lo impone Android, o rechazada.
+                                    Descarga de Google la lista de revocación; sin ella, todo sale rechazado. El informe
+                                    va en JSON por la salida estándar y el resumen, por la de errores.
+                                      --contract <C…>            el contrato pocket
+                                      --pocket <hex64>           el bolsillo de ese contrato
+                                      --passphrase <texto>       la frase de la red (por defecto, la de testnet)
+                                      --challenge <hex64>        el reto, en vez del bolsillo
+                                      --app <paquete>:<sha256>   la app que creó las llaves y la huella de su firma (por
+                                                                 defecto, RAÍZ, como la firman sus versiones publicadas)
+                                      --at <fecha>               repite una verificación de otro día: 2026-12-26T18:00:00Z
+                                      --revocation-list <archivo>  la repite con una lista guardada
+                                    Sale con 0 si todas las llaves tienen nivel, 1 si alguna no, 2 si el uso es incorrecto
+                                    y 4 si no pudo leer un archivo.
 
 Opciones:
   --db <ruta>      Base de datos. Por defecto: DATABASE_PATH, o ./data/relayer.db.
@@ -372,7 +395,7 @@ function parseLedger(text: string | undefined): number | undefined {
 
 const TERRITORY_ID_RE = /^[0-9a-fA-F]{64}$/;
 
-type Flags = InvitesFlags & {
+type Flags = InvitesFlags & AttestFlags & {
   db?: string;
   help?: boolean;
   version?: boolean;
@@ -413,6 +436,7 @@ const OPTIONS_OF: Readonly<Record<string, readonly string[]>> = {
   "invites issue": [...CONNECTION_OPTIONS, "territory", "count", "expires-in", "json"],
   "invites list": [...CONNECTION_OPTIONS, "batch", "issuer", "status", "after", "limit", "json"],
   "invites revoke": [...CONNECTION_OPTIONS, "ids", "batch", "issuer", "all", "json"],
+  "attest verify": ["contract", "pocket", "passphrase", "challenge", "app", "at", "revocation-list"],
 };
 
 /** La primera opción que no va con esa orden, si hay alguna. */
@@ -465,6 +489,13 @@ function parseCli(argv: readonly string[], io: CliIo): Parsed | number {
         ids: { type: "string" },
         all: { type: "boolean" },
         out: { type: "string" },
+        contract: { type: "string" },
+        pocket: { type: "string" },
+        passphrase: { type: "string" },
+        challenge: { type: "string" },
+        app: { type: "string" },
+        at: { type: "string" },
+        "revocation-list": { type: "string" },
       },
       allowPositionals: true,
       strict: true,
@@ -487,15 +518,18 @@ function parseCli(argv: readonly string[], io: CliIo): Parsed | number {
   return stray === undefined ? result : usage(io, stray);
 }
 
+/** Las órdenes que usan la red. */
+const REMOTE = { invites: runInvites, attest: runAttest } as const;
+
 /**
  * Ejecuta una orden que trabaja sobre la base de esta máquina y devuelve el
- * código de salida. No llama a `process.exit`. Es síncrono: `invites`, que
- * habla con un relayer por HTTP, va por `runCliAsync`.
+ * código de salida. No llama a `process.exit`. Es síncrono: `invites` y
+ * `attest`, que usan la red, van por `runCliAsync`.
  */
 export function runCli(argv: readonly string[], io: CliIo): number {
   const parsed = parseCli(argv, io);
   if (typeof parsed === "number") return parsed;
-  if (parsed.command === "invites") throw new TypeError("`invites` es asíncrono: se ejecuta con runCliAsync.");
+  if (parsed.command !== undefined && Object.hasOwn(REMOTE, parsed.command)) throw new TypeError(`\`${parsed.command}\` es asíncrono: se ejecuta con runCliAsync.`);
   return runLocal(parsed, io);
 }
 
@@ -503,10 +537,11 @@ export function runCli(argv: readonly string[], io: CliIo): number {
 export async function runCliAsync(argv: readonly string[], io: CliIo): Promise<number> {
   const parsed = parseCli(argv, io);
   if (typeof parsed === "number") return parsed;
-  if (parsed.command !== "invites") return runLocal(parsed, io);
+  const remote = parsed.command !== undefined && Object.hasOwn(REMOTE, parsed.command) ? REMOTE[parsed.command as keyof typeof REMOTE] : undefined;
+  if (remote === undefined) return runLocal(parsed, io);
   const [action, ...extra] = parsed.rest;
   try {
-    return await runInvites(action, extra, parsed.values, io);
+    return await remote(action, extra, parsed.values, io);
   } catch (e) {
     if (e instanceof CliUsageError) return usage(io, e.message);
     throw e;
