@@ -269,7 +269,7 @@ operador.
 Cualquiera con `curl` —no hace falta la app— puede pedir al relayer que firme como admin, dentro de
 los cupos:
 
-- **Pedir el faucet**: 20 USDC de testnet para cualquier cuenta `G…` que exista y tenga trustline, o
+- **Pedir el faucet**: 20 USDC de testnet (30 en `raiz-relayer-v2`) para cualquier cuenta `G…` que exista y tenga trustline, o
   para cualquier smart account `C…` desplegada.
 - **Registrar un comercio**: cualquier dirección, en cualquier barrio, con el nombre, la categoría y
   las coordenadas que quiera; queda `verified = true`. Lo que no puede es sobrescribir uno que ya

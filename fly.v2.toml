@@ -36,6 +36,9 @@ kill_timeout = 120
   # SHA-256 del manifiesto del consentimiento vigente (docs/consent/merchant-v1.json de Protocolo_Raiz).
   CONSENT_HASHES = "d5557e806d4d67321451e89df8906b18ed92b007e3bd41726b51dca1d2ec69e8"
   VAULT_ENDPOINTS_ENABLED = "false"
+  # 30 USDC de prueba por pedido, y no los 20 por defecto: un sobre del pago diferido bloquea 26,52, el
+  # tope de 26 que propone la app y el 2 % del aporte.
+  FAUCET_AMOUNT_STROOPS = "300000000"
 
 [mounts]
   source = "raiz_relayer_data"
