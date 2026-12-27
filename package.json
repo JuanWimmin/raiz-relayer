@@ -22,6 +22,7 @@
     "boot": "tsx scripts/compose-boot.ts",
     "e2e": "tsx scripts/e2e-redeem.ts",
     "fixture": "tsx scripts/make-db-fixture.ts",
+    "attest:vectors": "tsx scripts/make-attest-vectors.ts",
     "cli": "tsx src/cli.ts",
     "test:ci": "vitest run --coverage --reporter=default --reporter=junit --outputFile.junit=reports/junit.xml",
     "claims": "node scripts/claims-report.mjs"

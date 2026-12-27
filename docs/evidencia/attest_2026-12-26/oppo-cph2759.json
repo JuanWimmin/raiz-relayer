@@ -1,0 +1,30 @@
+{
+  "format": "raiz-attest/1",
+  "accepted": true,
+  "reasons": [],
+  "keys": [
+    {
+      "index": 0,
+      "result": "A",
+      "reasons": [],
+      "warnings": [],
+      "publicKey": "04f8acea203d36ea9eb37c71efeea74e50191780dcf379fb40eb5b47a02eb7ecb8ec41db218d9fe0dd0dee81aa26ba8ee6e3233abf50bf52a4155d6d56dc3b9607",
+      "securityLevel": "TrustedEnvironment",
+      "provisioning": "remote",
+      "root": "google-ec-p384"
+    }
+  ],
+  "bundleSha256": "84069d1bc68ead04685e3aacabbe29bbc7ac92b2d377004d65dbcc2cb6e48cbd",
+  "challenge": "c4b9531e67444e89ff6c8e8cbd10cee993ca9fc4f7c3ecf8fb8320882e1079ca",
+  "app": {
+    "packageName": "com.raiz.sondeo",
+    "signingDigest": "5f86cdccf5b1b5436cb943c4431650c7d183943ae76ce30013e2e364268ba36a"
+  },
+  "date": "2026-12-27T03:21:24.049Z",
+  "roots": "google-2026-12-26",
+  "revocationList": {
+    "sha256": "b51893e200c31f141de040d667d1f04a4fa704b11b43ed48deb386d335ad2d0a",
+    "size": 1828
+  },
+  "live": true
+}

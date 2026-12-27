@@ -126,7 +126,7 @@ export interface Link {
   extensions?: Buffer[];
 }
 
-export const newKey = (): Link["key"] => generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+export const newKey = (namedCurve = "prime256v1"): Link["key"] => generateKeyPairSync("ec", { namedCurve });
 
 const nameOf = (name: Name): Buffer => seq(...name.map(([type, value]) => set(seq(oidOf(NAME_OIDS[type]), tlv([0x0c], Buffer.from(value))))));
 
@@ -187,6 +187,20 @@ export function issue(links: readonly Link[]): Buffer[] {
 export function rootOf(links: readonly Link[], expiredFactoryKeys = false): AttestationRoot {
   const publicKey = (links.at(-1) as Link).key.publicKey;
   return { id: "test-root", publicKey, keySha256: keySha256(publicKey), expiredFactoryKeys };
+}
+
+/** El paquete de atestación de un bolsillo con esas cadenas, una por llave. */
+export function bundleOf(chains: readonly (readonly Uint8Array[])[]): Buffer {
+  const u32 = (value: number): Buffer => {
+    const bytes = Buffer.alloc(4);
+    bytes.writeUInt32BE(value);
+    return bytes;
+  };
+  return Buffer.concat([
+    Buffer.from("RAIZ/POCKET/BUNDLE/v1", "ascii"),
+    u32(chains.length),
+    ...chains.flatMap((chain) => [u32(chain.length), ...chain.flatMap((certificate) => [u32(certificate.length), certificate])]),
+  ]);
 }
 
 /** Una lista de revocación con esos números de serie, y siempre con otro que no es de nadie: vacía no valdría. */

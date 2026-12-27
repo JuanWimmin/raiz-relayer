@@ -51,6 +51,7 @@ respalda: [modelo de amenazas](docs/threat-model.md).
 | [`docs/threat-model.md`](docs/threat-model.md) | Qué promete y qué no: las afirmaciones, cada una con su identificador y los tests que la respaldan |
 | [`docs/data-inventory.md`](docs/data-inventory.md) | Qué datos guarda, dónde y cuánto tiempo; qué se escribe en los logs |
 | [`docs/invite-code.md`](docs/invite-code.md) | El formato del código de invitación, con sus vectores |
+| [`docs/attestation.md`](docs/attestation.md) | El verificador de atestaciones del pago diferido: la orden `attest verify`, su informe y sus vectores |
 | [`docs/build.md`](docs/build.md) | Comprobar una versión: el tag firmado, la imagen y su atestación; reconstruir desde el tag |
 | [`docs/SESION_B_APP.md`](docs/SESION_B_APP.md) | Notas para quien integra la app Android |
 | [`SECURITY.md`](SECURITY.md) | Cómo reportar una vulnerabilidad |
