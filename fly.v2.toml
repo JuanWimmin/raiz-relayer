@@ -11,7 +11,7 @@
 #
 # Los secretos son dos: RELAYER_SIGNER_SECRET, la clave de la cuenta del operador de v2 (nunca la del
 # admin), y RECEIPT_SIGNING_SECRET, la que firma los recibos del pago diferido y nada más. Los pasos, en
-# docs/deployment.md, "La 0.5.0 en Fly.io".
+# docs/deployment.md, "El relayer de v2 en Fly.io".
 
 app = "raiz-relayer-v2"
 primary_region = "iad"

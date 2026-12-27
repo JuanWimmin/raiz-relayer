@@ -2,7 +2,7 @@
 
 > **Solo testnet, sin auditoría de seguridad, no apto para dinero real.**
 
-Qué promete la versión 0.5.0, ante quién, y qué no promete.
+Qué promete la versión 0.6.0, ante quién, y qué no promete.
 
 Lo que se puede comprobar con un test está escrito como una **afirmación**, con su identificador
 (`TM-…`): la tabla de [Afirmaciones](#afirmaciones). Lo demás va como lo que
@@ -205,17 +205,17 @@ admin, nada más; lo que no cubre está en [Límites](#límites).
 Las cinco del índice de eventos de v2, la métrica del aporte y CORS (de la TM-V2-11 a la TM-V2-15)
 llegan con el bloque R6 de la sección 8 del plan del SOW 2; no son de la lista de esa sección. Los
 decodificadores se prueban contra copias byte a byte de los vectores de los contratos
-(`test/fixtures/vectors/`), no contra eventos leídos de una red: lo que emitan los contratos v2
-desplegados todavía no se ha leído de ninguna. Las credenciales se indexan para `audit reconcile` y no se sirven:
-juntas y decodificadas, legibles desde cualquier web, serían el censo de residentes de cada
-territorio. Las demás afirmaciones de la interfaz v2 llegan con los bloques que las implementan.
+(`test/fixtures/vectors/`), no contra eventos leídos de una red. En testnet, el relayer publicado lee
+desde el 17-dic-2026 los que emiten los contratos v2. Las credenciales se indexan para `audit reconcile`
+y no se sirven: juntas y decodificadas, legibles desde cualquier web, serían el censo de residentes de
+cada territorio. Las demás afirmaciones de la interfaz v2 llegan con los bloques que las implementan.
 
 Las cinco de las credenciales de v2 (de la TM-V2-21 a la TM-V2-25) llegan con el bloque R4 de la
 misma sección; tampoco son de su lista. Se prueban contra una red de mentira que reproduce lo que
 dice el código de Governance: quién es la autoridad de un territorio, el orden de sus comprobaciones
-y sus códigos de error. Ninguna se ha probado contra el contrato desplegado. La revocación misma —que
-borra la credencial y baja el censo, sin tocar los votos ya dados ni el censo de las propuestas ya
-creadas (D-22 del plan)— es del contrato, no del relayer
+y sus códigos de error. En testnet se ha emitido alguna con un canje; revocar solo lo prueban los
+tests. La revocación misma —que borra la credencial y baja el censo, sin tocar los votos ya dados ni el
+censo de las propuestas ya creadas (D-22 del plan)— es del contrato, no del relayer
 ([revocar una credencial](operations.md#revocar-una-credencial-v2)).
 
 ### Pago diferido

@@ -2,7 +2,7 @@
 
 > **Solo testnet, sin auditoría de seguridad, no apto para dinero real.**
 
-Cómo poner en marcha la versión 0.5.0 y mantenerla: el despliegue de referencia con Docker Compose,
+Cómo poner en marcha la versión 0.6.0 y mantenerla: el despliegue de referencia con Docker Compose,
 sus puertos, volúmenes y secretos, las variables, la base de datos, el respaldo y la restauración,
 la actualización, las llaves del operador y, al final, las notas de Fly.io.
 
@@ -14,8 +14,10 @@ Lo que se prueba y lo que no:
   un reinicio.
 - **Se prueba al etiquetar** (workflow [`testnet-e2e`](../.github/workflows/testnet-e2e.yml)): un canje
   real con la imagen publicada.
-- **No se ha probado:** pasar de una imagen a otra con una base ya en uso, poner un proxy delante
-  del puerto de Compose, y la 0.5.0 en Fly.io. Donde este documento habla de eso, lo dice.
+- **Se ensayó una vez, a mano:** [pasar de la 0.5.0 a la 0.6.0](#de-la-050-a-la-060) con una base ya en
+  uso, y volver atrás. Sin contenedor.
+- **No se ha probado:** ese mismo paso con las imágenes, ni poner un proxy delante del puerto de Compose.
+  Donde este documento habla de eso, lo dice.
 
 ## Requisitos
 
@@ -206,7 +208,7 @@ Opcionales (default entre paréntesis):
 | `VAULT_PER_IP_DAILY` | `20` | Cupo diario por IP conjunto de `vault/*` (deposit + redeem) |
 | `VAULT_ENDPOINTS_ENABLED` | `false` | `true` → enciende `/v1/vault/*`. Apagados, que es lo que hay desde la 0.5.0, responden `404 NOT_FOUND` sin gastar cupo y `/v1/health` dice `vaultEndpoints: false`: la pantalla de rendimiento de la app 0.4.0 deja "Mover fondos" en modo lectura ([la bóveda](api.md#post-v1vaultdeposit-y-post-v1vaultredeem-extensión-fuera-del-sow)) |
 | `LOG_LEVEL` | `info` | pino (`fatal…trace`, `silent`) |
-| `DEPLOYMENTS_FILE` | `config/deployments.testnet.json` | El [archivo de despliegue](#el-archivo-de-despliegue-deployments_file): el de v1 (el de la imagen, copia literal del `deployments.json` del monorepo) o uno de esquema 2 (el de testnet, cuando llegue, en `config/deployments.v2.testnet.json`) |
+| `DEPLOYMENTS_FILE` | `config/deployments.testnet.json` | El [archivo de despliegue](#el-archivo-de-despliegue-deployments_file): el de v1 (el de la imagen, copia literal del `deployments.json` del monorepo) o uno de esquema 2 (el de testnet va en la imagen: `config/deployments.v2.testnet.json`) |
 | `QUEUE_CAP` | `20` | Jobs en espera antes de `503 QUEUE_FULL` |
 | `JOB_DEADLINE_MS` | `70000` | Deadline del pipeline por job (simulate → poll) |
 | `RPC_REQUEST_TIMEOUT_MS` | `15000` | Timeout de **cada** request HTTP al RPC/Horizon (un upstream colgado no bloquea la cola) |
@@ -655,7 +657,27 @@ La 0.5.0 **no trae migraciones**: una base de la 0.4.0 abre tal cual. Lo que hay
 
 Lo que cambia para la app y para quien opera está en las
 [notas de la versión](../README.md#notas-de-versión). En Fly, el relayer de v2 va en
-[su propia app](#la-050-en-flyio-la-app-raiz-relayer-v2).
+[su propia app](#el-relayer-de-v2-en-flyio-la-app-raiz-relayer-v2).
+
+### De la 0.5.0 a la 0.6.0
+
+La 0.6.0 **trae una migración**, la 0004: las tablas de los recibos y los cobros del pago diferido, y un
+índice. No toca las filas que ya hay. Se ensayó el 27-dic-2026 contra testnet, con el código de las dos
+versiones: la 0.6.0 abrió una base en uso y recordaba los canjes, los registros y la auditoría de antes,
+y con la instantánea la 0.5.0 volvió a donde estaba. Lo que hay que mirar:
+
+- **El respaldo, antes.** Una base ya migrada no la abre la 0.5.0. Volver es restaurar la instantánea que
+  se guarda antes de migrar ([vuelta atrás](#actualización); [en Fly](#volver-a-la-050)).
+- **Si no se va a usar el pago diferido**, no hay ninguna variable que tocar: con el archivo de v1, o sin
+  `POCKET_DEPLOYMENT_FILE`, el relayer hace lo de la 0.5.0.
+- **Para encenderlo**, con un despliegue de esquema 2: `POCKET_DEPLOYMENT_FILE` enciende el cobro de
+  sobres, y `RECEIPT_SIGNING_SECRET`, una clave nueva que no firma nada más, los recibos
+  ([cómo se crea](operations.md#los-recibos-del-pago-diferido-v2)).
+- **El XLM de la cuenta firmante.** Paga la comisión de cada sobre que cobra: entre 0,008 y 0,013 XLM en
+  testnet, medido en diciembre de 2026, según la renta que toque pagar en ese cobro. No hay cupo diario
+  ([qué lo acota](threat-model.md#qué-lo-acota)).
+
+En Fly los pasos están en [su apartado](#actualizar-la-app-de-la-050-a-la-060).
 
 Para cambiar una variable basta editar `.env` y correr `docker compose up -d`, que vuelve a crear
 el contenedor. `docker compose restart` **no** relee `.env`.
@@ -754,7 +776,7 @@ lo demás funciona, pero no se emiten códigos y nadie puede canjear.
 > v1 y no usa base de datos. Sirve a v1 y a la app 0.4.0 hasta que v1 se retire (22-ene-2027) y no
 > se actualiza: desde que el estado va a SQLite hace falta un volumen, que ese `fly.toml` no
 > declara. El relayer de v2 va en otra app, `raiz-relayer-v2`, con volumen:
-> [más abajo](#la-050-en-flyio-la-app-raiz-relayer-v2).
+> [más abajo](#el-relayer-de-v2-en-flyio-la-app-raiz-relayer-v2).
 
 Fly.io (región `iad` — Ashburn; `bog` y `mia` están deprecadas en Fly y no admiten máquinas nuevas — `fly.toml` incluido):
 
@@ -805,13 +827,14 @@ red), no a `/v1/health`. Si sondeara `/v1/health`, una caída de Stellar (503) h
 sacara al relayer de servicio justo cuando la app necesita leer `ok:false` para desactivar el
 flujo admin. El `HEALTHCHECK` del Dockerfile sigue el mismo criterio.
 
-### La 0.5.0 en Fly.io: la app `raiz-relayer-v2`
+### El relayer de v2 en Fly.io: la app `raiz-relayer-v2`
 
 **Ensayado el 16-dic-2026** en esta misma app, con unos contratos v2 de prueba y cuentas
 desechables: la base se creó en el volumen, el relayer registró un territorio y diez comercios,
 emitió una credencial con una invitación, y después de reiniciar la máquina seguía todo. La imagen
-de ese ensayo la construyó Fly desde el commit `758148d`, no es la publicada. **Los pasos los da una
-persona**: ningún workflow de este repositorio despliega en Fly.
+de ese ensayo la construyó Fly desde el commit `758148d`, no es la publicada. Desde el 17-dic-2026
+sirve los contratos v2 de testnet con la 0.5.0 publicada. **Los pasos los da una persona**: ningún
+workflow de este repositorio despliega en Fly.
 
 Es la segunda app del plan del SOW 2 (sección 8): `raiz-relayer-v2`, con volumen y una sola
 máquina, para el relayer de v2. La app `raiz-relayer` no se toca.
@@ -838,6 +861,7 @@ máquina, para el relayer de v2. La app `raiz-relayer` no se toca.
 
    [env]
      DEPLOYMENTS_FILE = "config/deployments.v2.testnet.json"
+     POCKET_DEPLOYMENT_FILE = "config/deployments.pocket.testnet.json"
      MIGRATE_ON_START = "true"
      OPERATOR_KEYS = '[{"id":"…","publicKey":"G…","purpose":"invites","status":"active"}]'
      CONSENT_HASHES = "<hash del manifiesto de consentimiento>"
@@ -878,6 +902,45 @@ máquina, para el relayer de v2. La app `raiz-relayer` no se toca.
    destino del pago es la cuenta del operador y el activo, el de `asset`. La primera vez hay un camino
    más corto, probado en el ensayo: la cuenta del operador pide ella misma el faucet de Blend, que le
    crea la línea de confianza y le da 1 000 USDC. Solo se puede una vez por cuenta.
+
+#### Actualizar la app de la 0.5.0 a la 0.6.0
+
+1. **Un respaldo, fuera de la máquina.** El que se guarda solo, antes de migrar, se queda en el volumen.
+   Los límites de memoria son porque la máquina tiene 256 MB y el relayer sigue corriendo al lado:
+
+   ```bash
+   fly ssh console --app raiz-relayer-v2 --user node \
+     -C "node --max-semi-space-size=1 --max-old-space-size=64 /app/dist/cli.js backup --db /data/relayer.db /data/antes-0.6.0.snapshot"
+   fly ssh sftp get /data/antes-0.6.0.snapshot --app raiz-relayer-v2
+   fly ssh sftp get /data/antes-0.6.0.snapshot.sha256 --app raiz-relayer-v2
+   sha256sum -c antes-0.6.0.snapshot.sha256
+   ```
+
+2. **La clave de los recibos**, nueva y con su propia identidad, como en el paso 4.
+3. **El despliegue**, como en el paso 5, con el digest de la 0.6.0. La base se migra al arrancar.
+4. **La comprobación**: `/v1/health` tiene que decir `"version": "0.6.0"` y, en `pocket`, el contrato de
+   [`config/deployments.pocket.testnet.json`](../config/deployments.pocket.testnet.json) y la clave
+   pública de los recibos.
+
+#### Volver a la 0.5.0
+
+La 0.5.0 no abre la base ya migrada, y `restore` se niega si el relayer la tiene abierta. En Fly se
+restaura en la misma máquina, con la imagen anterior y sin arrancar el relayer. Se pierde lo que pasara
+después de migrar, y mientras tanto no hay servicio:
+
+```bash
+IMAGEN=ghcr.io/juanwimmin/raiz-relayer@sha256:<digest de la 0.5.0>
+fly machine list --app raiz-relayer-v2                       # el id de la máquina
+fly machine update <id> --app raiz-relayer-v2 --image "$IMAGEN" --command "sleep infinity" --skip-health-checks
+fly ssh console --app raiz-relayer-v2 -C "ls /data"          # el nombre de la instantánea
+fly ssh console --app raiz-relayer-v2 --user node \
+  -C "node /app/dist/cli.js restore --db /data/relayer.db /data/relayer.db.pre-migrate-v3-<fecha>"
+git checkout v0.5.0                                          # su fly.v2.toml
+fly deploy --config fly.v2.toml --image "$IMAGEN" --ha=false # deja otra vez el comando de la imagen
+```
+
+Se ensayó la restauración con el código de la 0.5.0, en un equipo. La secuencia en Fly **no se ha
+probado**: las órdenes y sus opciones se miraron en `flyctl` 0.5.29.
 
 Lo que exige el relayer en Fly, con cualquier versión desde la 0.4.0:
 
