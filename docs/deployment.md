@@ -329,8 +329,9 @@ Lo que hace esta versión con un archivo de esquema 2, y lo que todavía no:
   contra el que se hicieron, cosa que el relayer hace desde esta versión. Por eso se recomienda, sin
   ser obligatorio, que el relayer de v2 empiece con una base nueva: los canjes de una base que viene
   de la 0.4.0 no lo llevan y salen aparte, "sin atribuir".
-- Firma los recibos del pago diferido, si se le da el archivo de
-  [`pocket`](#el-contrato-del-pago-diferido-pocket_deployment_file) y una clave para eso.
+- Cobra los sobres del pago diferido, si se le da el archivo de
+  [`pocket`](#el-contrato-del-pago-diferido-pocket_deployment_file). Si además se le da una clave para
+  eso, firma sus recibos.
 - Los endpoints de la bóveda están apagados por defecto, con cualquier esquema. Si se encienden
   (`VAULT_ENDPOINTS_ENABLED=true`), llaman a los contratos con la interfaz de v1: con v2 no se han
   probado.
@@ -373,6 +374,9 @@ El archivo dice en qué red, contra qué Pool y con qué activo se desplegó. Si
 `DEPLOYMENTS_FILE`, o si le falta o le sobra un campo, el relayer no arranca y el mensaje dice cuál.
 Con un `pocket` de otro Pool firmaría recibos de bolsillos que sus comercios no pueden cobrar.
 
+Con el archivo basta para [cobrar sobres](api.md#post-v1envelopes--cobrar-un-sobre-esquema-2). Los
+recibos piden además su clave, `RECEIPT_SIGNING_SECRET`.
+
 Con un despliegue de esquema 1 no hay pago diferido, y el relayer no arranca si se le da este
 archivo.
 
@@ -402,7 +406,8 @@ La base guarda los **cupos** (`quota_windows`), las sales del seudónimo de IP (
 **diario de tareas**, con la idempotencia (`jobs` y `job_attempts`), las **invitaciones**
 (`invites`), las llaves públicas del operador y los nonces de sus peticiones (`operator_keys`,
 `operator_nonces`), la **auditoría** (`audit_events`), el **índice de eventos** (`event_sources`,
-`events`, `event_gaps`) y los **recibos** del pago diferido (`pocket_receipts`). El servidor la exige, ya migrada, al arrancar. Qué hay en cada tabla y
+`events`, `event_gaps`) y los **recibos** y los **cobros** del pago diferido (`pocket_receipts`,
+`pocket_settlements`). El servidor la exige, ya migrada, al arrancar. Qué hay en cada tabla y
 cuánto dura: [inventario de datos](data-inventory.md).
 
 El relayer guarda su estado en un archivo de SQLite, con el módulo `node:sqlite` que trae Node 24:
@@ -580,6 +585,10 @@ que pasó entre el respaldo y la restauración:
   [en revisión](operations.md#runbook-una-tarea-en-revisión).
 - **El índice de eventos** retoma desde su cursor; si quedó más atrás de lo que conserva el RPC,
   anota el [hueco](operations.md#huecos).
+- **Los recibos firmados después** ya no constan, y siguen valiendo. Si la app los vuelve a pedir recibe
+  otros, con el ledger de ese momento.
+- **Los sobres cobrados después** siguen cobrados: lo dice la cadena. Si se repiten, la respuesta ya no
+  lleva la transacción (`txHash: null`).
 
 ## Actualización
 

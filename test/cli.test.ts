@@ -381,6 +381,23 @@ describe("raiz-relayer jobs", () => {
     expect(third?.attempts).toMatchObject([{ state: "expired", ledger: null }]);
   });
 
+  it("jobs settle no cierra un cobro como aplicado: si el sobre está pagado lo dice la cadena", () => {
+    const { file, env } = journalDb();
+    const db = openDatabase(file);
+    db.exec("UPDATE jobs SET kind = 'pocket_redeem' WHERE id = 3");
+    db.close();
+    const before = jobsOnDisk(file);
+    expect(cli(["jobs", "settle", "3", "--applied", "--ledger", "4365500"], env)).toEqual({
+      code: 1,
+      out: [],
+      err: [
+        "Error: la tarea #3 es el cobro de un sobre. Ciérrala con --not-applied, también si se aplicó o si no lo pudiste comprobar: si el sobre está pagado lo dirá la cadena, y el contrato no lo paga dos veces.",
+      ],
+    });
+    expect(jobsOnDisk(file)).toEqual(before);
+    expect(cli(["jobs", "settle", "3", "--not-applied"], env).code).toBe(0);
+  });
+
   it("jobs settle solo cierra tareas en revisión: con otra, o con una que no existe, sale con 1 y no cambia nada", () => {
     const { file, env } = journalDb();
     const before = jobsOnDisk(file);

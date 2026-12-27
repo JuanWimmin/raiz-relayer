@@ -8,6 +8,7 @@
  */
 import { StrKey } from "@stellar/stellar-sdk";
 import type { Level } from "../attest/policy.js";
+import { i128, u32 } from "./bytes.js";
 import { type PocketRef, addressBytes, pocketRefBytes } from "./ref.js";
 
 const DOMAIN = Buffer.from("RAIZ/POCKET/RECEIPT/v1", "ascii");
@@ -25,19 +26,6 @@ export interface Receipt {
   readonly level: Level;
   /** El ledger en el que se leyó el bolsillo. */
   readonly observedLedger: number;
-}
-
-function u32(value: number): Buffer {
-  const bytes = Buffer.alloc(4);
-  bytes.writeUInt32BE(value);
-  return bytes;
-}
-
-function i128(value: bigint): Buffer {
-  const bytes = Buffer.alloc(16);
-  bytes.writeBigInt64BE(value >> 64n);
-  bytes.writeBigUInt64BE(BigInt.asUintN(64, value), 8);
-  return bytes;
 }
 
 /** Los 264 bytes que se firman con Ed25519, sin pasarlos antes por un hash. */

@@ -80,6 +80,11 @@ export type ErrorCode =
   | "POCKET_NOT_FOUND"
   | "ATTESTATION_REJECTED"
   | "REVOCATION_LIST_UNAVAILABLE"
+  // Pago diferido: el sobre no vale para ese bolsillo, su llave ya pagó otro, o
+  // pasó el plazo para cobrarlo. Los tres son definitivos.
+  | "ENVELOPE_REJECTED"
+  | "ENVELOPE_CONFLICT"
+  | "ENVELOPE_EXPIRED"
   | "INTERNAL";
 
 export const HTTP_BY_CODE: Record<ErrorCode, number> = {
@@ -126,6 +131,9 @@ export const HTTP_BY_CODE: Record<ErrorCode, number> = {
   POCKET_NOT_FOUND: 404,
   ATTESTATION_REJECTED: 422,
   REVOCATION_LIST_UNAVAILABLE: 503,
+  ENVELOPE_REJECTED: 422,
+  ENVELOPE_CONFLICT: 409,
+  ENVELOPE_EXPIRED: 410,
   INTERNAL: 500,
 };
 
@@ -317,19 +325,39 @@ const SAC_ASSET_ERRORS: Record<number, { name: string; code: ErrorCode; text: ke
   13: { name: "TrustlineMissingError", code: "NO_TRUSTLINE", text: "noTrustline" },
 };
 
-function sacSpec(code: number, assetCode: string | undefined): ContractErrorSpec | undefined {
+/**
+ * Los del SAC al cobrar un sobre: de `pocket` sale el monto para el comercio y,
+ * aparte, el aporte para el Pool. El error no dice de quién es el saldo. Casi
+ * siempre es del comercio; de los otros dos lo es solo si el emisor lo congela o lo
+ * retira. Y una cuenta que no existe da el mismo #13 que una sin trustline.
+ */
+const SAC_MERCHANT_ERRORS: Record<number, ContractErrorSpec> = {
+  10: { name: "BalanceError", code: "CONTRACT_ERROR", message: "El monto no cabe en la trustline del comercio, o el emisor del activo retiró el saldo de los bolsillos." },
+  11: { name: "BalanceDeauthorizedError", code: "TRUSTLINE_DEAUTHORIZED", message: "El emisor del activo tiene congelado el saldo del comercio, el de los bolsillos o el del Pool." },
+  13: { name: "TrustlineMissingError", code: "NO_TRUSTLINE", message: "La cuenta del comercio no existe o no tiene trustline al activo del bolsillo." },
+};
+
+function sacSpec(code: number, context: ErrorContext | undefined): ContractErrorSpec | undefined {
+  const merchant = context?.payee === "merchant" ? SAC_MERCHANT_ERRORS[code] : undefined;
+  if (merchant !== undefined) return merchant;
   const asset = SAC_ASSET_ERRORS[code];
   if (asset === undefined) return SAC_ERRORS[code];
-  return { name: asset.name, code: asset.code, message: assetMessages(assetCode)[asset.text] };
+  return { name: asset.name, code: asset.code, message: assetMessages(context?.assetCode)[asset.text] };
 }
 
 /**
  * contracts/pocket/src/lib.rs — enum Error. Solo los de las funciones que llama
- * el relayer. `pocket` se despliega aparte de los cinco contratos y sus errores
- * no están en el archivo de vectores de los demás.
+ * el relayer, `status` y `redeem`. `pocket` se despliega aparte de los cinco
+ * contratos y sus errores no están en el archivo de vectores de los demás.
  */
 const POCKET_ERRORS: Record<number, ContractErrorSpec> = {
   601: { name: "PocketNotFound", code: "POCKET_NOT_FOUND", message: "No hay ningún bolsillo con ese identificador." },
+  604: { name: "InvalidAmount", code: "ENVELOPE_REJECTED", message: "El monto del sobre tiene que ser mayor que cero." },
+  607: { name: "KeyNotFound", code: "ENVELOPE_REJECTED", message: "El bolsillo no tiene una llave con ese índice." },
+  608: { name: "KeyUsed", code: "ENVELOPE_CONFLICT", message: "Esa llave del bolsillo ya pagó un sobre." },
+  609: { name: "AmountOverCap", code: "ENVELOPE_REJECTED", message: "El monto pasa del tope del bolsillo." },
+  610: { name: "RedeemExpired", code: "ENVELOPE_EXPIRED", message: "El plazo para cobrar los sobres de este bolsillo ya pasó." },
+  613: { name: "PaymentMismatch", code: "CONTRACT_ERROR", message: "El Pool no movió justo el monto y su aporte: el pago se deshizo." },
 };
 
 /**
@@ -451,14 +479,20 @@ function v2Spec(contract: V2Contract, code: number): ContractErrorSpec | undefin
 // Lo que la traducción necesita saber de la configuración
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** El esquema del despliegue y el código del activo del faucet. */
+/** El esquema del despliegue, el código del activo del faucet y, si no es el faucet, quién recibe el activo. */
 export interface ErrorContext {
   schema: 1 | 2;
   assetCode: string;
+  payee?: "merchant";
 }
 
 export function errorContext(config: { deploymentsSchema: 1 | 2; asset: { code: string } }): ErrorContext {
   return { schema: config.deploymentsSchema, assetCode: config.asset.code };
+}
+
+/** El del cobro de un sobre: el activo lo recibe un comercio. */
+export function redeemErrorContext(config: Parameters<typeof errorContext>[0]): ErrorContext {
+  return { ...errorContext(config), payee: "merchant" };
 }
 
 /** De dónde sale cada error de contrato o de pago: con eso se vuelve a traducir. */
@@ -482,7 +516,7 @@ export function mapContractError(
   context?: ErrorContext,
 ): RelayerError {
   let spec: ContractErrorSpec | undefined;
-  if (contract === "usdc_sac") spec = sacSpec(code, context?.assetCode);
+  if (contract === "usdc_sac") spec = sacSpec(code, context);
   else if (contract === "unknown") spec = undefined;
   else if (context?.schema === 2 && isV2Contract(contract)) spec = v2Spec(contract, code);
   else spec = TABLES[contract]?.[code];

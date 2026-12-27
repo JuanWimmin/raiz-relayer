@@ -13,12 +13,14 @@
  */
 import { Address, StrKey, nativeToScVal, scvSortedMap, xdr } from "@stellar/stellar-sdk";
 import { RelayerError } from "../errors.js";
+import type { RedeemEnvelopeInput } from "../types.js";
 
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
 /** Símbolos Soroban: [a-zA-Z0-9_], máximo 32 caracteres. */
 const SYMBOL_RE = /^[A-Za-z0-9_]{1,32}$/;
 const I32_MIN = -2_147_483_648;
 const I32_MAX = 2_147_483_647;
+const U32_MAX = 4_294_967_295;
 const I128_MIN = -(1n << 127n);
 const I128_MAX = (1n << 127n) - 1n;
 
@@ -71,6 +73,13 @@ export function i32ToScVal(n: number): xdr.ScVal {
   return xdr.ScVal.scvI32(n);
 }
 
+export function u32ToScVal(n: number): xdr.ScVal {
+  if (!Number.isInteger(n) || n < 0 || n > U32_MAX) {
+    throw new RelayerError("VALIDATION_ERROR", "Valor fuera del rango u32.", { value: String(n) });
+  }
+  return xdr.ScVal.scvU32(n);
+}
+
 export function boolToScVal(b: boolean): xdr.ScVal {
   return xdr.ScVal.scvBool(b);
 }
@@ -111,6 +120,18 @@ export function merchantDataToScVal(d: MerchantDataArgs): xdr.ScVal {
     entry("name", stringToScVal(d.name)),
     entry("verified", boolToScVal(d.verified)),
   ]);
+}
+
+/** Los argumentos de `redeem` de `pocket`, en su orden. */
+export function redeemToScVals({ pocketId, keyIndex, merchant, amount, contribute, signature }: RedeemEnvelopeInput): xdr.ScVal[] {
+  return [
+    bytes32ToScVal(bytes32FromHex(pocketId)),
+    u32ToScVal(keyIndex),
+    addressToScVal(merchant),
+    i128ToScVal(amount),
+    boolToScVal(contribute),
+    xdr.ScVal.scvBytes(new Uint8Array(Buffer.from(signature, "hex"))),
+  ];
 }
 
 /** Claves (Symbol) de un scvMap en el orden en que están almacenadas. Para tests. */

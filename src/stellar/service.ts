@@ -36,7 +36,7 @@ import {
   type xdr,
 } from "@stellar/stellar-sdk";
 import type { Config } from "../config.js";
-import { RelayerError, assetMessages, errorContext, withErrorContext } from "../errors.js";
+import { type ErrorContext, RelayerError, assetMessages, errorContext, redeemErrorContext, withErrorContext } from "../errors.js";
 import { createResolver } from "../journal/resolve.js";
 import type { Journal } from "../journal/store.js";
 import type { Logger } from "../logger.js";
@@ -49,6 +49,7 @@ import type {
   HealthSnapshot,
   IssueCredentialInput,
   MintResidentInput,
+  RedeemEnvelopeInput,
   RegisterMerchantInput,
   RegisterMerchantV2Input,
   RegisterTerritoryInput,
@@ -67,6 +68,7 @@ import {
   i128ToScVal,
   i32ToScVal,
   merchantDataToScVal,
+  redeemToScVals,
   stringToScVal,
   stroopsToDecimal,
   symbolToScVal,
@@ -75,6 +77,7 @@ import {
   VERIFIED_PROTOCOL,
   assertCanIssueCredential,
   assertCanMintResident,
+  assertCanRedeem,
   assertCanRevokeCredential,
   chainHistory,
   contractExists,
@@ -180,7 +183,7 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
   const run = (
     spec: SubmitSpec,
     hooks: ServiceHooks | undefined,
-    resultExtras?: Record<string, string>,
+    { resultExtras, errors = errorCtx }: { resultExtras?: Record<string, string>; errors?: ErrorContext } = {},
   ): Promise<SubmitResult> => {
     const label = spec.label ?? spec.kind;
     // Capacidad ANTES del hook: afterPreflight consume el cupo de rate-limit,
@@ -214,9 +217,14 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
         // un `.catch` de la cola, para no añadir un salto de promesa: el orden
         // entre esta respuesta y la resolución del sobre en segundo plano no
         // cambia.
-        throw withErrorContext(e, errorCtx);
+        throw withErrorContext(e, errors);
       }
     }, label);
+  };
+
+  const pocketContract = (): string => {
+    if (config.pocket === undefined) throw new RelayerError("INTERNAL", "Este relayer no tiene ningún contrato `pocket` configurado.");
+    return config.pocket.contract;
   };
 
   const assertAddress = (address: string): { isContract: boolean } => {
@@ -402,7 +410,7 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
 
       // Lo que la respuesta añade al hash y al ledger se sabe ya: va con la tarea.
       const extras = { amountStroops: amount.toString(), asset: assetName, method };
-      const result = await run(spec, hooks, extras);
+      const result = await run(spec, hooks, { resultExtras: extras });
       return { ...result, ...extras };
     },
 
@@ -418,9 +426,17 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
       return run(sorobanSpec(config.contracts.pool, "redeem_from_vault", [addressToScVal(signerAccount), barrio, shares]), hooks);
     },
 
-    async pocketStatus(pocketId: string): Promise<PocketReading | undefined> {
-      if (config.pocket === undefined) throw new RelayerError("INTERNAL", "Este relayer no tiene ningún contrato `pocket` configurado.");
-      return readPocket(clients.rpc, config, config.pocket.contract, pocketId, logger);
+    async pocketStatus(pocketId: string): Promise<PocketReading> {
+      return readPocket(clients.rpc, config, pocketContract(), pocketId, logger);
+    },
+
+    async redeemEnvelope(input: RedeemEnvelopeInput, hooks?: ServiceHooks): Promise<SubmitResult> {
+      // `redeem` no autoriza a nadie: vale la firma del sobre, y la cuenta
+      // firmante solo paga la comisión.
+      const contract = pocketContract();
+      const args = redeemToScVals(input);
+      await assertCanRedeem(clients.rpc, config, contract, args, logger);
+      return run(sorobanSpec(contract, "redeem", args), hooks, { errors: redeemErrorContext(config) });
     },
 
     async health(): Promise<HealthSnapshot> {

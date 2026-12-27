@@ -32,6 +32,7 @@ contratos por su cuenta no está aquí.
 | `POST /v1/operator/territories` (esquema 2) | el id y el nombre de un territorio; la firma del operador | el id y el nombre, en la tarea y en su sobre firmado, hasta que la tarea se borra; el evento de auditoría, con el id de la llave y del territorio, **sin** el nombre | el territorio y su nombre, en el contrato Pool: público |
 | `POST /v1/operator/credentials/revoke` (esquema 2) | una dirección; la firma del operador | la dirección, el territorio de su credencial y cuándo se emitió, en la tarea y en su sobre firmado, hasta que la tarea se borra; los dos eventos de auditoría (aceptada y aplicada), con el id de la llave, eso mismo y la transacción | la revocación de la credencial de esa dirección, en el contrato Governance: pública |
 | `POST /v1/pockets/:id/receipts` (esquema 2) | el identificador de un bolsillo y el paquete con la atestación de sus llaves: certificados que da el teléfono, con su versión de Android y sus parches | los recibos: el bolsillo, y de cada llave el índice, el nivel y la firma. **No** el paquete ni nada de los certificados | nada |
+| `POST /v1/envelopes` (esquema 2) | los campos de un sobre del pago diferido: el bolsillo, la llave, el comercio, el monto, si lleva aporte y la firma | el bolsillo y la llave en la tarea, y todos en su transacción firmada, hasta que la tarea se borra. Después, el digest del sobre y la transacción que lo cobró | el pago al comercio, en el contrato `pocket` y en el Pool: público |
 | Cualquiera | la IP de la conexión y la cabecera `idempotency-key`, si la manda | el seudónimo del día de la IP; la `idempotency-key`, en la tarea | nada |
 
 La `idempotency-key` la elige el cliente y se guarda tal cual mientras dure la tarea: no conviene
@@ -46,7 +47,7 @@ esa máquina o a un respaldo.
 |---|---|---|---|
 | `quota_windows` | Un contador por cupo y por a quién se le cuenta | La dirección de Stellar (cupo del faucet por dirección) o el seudónimo del día de una IP. Los contadores globales y los de una llave del operador no llevan nada de nadie | Hasta que vence su ventana: diez minutos, una hora o el día UTC, más la hora que puede tardar la purga |
 | `daily_salts` | La sal con la que se calculan los seudónimos de cada día | Con ella se puede deshacer un seudónimo de ese día | Dos días: la de hoy y la de ayer |
-| `jobs` | Una fila por operación aceptada: el tipo, la entrada ya validada, la huella de la petición (un hash), la `idempotency-key`, el estado y el resultado. En un canje y en la revocación de una credencial, también el contrato Governance contra el que se hacen | La dirección; en el registro de un comercio con el esquema 1, su nombre, categoría y coordenadas; con el esquema 2, la categoría, el territorio y el consentimiento, **sin** el nombre ni las coordenadas; en un canje, el id de la invitación y la dirección, nunca el código; en la revocación de una credencial, la dirección, su territorio y cuándo se emitió. En el alta de un territorio, su id y su nombre (no son de personas) | 24 h desde que la tarea termina (`IDEMPOTENCY_TTL_MS`). Las abiertas y las que están en revisión no se borran solas |
+| `jobs` | Una fila por operación aceptada: el tipo, la entrada ya validada, la huella de la petición (un hash), la `idempotency-key`, el estado y el resultado. En un canje y en la revocación de una credencial, también el contrato Governance contra el que se hacen | La dirección; en el registro de un comercio con el esquema 1, su nombre, categoría y coordenadas; con el esquema 2, la categoría, el territorio y el consentimiento, **sin** el nombre ni las coordenadas; en un canje, el id de la invitación y la dirección, nunca el código; en la revocación de una credencial, la dirección, su territorio y cuándo se emitió. En el cobro de un sobre, el bolsillo y la llave. En el alta de un territorio, su id y su nombre (no son de personas) | 24 h desde que la tarea termina (`IDEMPOTENCY_TTL_MS`). Las abiertas y las que están en revisión no se borran solas |
 | `job_attempts` | Cada sobre firmado, con su hash y su número de secuencia | Lo mismo que su tarea: el sobre lleva los argumentos de la operación. En el registro de un comercio con el esquema 2, también el nombre y las coordenadas, que la tarea no guarda | Se borra con su tarea |
 | `invites` | Por invitación: el hash del código, el territorio, el lote, la llave que la emitió, sus fechas y su estado; si se canjeó, la dirección, la transacción y el ledger | Que una dirección canjeó una invitación de un territorio (lo mismo que dice la cadena) | No se borra |
 | `operator_keys` | El id y la clave pública de cada llave del operador, y si está retirada | Nada: son claves públicas | No se borra |
@@ -54,6 +55,7 @@ esa máquina o a un respaldo.
 | `audit_events` | Altas y retiros de llaves del operador, emisiones, revocaciones, reservas, canjes, liberaciones, rechazos de códigos que existen, peticiones del operador rechazadas, altas de territorios aceptadas, registros y bajas de comercios aceptados (v2), revocaciones de credenciales aceptadas y aplicadas (v2) y cierres manuales de tareas, encadenados. El canje y la revocación aplicada llevan además el contrato Governance contra el que se hicieron | El id de la llave que firmó; en un canje, la dirección y la transacción; en un registro o una baja de un comercio, su dirección (y en el registro, el territorio y el hash del consentimiento); en la revocación de una credencial, la dirección, su territorio, cuándo se emitió y la transacción. De un rechazo, **no** la dirección que lo intentó. Nunca un código ni su hash, ni el nombre ni las coordenadas de un comercio | No se borra, y la tabla no admite `UPDATE` ni `DELETE` |
 | `event_sources`, `events`, `event_gaps` | Los pagos del Pool y las ejecuciones del Treasury, tal como están en la red, y los tramos que no se pudieron leer. Con un despliegue v2, también las credenciales que emite y revoca Governance | De un pago: el comercio, el monto (en v2, el precio, el aporte y si estaba encendido), la propina en v1, el territorio y el hash de la transacción, **sin la dirección de quien pagó** (en la red, una transacción v1 sí la dice). De una ejecución: la propuesta, el monto y el destinatario. De una credencial: la dirección del residente, su territorio y la fecha de emisión; no sale por ninguna ruta | No se borra |
 | `pocket_receipts` | Los recibos del pago diferido que firmó el relayer, uno por llave de cada bolsillo: el contrato, el bolsillo, la clave que lo firmó, el nivel, el ledger en el que se leyó, la firma y cuándo | El identificador del bolsillo lleva a la transacción que lo abrió, y con ella a la cuenta que puso los fondos. En la red son públicas las dos | No se borra |
+| `pocket_settlements` | Los sobres del pago diferido que cobró el relayer: el digest de cada uno, la transacción, el ledger y cuándo | La transacción dice el bolsillo, el comercio y el monto. En la red es pública | No se borra |
 | `schema_migrations` | Qué migraciones se aplicaron, con su checksum | Nada | No se borra |
 
 Lo vencido lo borra una pasada de mantenimiento, al arrancar y después cada hora, haya tráfico o
@@ -65,9 +67,9 @@ misma pasada vacía el WAL.
 purga. Lo mismo una base dañada que `restore` apartó (`<base>.damaged-<fecha>`, con su `-wal` y su
 `-shm`). Quien quiera mantener esos plazos tiene que borrar las suyas.
 
-**Lo que no se borra** —invitaciones, auditoría, índice de eventos y recibos— es el registro de a
-quién se le emitió una credencial y con qué invitación (con v2, también a quién se le revocó), una
-copia de eventos que ya son públicos y qué recibos firmó el relayer. No hay
+**Lo que no se borra** —invitaciones, auditoría, índice de eventos, recibos y cobros— es el registro de
+a quién se le emitió una credencial y con qué invitación (con v2, también a quién se le revocó), una
+copia de eventos que ya son públicos, qué recibos firmó el relayer y qué sobres cobró. No hay
 un procedimiento para borrar la fila de una persona: la tabla de auditoría no lo admite, y la
 credencial seguiría en la cadena.
 
@@ -118,6 +120,10 @@ busca además en la auditoría y en la base (TM-V2-02, en el [modelo de amenazas
 De los recibos de un bolsillo el log lleva los niveles y los avisos, y no dice qué bolsillo es. Su
 identificador lleva a la cuenta que lo abrió, y al lado del seudónimo de la IP diría desde qué red
 se conecta. Hay un test que lo busca (TM-LOG-01).
+
+El cobro de un sobre deja el hash de su transacción, como los demás envíos. No dice de qué petición
+es, ni qué bolsillo, qué comercio o qué sobre. Pero el hash es público, y en un explorador están los
+tres; y con poco tráfico, la hora basta para saber qué petición lo pidió.
 
 ### Lo que esto no es
 

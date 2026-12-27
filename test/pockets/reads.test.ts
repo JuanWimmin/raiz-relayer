@@ -70,11 +70,11 @@ describe("readPocket", () => {
     expect(logs.text()).toContain("archivada");
   });
 
-  it("PocketNotFound (#601) es que no existe; cualquier otro fallo sube tal cual", async () => {
+  it("si el bolsillo no existe lo dice el contrato; cualquier otro fallo sube tal cual", async () => {
     const { config, contract } = configWithPocket();
     const read = (sim: SimResponse) => readPocket(asRpc(scripted(sim)), config, contract, POCKET_ID);
-    expect(await read(contractError(601))).toBeUndefined();
-    await expect(read(contractError(607))).rejects.toMatchObject({ code: "CONTRACT_ERROR", details: { contract: "pocket", contractCode: 607 } });
+    await expect(read(contractError(601))).rejects.toMatchObject({ code: "POCKET_NOT_FOUND", details: { contract: "pocket", contractCode: 601 } });
+    await expect(read(contractError(699))).rejects.toMatchObject({ code: "CONTRACT_ERROR", details: { contract: "pocket", contractCode: 699 } });
     await expect(read(simFailed("HostError: Error(Budget, ExceededLimit)"))).rejects.toMatchObject({ code: "TX_FAILED" });
     // El 601 de otro contrato no dice nada del bolsillo.
     const other = simFailed(`HostError: Error(Contract, #601)\n\nEvent log (newest first):\n   0: [Diagnostic Event] contract:${newContract()}, topics:[error, Error(Contract, #601)], data:"x"\n`);
@@ -97,7 +97,7 @@ describe("el servicio", () => {
     const { config, contract } = configWithPocket();
     const { logger } = captureLogs();
     const rpc = scripted(returning(real));
-    expect((await realService(config, logger, rpc).pocketStatus(POCKET_ID))?.ledger).toBe(LEDGER);
+    expect((await realService(config, logger, rpc).pocketStatus(POCKET_ID)).ledger).toBe(LEDGER);
     expect(rpc.calls[0]?.contract).toBe(contract);
     await expect(realService(testConfig(), logger, scripted()).pocketStatus(POCKET_ID)).rejects.toMatchObject({ code: "INTERNAL" });
   });

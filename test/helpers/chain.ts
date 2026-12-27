@@ -81,8 +81,15 @@
  * los roles. Recuerda las credenciales vigentes (`credentials`) y las que
  * emitió o revocó un sobre aplicado en esta red (`issued`, `revoked`); un sobre
  * que el contrato rechazaría se aplica con fallo.
+ *
+ * El contrato del pago diferido, `pocket`, va aparte (`pocket`,
+ * helpers/fakePocket.ts), con los comercios de este Pool.
+ *
+ * Una cuenta de `broke` no puede pagar la comisión: su envío recibe
+ * txInsufficientBalance, que stellar-core mira después de la secuencia.
  */
 import { Account, Address, Keypair, StrKey, type Transaction, rpc as sdkRpc, scvSortedMap, xdr } from "@stellar/stellar-sdk";
+import { FakePocket, type RedeemCall, redeemCallOf } from "./fakePocket.js";
 import { simFailed, simOk } from "./sim.js";
 
 export type Behavior = "ok" | "fail" | "never" | "expire";
@@ -149,6 +156,8 @@ export interface ChainTx {
   merchant: MerchantCall | undefined;
   /** Si el sobre llama a `issue_credential` o a `revoke_credential` (Governance de v2), con qué argumentos. */
   credential: CredentialCall | undefined;
+  /** Si la transacción cobra un sobre de `pocket`, cuál. */
+  redeem: RedeemCall | undefined;
   /** El sobre tal como llegó. */
   envelope: Transaction;
 }
@@ -430,6 +439,10 @@ export class FakeChain {
   /** El admin y el Treasury que devuelve `config()`: nadie los usa, pero la respuesta los lleva. */
   private readonly governanceAdmin = Keypair.random().publicKey();
   private readonly treasury = StrKey.encodeContract(Buffer.alloc(32, 7));
+  /** El contrato del pago diferido. */
+  readonly pocket = new FakePocket();
+  /** Cuentas sin XLM para la comisión. */
+  readonly broke = new Set<string>();
   /** Simulaciones atendidas. */
   simulations = 0;
   /** Las transacciones que se simularon, en orden. */
@@ -506,6 +519,9 @@ export class FakeChain {
       }
       // Los comercios del Pool de v2: el contrato rechaza lo mismo que su simulación.
       if (tx.merchant !== undefined && tx.state === "applied_ok" && this.merchantRejection(tx.merchant) !== undefined) {
+        tx.state = "applied_fail";
+      }
+      if (tx.redeem !== undefined && tx.state === "applied_ok" && !this.pocket.redeem(tx.redeem, this.ledger, this.merchants, tx.hash)) {
         tx.state = "applied_fail";
       }
       if (tx.state === "applied_ok" && tx.merchant?.fn === "register_merchant") {
@@ -624,6 +640,8 @@ export class FakeChain {
       const held = this.credentials.get(credential.resident);
       if (credential.fn === "get_credential" && held !== undefined) return simReturning(credentialScVal(credential.resident, held));
     }
+    const pocket = this.pocket.simulate(tx, this.ledger, this.merchants);
+    if (pocket !== undefined) return pocket;
     if (isConfigCall(tx)) {
       // Sin operador propio, el de Governance es la cuenta desde la que se lee: la del relayer.
       return simReturning(governanceConfigScVal({ admin: this.governanceAdmin, operator: this.governanceOperator ?? tx.source, treasury: this.treasury }));
@@ -666,6 +684,7 @@ export class FakeChain {
         territory: registrationOf(tx),
         merchant: merchantChangeOf(tx),
         credential: credentialWriteOf(tx),
+        redeem: redeemCallOf(tx),
         envelope: tx,
       };
       this.txs.set(hash, known);
@@ -693,6 +712,9 @@ export class FakeChain {
     } else if (known.sequence !== this.sequence + 1n) {
       if (known.state === "lost") known.state = "rejected";
       answer = error(xdr.TransactionResultResult.txBadSeq());
+    } else if (this.broke.has(tx.source)) {
+      if (known.state === "lost") known.state = "rejected";
+      answer = error(xdr.TransactionResultResult.txInsufficientBalance());
     } else {
       known.state = "waiting";
       answer = { ...base, status: "PENDING" };

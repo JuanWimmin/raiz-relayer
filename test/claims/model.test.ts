@@ -45,9 +45,7 @@ describe("el archivo de afirmaciones", () => {
       "TM-V2-14",
       "TM-V2-15",
       ...Array.from({ length: 5 }, (_, i) => `TM-V2-${21 + i}`),
-      "TM-PKT-26",
-      "TM-PKT-27",
-      "TM-PKT-28",
+      ...Array.from({ length: 10 }, (_, i) => `TM-PKT-${20 + i}`),
     ]);
   });
 });

@@ -3,6 +3,7 @@
  * La capa HTTP SOLO conoce `StellarService`; los tests de rutas inyectan un
  * servicio falso que implementa esta interfaz.
  */
+import type { SignedEnvelope } from "./pockets/envelope.js";
 import type { PocketReading } from "./pockets/status.js";
 
 export const MERCHANT_CATEGORIES = [
@@ -112,6 +113,12 @@ export interface VaultRedeemInput {
   shares: bigint;
 }
 
+/** El cobro de un sobre del pago diferido (`redeem` de `pocket`). */
+export interface RedeemEnvelopeInput extends SignedEnvelope {
+  /** hex de 64 chars (BytesN<32>). */
+  pocketId: string;
+}
+
 export interface HealthSnapshot {
   protocolVersion: number;
   latestLedger: number;
@@ -205,8 +212,15 @@ export interface StellarService {
   faucet(input: FaucetInput, hooks?: ServiceHooks): Promise<FaucetResult>;
   vaultDeposit(input: VaultDepositInput, hooks?: ServiceHooks): Promise<SubmitResult>;
   vaultRedeem(input: VaultRedeemInput, hooks?: ServiceHooks): Promise<SubmitResult>;
-  /** Solo con un `pocket` configurado: un bolsillo como está en la cadena, o `undefined` si no existe. No firma nada. */
-  pocketStatus(pocketId: string): Promise<PocketReading | undefined>;
+  /** Solo con un `pocket` configurado: un bolsillo como está en la cadena. POCKET_NOT_FOUND si no existe. No firma nada. */
+  pocketStatus(pocketId: string): Promise<PocketReading>;
+  /**
+   * Solo con un `pocket` configurado: cobra el sobre con `redeem`, y la cuenta
+   * firmante paga la comisión. Lectura previa: la misma llamada, que dice si el
+   * contrato lo paga (el comercio puede no estar registrado, o no tener
+   * trustline). La firma del sobre la comprueba antes quien llama.
+   */
+  redeemEnvelope(input: RedeemEnvelopeInput, hooks?: ServiceHooks): Promise<SubmitResult>;
   /** Lanza RelayerError(RPC_UNREACHABLE) si el RPC/Horizon no responden. */
   health(): Promise<HealthSnapshot>;
   /** Jobs esperando o en curso en la cola serializada. */

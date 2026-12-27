@@ -26,7 +26,7 @@
  */
 import { Address, BASE_FEE, Contract, Keypair, NotFoundError, StrKey, TransactionBuilder, rpc as sdkRpc, xdr, type Horizon } from "@stellar/stellar-sdk";
 import type { AssetConfig, Config } from "../config.js";
-import { RelayerError, errorContext, mapContractError, parseContractError, withErrorContext } from "../errors.js";
+import { type ErrorContext, RelayerError, errorContext, mapContractError, parseContractError, redeemErrorContext, withErrorContext } from "../errors.js";
 import type { ChainHistory } from "../journal/resolve.js";
 import type { Logger } from "../logger.js";
 import { type PocketReading, pocketFromScVal } from "../pockets/status.js";
@@ -311,6 +311,31 @@ async function simulateCall(
 }
 
 /**
+ * Por qué no saldría la llamada que se simuló, o `undefined` si saldría. Es el
+ * error que daría el envío, que vuelve a simular: entre una y otra puede cambiar
+ * el estado.
+ */
+function refusalIn(
+  sim: sdkRpc.Api.SimulateTransactionResponse,
+  config: Config,
+  contractId: string,
+  method: string,
+  logger: Logger | undefined,
+  context: ErrorContext = errorContext(config),
+): RelayerError | undefined {
+  if (sdkRpc.Api.isSimulationRestore(sim)) {
+    logger?.warn({ contractId }, `${method} (lectura previa): requiere restaurar entradas archivadas`);
+    return new RelayerError(
+      "RESTORE_REQUIRED",
+      "Alguna entrada del ledger que usa esta operación tiene el TTL vencido y debe restaurarse antes (ver runbook).",
+      { contractId },
+    );
+  }
+  if (!sdkRpc.Api.isSimulationError(sim)) return undefined;
+  return withErrorContext(simulationErrorToRelayerError(sim, contractId, config, logger, `${method} (lectura previa)`), context);
+}
+
+/**
  * Lectura previa de `Governance.mint_resident`: simula la MISMA llamada que
  * después firmará la cola. Si el contrato la rechazaría, lanza aquí el error
  * que daría el envío: ALREADY_RESIDENT si la dirección ya tiene su credencial,
@@ -329,18 +354,8 @@ export async function assertCanMintResident(
 ): Promise<void> {
   const governance = config.contracts.governance;
   const sim = await simulateCall(rpc, config, governance, "mint_resident", args, logger);
-  if (sdkRpc.Api.isSimulationRestore(sim)) {
-    logger?.warn({ contractId: governance }, "mint_resident (lectura previa): requiere restaurar entradas archivadas");
-    throw new RelayerError(
-      "RESTORE_REQUIRED",
-      "Alguna entrada del ledger que usa esta operación tiene el TTL vencido y debe restaurarse antes (ver runbook).",
-      { contractId: governance },
-    );
-  }
-  if (sdkRpc.Api.isSimulationError(sim)) {
-    const error = simulationErrorToRelayerError(sim, governance, config, logger, "mint_resident (lectura previa)");
-    throw withErrorContext(error, errorContext(config));
-  }
+  const refusal = refusalIn(sim, config, governance, "mint_resident", logger);
+  if (refusal !== undefined) throw refusal;
 }
 
 // ─── Credenciales de residente de v2 (Governance) ───────────────────────────
@@ -362,8 +377,6 @@ export const TERRITORY_ADMIN_MESSAGE = "Las credenciales de este territorio las 
 /** El operador de Governance ya no es la cuenta del relayer: está mal configurado. */
 export const OPERATOR_CHANGED_MESSAGE =
   "El operador de Governance ya no es la cuenta de este relayer: no puede emitir ni revocar credenciales hasta que quien lo opera corrija su configuración.";
-
-const RESTORE_MESSAGE = "Alguna entrada del ledger que usa esta operación tiene el TTL vencido y debe restaurarse antes (ver runbook).";
 
 /** Un contrato devolvió algo que no tiene la forma de su interfaz. No debería pasar: va al log como error. */
 function unexpectedReply(contractId: string, method: string, logger: Logger | undefined): RelayerError {
@@ -491,13 +504,9 @@ async function assertCredentialCall(
 ): Promise<void> {
   const governance = config.contracts.governance;
   const sim = await simulateCall(rpc, config, governance, method, args, logger);
-  if (sdkRpc.Api.isSimulationRestore(sim)) {
-    logger?.warn({ contractId: governance }, `${method} (lectura previa): requiere restaurar entradas archivadas`);
-    throw new RelayerError("RESTORE_REQUIRED", RESTORE_MESSAGE, { contractId: governance });
-  }
-  if (!sdkRpc.Api.isSimulationError(sim)) return;
-  const error = withErrorContext(simulationErrorToRelayerError(sim, governance, config, logger, `${method} (lectura previa)`), errorContext(config));
-  throw error.code === "NOT_ISSUING_AUTHORITY" ? await notIssuingAuthority(rpc, config, error, territoryId, logger) : error;
+  const refusal = refusalIn(sim, config, governance, method, logger);
+  if (refusal === undefined) return;
+  throw refusal.code === "NOT_ISSUING_AUTHORITY" ? await notIssuingAuthority(rpc, config, refusal, territoryId, logger) : refusal;
 }
 
 /**
@@ -582,15 +591,13 @@ export function territoryExists(rpc: RpcLike, config: Config, territoryId: strin
 
 /**
  * Un bolsillo y el ledger en el que se leyó: simula `status(pocket_id)` de
- * `pocket`. PocketNotFound (#601) → `undefined`. Si alguna entrada está
- * archivada, el bolsillo existe y la simulación lo devuelve igual.
+ * `pocket`. Si no existe, POCKET_NOT_FOUND. Si alguna entrada está archivada,
+ * existe y la simulación lo devuelve igual.
  */
-export async function readPocket(rpc: RpcLike, config: Config, contract: string, pocketId: string, logger?: Logger): Promise<PocketReading | undefined> {
+export async function readPocket(rpc: RpcLike, config: Config, contract: string, pocketId: string, logger?: Logger): Promise<PocketReading> {
   const sim = await simulateCall(rpc, config, contract, "status", [bytes32ToScVal(bytes32FromHex(pocketId))], logger);
   if (sdkRpc.Api.isSimulationError(sim)) {
-    const error = withErrorContext(simulationErrorToRelayerError(sim, contract, config, logger, "status"), errorContext(config));
-    if (error.code === "POCKET_NOT_FOUND") return undefined;
-    throw error;
+    throw withErrorContext(simulationErrorToRelayerError(sim, contract, config, logger, "status"), errorContext(config));
   }
   if (sdkRpc.Api.isSimulationRestore(sim)) {
     logger?.warn({ contractId: contract }, "status: entrada archivada (TTL vencido); se lee igual");
@@ -598,6 +605,18 @@ export async function readPocket(rpc: RpcLike, config: Config, contract: string,
   const pocket = pocketFromScVal(sim.result?.retval);
   if (pocket === undefined) throw unexpectedReply(contract, "status", logger);
   return { pocket, ledger: sim.latestLedger };
+}
+
+/**
+ * Lectura previa del cobro de un sobre, con los argumentos que se van a firmar.
+ * Con el sobre ya comprobado contra el bolsillo, lo que puede faltar es cosa del
+ * comercio: estar en el Pool (MERCHANT_NOT_FOUND) y poder recibir el activo
+ * (NO_TRUSTLINE, TRUSTLINE_DEAUTHORIZED…).
+ */
+export async function assertCanRedeem(rpc: RpcLike, config: Config, contract: string, args: xdr.ScVal[], logger?: Logger): Promise<void> {
+  const sim = await simulateCall(rpc, config, contract, "redeem", args, logger);
+  const refusal = refusalIn(sim, config, contract, "redeem", logger, redeemErrorContext(config));
+  if (refusal !== undefined) throw refusal;
 }
 
 /**
