@@ -53,6 +53,7 @@
     { "id": "TM-PKT-26", "group": "pago diferido", "claim": "Los recibos se firman solo para un bolsillo que está en la cadena, con el paquete que se anotó al abrirlo y con sus claves en su orden: sin el bolsillo, o con un paquete, una clave o un índice cambiados, no se firma ninguno" },
     { "id": "TM-PKT-27", "group": "pago diferido", "claim": "El verificador da nivel A, nivel B o rechazado a cada vector de una raíz de prueba: límite impuesto por el hardware, por Android o ausente, reto de otro bolsillo, raíz ajena, certificado vencido, llave revocada y otra app" },
     { "id": "TM-PKT-28", "group": "pago diferido", "claim": "Las cadenas reales de los teléfonos de prueba dan su nivel con las raíces de Google, y se rechazan sin límite, para otro bolsillo, para otra app, vencidas y revocadas" },
-    { "id": "TM-PKT-29", "group": "pago diferido", "claim": "Si tres transacciones de una llave fallan en la cadena sin que pague, no se manda otra en 24 h, y los sobres de las demás llaves se siguen cobrando" }
+    { "id": "TM-PKT-29", "group": "pago diferido", "claim": "Si tres transacciones de una llave fallan en la cadena sin que pague, no se manda otra en 24 h, y los sobres de las demás llaves se siguen cobrando" },
+    { "id": "TM-PKT-30", "group": "pago diferido", "claim": "Con `raiz-relayer redeem` se cobra un sobre sin ningún relayer, desde cualquier cuenta con XLM y con las mismas comprobaciones, y la clave de esa cuenta no pasa por la orden" }
   ]
 }

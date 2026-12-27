@@ -32,10 +32,14 @@ export interface PocketVectors {
     valid: (EnvelopeVector & {
       digest: string;
       receipt: { level: "A" | "B"; observedLedger: number; statement: string; signature: string };
+      /** El texto del código QR: el sobre y el recibo. */
+      container: string;
     })[];
     /** Sobres que el contrato rechaza por su firma. `message` es lo que rearma con esos campos. */
     invalid: (EnvelopeVector & { why: string })[];
   };
+  /** Códigos QR que quien comprueba sin señal tiene que rechazar, y por qué. */
+  containers: { invalid: { name: string; reason: string; container: string }[] };
 }
 
 export interface EnvelopeVector {

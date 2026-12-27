@@ -189,8 +189,8 @@ Opcionales (default entre paréntesis):
 
 | Variable | Default | Significado |
 |---|---|---|
-| `RPC_URL` | `https://soroban-testnet.stellar.org` | Soroban RPC |
-| `HORIZON_URL` | `https://horizon-testnet.stellar.org` | Horizon (preflights de cuenta/trustline/balance) |
+| `RPC_URL` | `https://soroban-testnet.stellar.org` | Soroban RPC. Solo `https` |
+| `HORIZON_URL` | `https://horizon-testnet.stellar.org` | Horizon (preflights de cuenta/trustline/balance). Solo `https` |
 | `PORT` / `HOST` | `8080` / `0.0.0.0` | Escucha HTTP |
 | `FAUCET_AMOUNT_STROOPS` | `200000000` | Monto del faucet (20 USDC, 7 decimales) |
 | `RATE_FAUCET_PER_ADDRESS_MINUTES` | `10` | Ventana por address del faucet |

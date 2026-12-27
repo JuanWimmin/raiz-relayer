@@ -1121,6 +1121,8 @@ Antes de firmar ninguna transacción, el relayer comprueba que:
 - **No tiene cupo diario**, solo el de por IP y minuto. Pero si tres transacciones de una llave fallan
   en la cadena sin que la llave pague, el relayer no manda otra hasta que pasen 24 h desde la primera:
   `429 RATE_LIMITED`. Cada una le cuesta una comisión. Mientras tanto, el sobre se cobra con otra cuenta.
+- **No hace falta un relayer:** el mismo sobre se cobra [desde una
+  terminal](operations.md#cobrar-un-sobre-desde-una-terminal), con cualquier cuenta que tenga XLM.
 - **Existe** con un despliegue de esquema 2 y el archivo de `pocket`
   ([`POCKET_DEPLOYMENT_FILE`](deployment.md#el-contrato-del-pago-diferido-pocket_deployment_file)).
   Sin él, `404 NOT_FOUND`.

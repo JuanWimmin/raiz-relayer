@@ -24,7 +24,7 @@
  * mismo con los dos esquemas aunque cambie su número (MerchantNotFound es el
  * #4 del Pool de v1 y el #104 del de v2).
  */
-import { Address, BASE_FEE, Contract, Keypair, NotFoundError, StrKey, TransactionBuilder, rpc as sdkRpc, xdr, type Horizon } from "@stellar/stellar-sdk";
+import { Address, Contract, Keypair, NotFoundError, StrKey, type Transaction, TransactionBuilder, rpc as sdkRpc, xdr, type Horizon } from "@stellar/stellar-sdk";
 import type { AssetConfig, Config } from "../config.js";
 import { type ErrorContext, RelayerError, errorContext, mapContractError, parseContractError, redeemErrorContext, withErrorContext } from "../errors.js";
 import type { ChainHistory } from "../journal/resolve.js";
@@ -273,19 +273,22 @@ export async function contractExists(rpc: ContractRpcLike, address: string, logg
   }
 }
 
+/** Lo que se ofrece por incluir una llamada a un contrato, en stroops, además de los recursos. */
+export const SOROBAN_FEE = "500000";
+
 /**
  * Simula una llamada a un contrato desde la cuenta firmante, sin firmar ni enviar
  * nada. Un fallo de red sale como RPC_UNREACHABLE; qué significa la respuesta lo
  * decide quien llama.
  */
-async function simulateCall(
+async function simulateTx(
   rpc: RpcLike,
   config: Config,
   contractId: string,
   method: string,
   args: xdr.ScVal[],
   logger?: Logger,
-): Promise<sdkRpc.Api.SimulateTransactionResponse> {
+): Promise<{ tx: Transaction; sim: sdkRpc.Api.SimulateTransactionResponse }> {
   let account;
   try {
     account = await rpc.getAccount(config.signerAccount);
@@ -294,13 +297,12 @@ async function simulateCall(
     logger?.warn({ stage, err: errorMessage(e) }, "rpc: fallo de red");
     throw new RelayerError("RPC_UNREACHABLE", "No se pudo contactar con el RPC de Stellar (getAccount).", { stage });
   }
-  // Solo se simula: la fee y la secuencia no importan, pero la tx debe ser válida.
-  const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: config.networkPassphrase })
+  const tx = new TransactionBuilder(account, { fee: SOROBAN_FEE, networkPassphrase: config.networkPassphrase })
     .addOperation(new Contract(contractId).call(method, ...args))
     .setTimeout(config.txTimeoutSeconds)
     .build();
   try {
-    return await rpc.simulateTransaction(tx);
+    return { tx, sim: await rpc.simulateTransaction(tx) };
   } catch (e) {
     const stage = "simulateTransaction";
     logger?.warn({ stage, err: errorMessage(e) }, "rpc: fallo de red");
@@ -309,6 +311,9 @@ async function simulateCall(
     });
   }
 }
+
+/** Lo mismo, cuando la transacción no hace falta. */
+const simulateCall = async (...call: Parameters<typeof simulateTx>): Promise<sdkRpc.Api.SimulateTransactionResponse> => (await simulateTx(...call)).sim;
 
 /**
  * Por qué no saldría la llamada que se simuló, o `undefined` si saldría. Es el
@@ -611,12 +616,14 @@ export async function readPocket(rpc: RpcLike, config: Config, contract: string,
  * Lectura previa del cobro de un sobre, con los argumentos que se van a firmar.
  * Con el sobre ya comprobado contra el bolsillo, lo que puede faltar es cosa del
  * comercio: estar en el Pool (MERCHANT_NOT_FOUND) y poder recibir el activo
- * (NO_TRUSTLINE, TRUSTLINE_DEAUTHORIZED…).
+ * (NO_TRUSTLINE, TRUSTLINE_DEAUTHORIZED…). Devuelve la transacción armada, sin
+ * firmar: la orden `redeem` la firma y la envía; el relayer arma otra en la cola.
  */
-export async function assertCanRedeem(rpc: RpcLike, config: Config, contract: string, args: xdr.ScVal[], logger?: Logger): Promise<void> {
-  const sim = await simulateCall(rpc, config, contract, "redeem", args, logger);
+export async function prepareRedeem(rpc: RpcLike, config: Config, contract: string, args: xdr.ScVal[], logger?: Logger): Promise<Transaction> {
+  const { tx, sim } = await simulateTx(rpc, config, contract, "redeem", args, logger);
   const refusal = refusalIn(sim, config, contract, "redeem", logger, redeemErrorContext(config));
   if (refusal !== undefined) throw refusal;
+  return sdkRpc.assembleTransaction(tx, sim).build();
 }
 
 /**

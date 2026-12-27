@@ -12,46 +12,32 @@ import { SettlementStore } from "../../src/pockets/settlements.js";
 import { ENVELOPES_ROUTE } from "../../src/routes/envelopes.js";
 import { captureLogs, freshAddr, testConfig } from "../helpers/app.js";
 import { type FakeChain, type FreezePoint, functionOf } from "../helpers/chain.js";
-import { deploymentV2, newContract, writeDeployments } from "../helpers/deployments.js";
+import { newContract } from "../helpers/deployments.js";
 import { type EnvelopeBody, newPocket } from "../helpers/envelopes.js";
 import { FakePocket } from "../helpers/fakePocket.js";
-import { pocketDeployment, writePocketDeployment } from "../helpers/pocket.js";
-import { CLIENT, type ErrorBody, type Relayer, advance, bootRelayer, drive, fakeNetwork, flush } from "../helpers/relayer.js";
+import { pocketNetwork } from "../helpers/pocketNetwork.js";
+import { CLIENT, type ErrorBody, type Relayer, advance, bootRelayer, drive, flush } from "../helpers/relayer.js";
 import { tmpDir } from "../helpers/tmp.js";
 
 const DAY_MS = 86_400_000;
 
 /** Un relayer con `pocket`, un bolsillo abierto y un comercio registrado. */
 async function gateway() {
-  const chain = fakeNetwork();
-  const v2 = deploymentV2();
-  const contract = newContract();
-  const config = testConfig({
-    DEPLOYMENTS_FILE: writeDeployments(v2.json),
-    POCKET_DEPLOYMENT_FILE: writePocketDeployment(pocketDeployment(v2.json, contract)),
-  });
-  chain.pocket.pool = v2.json.contracts.pool.id;
-  const pocket = newPocket(contract);
-  chain.pocket.pockets.set(pocket.id, pocket.status);
-  const merchant = freshAddr();
-  const record = { territoryId: "ab".repeat(32), name: "", category: "cafe", latE3: 4598, lngE3: -74073, consent: "cd".repeat(32) };
-  chain.merchants.set(merchant, record);
+  const { chain, env, ...network } = pocketNetwork();
+  const config = testConfig(env);
   const logs = captureLogs();
   const file = join(tmpDir(), "relayer.db");
   const boot = (): Promise<Relayer> => bootRelayer(file, chain, { config, logger: logs.logger });
   /** Otra pasarela: otra base y otra cuenta que paga la comisión. */
   const bootOther = (): Promise<Relayer> => bootRelayer(join(tmpDir(), "relayer.db"), chain, { config: { ...config, signerAccount: freshAddr() } });
-  /** Otra cuenta, sin pasar por ninguna pasarela, cobra ese sobre en el ledger actual. */
-  const payElsewhere = ({ amount, ...envelope }: EnvelopeBody): boolean =>
-    chain.pocket.redeem({ ...envelope, amount: BigInt(amount) }, chain.ledger, chain.merchants);
   /** Las simulaciones las contesta un nodo que va un ledger por detrás y no ha visto ningún cobro. Devuelve cómo ponerlo al día. */
   const lag = (): (() => void) => {
     const old = new FakePocket();
-    old.pockets.set(pocket.id, pocket.status);
+    old.pockets.set(network.pocket.id, network.pocket.status);
     const node = vi.spyOn(chain.pocket, "simulate").mockImplementation((tx, ledger, merchants) => old.simulate(tx, ledger - 1, merchants));
     return () => node.mockRestore();
   };
-  return { chain, config, pocket, merchant, record, logs, boot, bootOther, payElsewhere, lag };
+  return { ...network, chain, config, logs, boot, bootOther, lag };
 }
 
 const send = (relayer: Relayer, envelope: unknown): Promise<LightMyRequestResponse> =>

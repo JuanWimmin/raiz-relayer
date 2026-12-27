@@ -120,7 +120,7 @@ falla.
 | TM-DUR-02 | Cupos, idempotencia, diario, invitaciones y cursor sobreviven a un reinicio, incluido un `SIGKILL` real del proceso | `test/durability.test.ts`, `test/events/durability.test.ts`, `test/events/indexer.test.ts`, `test/events/store.test.ts`, `test/invites/redeem.test.ts`, `test/journal/requests.test.ts`, `test/journal/sigkill.test.ts`, `test/journal/store.test.ts` |
 | TM-DUR-03 | Matriz de puntos de caída: como mucho una aplicación en cadena por tarea, y el reintento con la misma llave devuelve lo que pasó en la cadena | `test/journal/crashMatrix.test.ts`, `test/journal/requests.test.ts`, `test/journal/sigkill.test.ts`, `test/journal/startup.test.ts`, `test/journal/store.test.ts`, `test/maintenance.test.ts`, `test/operator/territories.test.ts` |
 | TM-DUR-04 | Respaldo y restauración: la instantánea conocida verifica su checksum y deja las filas exactas esperadas | `test/adversarial/durabilidad.test.ts`, `test/db/backup.test.ts` |
-| TM-DUR-05 | Nunca se construye un segundo envelope mientras el primero pueda aplicarse; "no aplicado" solo se declara con prueba | `test/adversarial/envio.test.ts`, `test/db/migrate.test.ts`, `test/journal/requests.test.ts`, `test/journal/resolve.test.ts`, `test/journal/startup.test.ts`, `test/journal/store.test.ts`, `test/reads.test.ts`, `test/routes.test.ts`, `test/submit.test.ts` |
+| TM-DUR-05 | Nunca se construye un segundo envelope mientras el primero pueda aplicarse; "no aplicado" solo se declara con prueba | `test/adversarial/envio.test.ts`, `test/cli/redeem.test.ts`, `test/db/migrate.test.ts`, `test/journal/requests.test.ts`, `test/journal/resolve.test.ts`, `test/journal/startup.test.ts`, `test/journal/store.test.ts`, `test/reads.test.ts`, `test/routes.test.ts`, `test/submit.test.ts` |
 
 ### Cupos
 
@@ -232,18 +232,20 @@ creadas (D-22 del plan)— es del contrato, no del relayer
 | TM-PKT-27 | El verificador da nivel A, nivel B o rechazado a cada vector de una raíz de prueba: límite impuesto por el hardware, por Android o ausente, reto de otro bolsillo, raíz ajena, certificado vencido, llave revocada y otra app | `test/attest/vectors.test.ts` |
 | TM-PKT-28 | Las cadenas reales de los teléfonos de prueba dan su nivel con las raíces de Google, y se rechazan sin límite, para otro bolsillo, para otra app, vencidas y revocadas | `test/attest/phones.test.ts` |
 | TM-PKT-29 | Si tres transacciones de una llave fallan en la cadena sin que pague, no se manda otra en 24 h, y los sobres de las demás llaves se siguen cobrando | `test/pockets/gateway.test.ts` |
+| TM-PKT-30 | Con `raiz-relayer redeem` se cobra un sobre sin ningún relayer, desde cualquier cuenta con XLM y con las mismas comprobaciones, y la clave de esa cuenta no pasa por la orden | `test/cli/redeem.test.ts` |
 
 Los números anteriores son del contrato `pocket` y los prueban sus tests, en el monorepo. Qué no
 puede saber el verificador está en [Verificar la atestación de un
 bolsillo](attestation.md#lo-que-no-dice).
 
-Las siete del cobro (de la TM-PKT-20 a la TM-PKT-25, y la TM-PKT-29) se prueban contra una red de
-mentira que reproduce las reglas de `redeem` en su orden, con firmas de verdad.
+Las del cobro (de la TM-PKT-20 a la TM-PKT-25, la TM-PKT-29 y la TM-PKT-30) se prueban contra una
+red de mentira que reproduce las reglas de `redeem` en su orden, con firmas de verdad.
 
 Qué no prometen:
 
 - **Que el comercio cobre aquí.** La pasarela es una comodidad: puede estar caída o sin XLM. El sobre
-  lo puede cobrar cualquier otra cuenta hasta que venza.
+  lo puede cobrar cualquier otra cuenta hasta que venza, también [desde una
+  terminal](operations.md#cobrar-un-sobre-desde-una-terminal).
 - **Que no se pierda una comisión.** Si otra cuenta cobra la llave antes, o el comercio deja de poder
   recibir con la transacción de camino, el relayer paga la de una transacción que falla.
 - **Que el RPC diga la verdad.** Si un sobre está pagado o no, el relayer lo lee en él.

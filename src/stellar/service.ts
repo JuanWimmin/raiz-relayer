@@ -74,16 +74,17 @@ import {
   symbolToScVal,
 } from "./encode.js";
 import {
+  SOROBAN_FEE,
   VERIFIED_PROTOCOL,
   assertCanIssueCredential,
   assertCanMintResident,
-  assertCanRedeem,
   assertCanRevokeCredential,
   chainHistory,
   contractExists,
   loadHorizonAccount,
   merchantExists,
   networkInfo,
+  prepareRedeem,
   readCredential,
   readPocket,
   signerAssetBalanceStroops,
@@ -113,7 +114,6 @@ export interface StellarServiceDeps {
   journal?: Journal | undefined;
 }
 
-const SOROBAN_FEE = "500000";
 const CLASSIC_FEE = "1000";
 
 export function createStellarService(deps: StellarServiceDeps): StellarService {
@@ -435,7 +435,7 @@ export function createStellarService(deps: StellarServiceDeps): StellarService {
       // firmante solo paga la comisión.
       const contract = pocketContract();
       const args = redeemToScVals(input);
-      await assertCanRedeem(clients.rpc, config, contract, args, logger);
+      await prepareRedeem(clients.rpc, config, contract, args, logger);
       return run(sorobanSpec(contract, "redeem", args), hooks, { errors: redeemErrorContext(config) });
     },
 

@@ -103,7 +103,7 @@ Base `/v1`, todo en JSON. Ninguna ruta de la app pide credenciales; las del oper
 | `POST /v1/mint-resident` | nadie | Retirado: responde siempre `403 INVITE_REQUIRED` |
 | `POST /v1/faucet` | la app | Envía 20 unidades del activo del faucet (con el esquema 1, el USDC de Blend en testnet) a una cuenta |
 | `POST /v1/pockets/:id/receipts` | la app | Comprueba la atestación de las llaves de un bolsillo y firma sus recibos, para el pago diferido. Solo con un despliegue de esquema 2 que tenga `pocket` y la clave de los recibos |
-| `POST /v1/envelopes` | quien tenga un sobre que cobrar: la app del comercio, u otra | Cobra un sobre del pago diferido (`pocket.redeem`) y paga la comisión. Solo con un despliegue de esquema 2 que tenga `pocket` |
+| `POST /v1/envelopes` | quien tenga un sobre que cobrar: la app del comercio, u otra | Cobra un sobre del pago diferido (`pocket.redeem`) y paga la comisión. Solo con un despliegue de esquema 2 que tenga `pocket`. También se cobra sin relayer, [desde una terminal](docs/operations.md#cobrar-un-sobre-desde-una-terminal) |
 | `POST /v1/vault/deposit` y `POST /v1/vault/redeem` | la app | Mueven el fondo ocioso de un barrio entre líquido y Blend |
 | `POST /v1/operator/invites`, `GET /v1/operator/invites` y `POST /v1/operator/invites/revoke` | el operador, con su llave `invites` | Emiten, consultan y revocan invitaciones |
 | `POST /v1/operator/territories` | el operador, con su llave `registry` | Da de alta un territorio en el Pool de v2 (`Pool.register_territory`). Solo con un despliegue de esquema 2 |

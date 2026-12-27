@@ -30,6 +30,7 @@
  * Desde cualquier máquina, sin base ni relayer (src/cli/attest.ts):
  *
  *   raiz-relayer attest verify <archivo>  comprueba la atestación de las llaves de un bolsillo
+ *   raiz-relayer redeem                   cobra un sobre con tu cuenta (src/cli/redeem.ts)
  *
  * `runCli` ejecuta los primeros y es síncrono. `runCliAsync` es la entrada del
  * binario: los ejecuta todos.
@@ -41,6 +42,8 @@
  * (src/cli/ttlList.ts): 0 la lista está completa, 2 uso incorrecto, 3 la lista
  * sale pero puede estar incompleta, 4 no hay lista. `attest verify`: 0 todas las
  * llaves tienen nivel, 1 alguna no, 2 uso incorrecto, 4 no se pudo leer un archivo.
+ * `redeem`: 0 el sobre está pagado, 1 no se puede cobrar, 2 uso incorrecto, 3 se
+ * puede volver a intentar, 4 no se pudo leer algo o no se pudo firmar.
  */
 import { parseArgs } from "node:util";
 import { AuditLog } from "../audit/log.js";
@@ -54,10 +57,12 @@ import { restoreBackup } from "../db/restore.js";
 import { type Job, type JobState, Journal, type StoredError } from "../journal/store.js";
 import { REDEEM_JOB_KIND } from "../pockets/settlements.js";
 import { sqliteState } from "../state.js";
+import type { RpcLike } from "../stellar/submit.js";
 import { VERSION } from "../version.js";
 import { type AttestFlags, runAttest } from "./attest.js";
 import { CliUsageError, type InvitesFlags, runInvites } from "./invites.js";
 import { runReconcile } from "./reconcile.js";
+import { type RedeemFlags, type RunProgram, runRedeem } from "./redeem.js";
 import { runTtlList } from "./ttlList.js";
 
 export interface CliIo {
@@ -70,8 +75,11 @@ export interface CliIo {
   migrations?: readonly Migration[] | undefined;
   /** `fetch` inyectable, para `invites` y `attest`. Solo para los tests. */
   fetch?: typeof fetch | undefined;
-  /** Espera entre reintentos, para `invites issue`. Solo para los tests. */
+  /** Espera entre reintentos, para `invites issue` y `redeem`. Solo para los tests. */
   sleep?: ((ms: number) => Promise<void>) | undefined;
+  /** El RPC de Stellar y la CLI de Stellar, para `redeem`. Solo para los tests. */
+  rpc?: RpcLike | undefined;
+  stellar?: RunProgram | undefined;
 }
 
 export const USAGE = `raiz-relayer ${VERSION} — herramientas de operación
@@ -134,7 +142,7 @@ Invitaciones (desde la máquina del operador, contra un relayer por HTTP):
     --secret-file <archivo>         RAIZ_OPERATOR_SECRET_FILE la clave secreta de tu llave; o, sin archivo,
                                     RAIZ_OPERATOR_SECRET. No hay opción para escribirla en la orden.
 
-Pago diferido (desde cualquier máquina, sin base ni claves):
+Pago diferido (desde cualquier máquina, sin base ni relayer):
   raiz-relayer attest verify <archivo>
                                     Comprueba la atestación de las llaves de un bolsillo y dice el nivel de cada una:
                                     A si el hardware impone que firme una sola vez, B si lo impone Android, o rechazada.
@@ -150,6 +158,14 @@ Pago diferido (desde cualquier máquina, sin base ni claves):
                                       --revocation-list <archivo>  la repite con una lista guardada
                                     Sale con 0 si todas las llaves tienen nivel, 1 si alguna no, 2 si el uso es incorrecto
                                     y 4 si no pudo leer un archivo.
+  raiz-relayer redeem               Cobra un sobre con tu cuenta de testnet, que paga la comisión. Antes comprueba lo mismo
+                                    que el relayer. Necesita la CLI de Stellar, que es quien firma: aquí no llega la clave.
+                                      --envelope <archivo>       el sobre: el JSON de POST /v1/envelopes, o el texto de su
+                                                                 código QR (raiz:sobre:2:…)
+                                      --source <identidad>       la identidad de la CLI de Stellar con la que se firma
+                                    El resultado va en JSON por la salida estándar. Sale con 0 si el sobre está pagado,
+                                    1 si no se puede cobrar, 2 si el uso es incorrecto, 3 si se puede volver a intentar
+                                    y 4 si no pudo leer algo o no pudo firmar.
 
 Opciones:
   --db <ruta>      Base de datos. Por defecto: DATABASE_PATH, o ./data/relayer.db.
@@ -404,7 +420,7 @@ function parseLedger(text: string | undefined): number | undefined {
 
 const TERRITORY_ID_RE = /^[0-9a-fA-F]{64}$/;
 
-type Flags = InvitesFlags & AttestFlags & {
+type Flags = InvitesFlags & AttestFlags & RedeemFlags & {
   db?: string;
   help?: boolean;
   version?: boolean;
@@ -446,6 +462,7 @@ const OPTIONS_OF: Readonly<Record<string, readonly string[]>> = {
   "invites list": [...CONNECTION_OPTIONS, "batch", "issuer", "status", "after", "limit", "json"],
   "invites revoke": [...CONNECTION_OPTIONS, "ids", "batch", "issuer", "all", "json"],
   "attest verify": ["contract", "pocket", "passphrase", "challenge", "app", "at", "revocation-list"],
+  redeem: ["envelope", "source"],
 };
 
 /** La primera opción que no va con esa orden, si hay alguna. */
@@ -505,6 +522,8 @@ function parseCli(argv: readonly string[], io: CliIo): Parsed | number {
         app: { type: "string" },
         at: { type: "string" },
         "revocation-list": { type: "string" },
+        envelope: { type: "string" },
+        source: { type: "string" },
       },
       allowPositionals: true,
       strict: true,
@@ -528,12 +547,12 @@ function parseCli(argv: readonly string[], io: CliIo): Parsed | number {
 }
 
 /** Las órdenes que usan la red. */
-const REMOTE = { invites: runInvites, attest: runAttest } as const;
+const REMOTE = { invites: runInvites, attest: runAttest, redeem: runRedeem } as const;
 
 /**
  * Ejecuta una orden que trabaja sobre la base de esta máquina y devuelve el
- * código de salida. No llama a `process.exit`. Es síncrono: `invites` y
- * `attest`, que usan la red, van por `runCliAsync`.
+ * código de salida. No llama a `process.exit`. Es síncrono: `invites`, `attest` y
+ * `redeem`, que usan la red, van por `runCliAsync`.
  */
 export function runCli(argv: readonly string[], io: CliIo): number {
   const parsed = parseCli(argv, io);

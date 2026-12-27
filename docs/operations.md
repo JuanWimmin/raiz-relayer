@@ -1021,6 +1021,39 @@ Lo hace con la cuenta firmante, que paga cada comisión en XLM. No hay nada más
   admite `--applied`: la pasarela lo daría por pagado sin mirar. Mientras siga abierta, este relayer
   no cobra ese sobre.
 
+### Cobrar un sobre desde una terminal
+
+Un sobre se puede cobrar sin ningún relayer. `raiz-relayer redeem` comprueba lo mismo que la ruta y
+manda la transacción desde tu cuenta, que paga la comisión. Vale cualquier cuenta de testnet con XLM:
+el dinero va siempre al comercio que nombra el sobre.
+
+Hacen falta Node 24, este repositorio con `npm ci` hecho y la
+[CLI de Stellar](https://developers.stellar.org/docs/tools/cli), que es quien firma:
+
+```bash
+stellar keys generate cobrador --network testnet --fund    # una cuenta nueva con XLM, si no tienes otra
+npm run -s cli -- redeem --envelope sobre.json --source cobrador
+```
+
+- `sobre.json` es el cuerpo de [la ruta](api.md#post-v1envelopes--cobrar-un-sobre-esquema-2). También
+  vale un archivo con el texto del código QR del pago (`raiz:sobre:2:…`).
+- `--source` es el nombre de una identidad de esa CLI, nunca una clave. La clave no pasa por la orden.
+- Con una misma cuenta, de una orden en una. Dos a la vez usan el mismo número de secuencia: entra una
+  sola, y la otra sale con 3.
+- Cobra los sobres del `pocket` de testnet que lleva el repositorio. Con otro despliegue, di cuál en
+  `DEPLOYMENTS_FILE` y `POCKET_DEPLOYMENT_FILE`; con otro RPC, en `RPC_URL`.
+
+El resultado sale en JSON por la salida estándar, con la forma de la respuesta de la ruta, y un resumen,
+por la de errores.
+
+| Sale con | Cuándo |
+|---|---|
+| 0 | El sobre está pagado. `txHash` va a `null` si no fue con la transacción de esta orden |
+| 1 | No se puede cobrar: `ENVELOPE_REJECTED`, `ENVELOPE_CONFLICT` o `ENVELOPE_EXPIRED` |
+| 2 | La orden está mal escrita |
+| 3 | Se puede volver a intentar, con esa cuenta o con otra. Si el sobre es de otro contrato, con su despliegue |
+| 4 | No se pudo leer el sobre o la configuración, o la CLI de Stellar no firmó. La salida estándar queda vacía |
+
 ## Los recibos del pago diferido (v2)
 
 El relayer comprueba la atestación de las llaves de un bolsillo y firma un recibo por llave

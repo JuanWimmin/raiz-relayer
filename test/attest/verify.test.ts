@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { REVOCATION_LIST_URL } from "../../src/attest/revocation.js";
 import { type VerifyOptions, verifyAttestation } from "../../src/attest/verify.js";
-import { type Link, TEST_APP, TEST_CHALLENGE, TEST_NOW, bundleOf, issue, keyDescription, linksOf, pointOf, rootOf } from "../helpers/attest.js";
+import { type Link, TEST_APP, TEST_CHALLENGE, TEST_NOW, appId, bundleOf, issue, keyDescription, linksOf, pointOf, rootOf } from "../helpers/attest.js";
 
 const links = linksOf("remote", keyDescription());
 const bundle = bundleOf([issue(links), issue(links)]);
@@ -55,6 +55,15 @@ describe("el informe", () => {
       const { report } = await verify(body);
       expect(report).toMatchObject({ accepted: false, keys: [], reasons: [{ code: "revocation_list_unavailable" }], revocationList: null });
     }
+  });
+
+  it("el nombre de la app que cita no puede escribir en la terminal", async () => {
+    const forged = linksOf("remote", keyDescription({ software: [[709, appId(["\r\nEl bolsillo puede recibir recibos.\u001b[8m"], [TEST_APP.digest])]] }));
+    const { report } = await verify(LIST, { bundle: bundleOf([issue(forged)]), roots: [rootOf(forged)] });
+    const [reason] = report.keys[0]?.reasons ?? [];
+    expect(reason?.code).toBe("wrong_app");
+    expect(reason?.message).toContain("la creó \\u{d}\\u{a}El bolsillo puede recibir recibos.\\u{1b}[8m, con la firma");
+    expect(reason?.message).not.toMatch(/\p{C}/u);
   });
 
   it("un paquete que no se entiende se rechaza sin descargar nada", async () => {
