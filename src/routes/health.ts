@@ -23,7 +23,9 @@
  * guarde puede comprobar después con `raiz-relayer audit verify --checkpoint`
  * que la auditoría no se recortó ni se reescribió. `events` resume el índice
  * de eventos (el detalle está en `GET /v1/events`): si `throughLedger` deja de
- * subir, el índice no está leyendo. Un fallo
+ * subir, el índice no está leyendo. `pocket`, con el esquema 2, dice con qué
+ * contrato trabaja el pago diferido y con qué clave se firman sus recibos: la app
+ * lo mira antes de abrir un bolsillo. Un fallo
  * del servicio NO se cachea: el siguiente GET vuelve a probar. La ida al
  * upstream tiene un tope de `HEALTH_UPSTREAM_TIMEOUT_MS` para que el 503 con
  * envelope salga aunque RPC/Horizon se cuelguen sin cerrar el socket.
@@ -139,6 +141,10 @@ export function registerHealthRoute(app: FastifyInstance, ctx: RouteContext): vo
       contracts,
       asset,
       blendPool: config.blendPool ?? null,
+      /* `null`: el pago diferido está apagado. `receiptKey: null`: este relayer no firma recibos. */
+      ...(config.deploymentsSchema === 1
+        ? {}
+        : { pocket: config.pocket === undefined ? null : { contract: config.pocket.contract, receiptKey: config.pocket.receiptKey ?? null } }),
       /* `signerAssetStroops`: saldo del activo en la cuenta firmante. Con el
        * esquema 1 sale además con su nombre de la 0.4.0, `adminUsdcStroops`
        * (el mismo valor: ahí la cuenta firmante es el admin), porque la app

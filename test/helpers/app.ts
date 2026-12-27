@@ -90,6 +90,7 @@ export function fakeService(overrides: Partial<StellarService> = {}): StellarSer
     faucet: vi.fn(okWith(FAUCET_TX)),
     vaultDeposit: vi.fn(okWith(TX)),
     vaultRedeem: vi.fn(okWith(TX)),
+    pocketStatus: vi.fn(async () => undefined),
     health: vi.fn(async () => health),
     queuePending: vi.fn(() => 0),
     ...overrides,

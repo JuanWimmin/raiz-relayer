@@ -3,6 +3,7 @@
  * La capa HTTP SOLO conoce `StellarService`; los tests de rutas inyectan un
  * servicio falso que implementa esta interfaz.
  */
+import type { PocketReading } from "./pockets/status.js";
 
 export const MERCHANT_CATEGORIES = [
   "cafe",
@@ -204,6 +205,8 @@ export interface StellarService {
   faucet(input: FaucetInput, hooks?: ServiceHooks): Promise<FaucetResult>;
   vaultDeposit(input: VaultDepositInput, hooks?: ServiceHooks): Promise<SubmitResult>;
   vaultRedeem(input: VaultRedeemInput, hooks?: ServiceHooks): Promise<SubmitResult>;
+  /** Solo con un `pocket` configurado: un bolsillo como está en la cadena, o `undefined` si no existe. No firma nada. */
+  pocketStatus(pocketId: string): Promise<PocketReading | undefined>;
   /** Lanza RelayerError(RPC_UNREACHABLE) si el RPC/Horizon no responden. */
   health(): Promise<HealthSnapshot>;
   /** Jobs esperando o en curso en la cola serializada. */

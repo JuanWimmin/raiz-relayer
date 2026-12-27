@@ -31,6 +31,9 @@ Lo que se prueba y lo que no:
   despliegue v2, **nunca** la del admin.
 - La entrada pública de la llave del operador (`OPERATOR_KEYS`), si se van a emitir invitaciones:
   [puesta en marcha](operations.md#puesta-en-marcha-una-vez).
+- Una clave propia para los recibos (`RECEIPT_SIGNING_SECRET`), si se van a firmar los del pago
+  diferido: [cómo](operations.md#los-recibos-del-pago-diferido-v2). Con ella, además, salida HTTPS
+  hacia `android.googleapis.com`, de donde sale la lista de llaves revocadas.
 
 **Una sola instancia por cuenta firmante. Dos instancias con volúmenes distintos no se ven entre sí.**
 Hay una cuenta firmante y, por tanto, un solo número de secuencia en la red: dos relayers con la misma
@@ -94,7 +97,8 @@ push: ver [Tests del despliegue](../README.md#tests-del-despliegue).
 | `8080/tcp` | dentro del contenedor (`HOST=0.0.0.0` y `PORT=8080`, fijados en `compose.yaml`) | La API HTTP, sin TLS |
 | `127.0.0.1:8080` | en la máquina | Lo único que publica Compose. Desde otra máquina no se alcanza |
 
-Hacia fuera, el relayer solo abre conexiones HTTPS al RPC y al Horizon de testnet. No hay puerto de
+Hacia fuera, el relayer solo abre conexiones HTTPS al RPC y al Horizon de testnet y, para firmar
+recibos del pago diferido, a `android.googleapis.com`. No hay puerto de
 administración ni de métricas: quien opera tiene `/v1/health`, que es público, y el CLI dentro del
 contenedor.
 
@@ -113,8 +117,8 @@ debe sondear esa misma ruta y no `/v1/health`, que responde `503` cuando cae la 
 | `tmpfs` | `/tmp` | En memoria. Se pierde al parar |
 | la imagen | `/` | Solo lectura |
 
-Todo lo que el relayer sabe está en ese volumen: cupos, diario de tareas, invitaciones, auditoría e
-índice de eventos ([inventario de datos](data-inventory.md)). Perderlo sin respaldo es perder
+Todo lo que el relayer sabe está en ese volumen: cupos, diario de tareas, invitaciones, auditoría,
+índice de eventos y recibos ([inventario de datos](data-inventory.md)). Perderlo sin respaldo es perder
 las invitaciones que estaban sin canjear —dejan de existir para el relayer— y la auditoría; el
 índice de eventos solo se puede volver a llenar con lo que el RPC conserve, unos siete días.
 
@@ -128,6 +132,7 @@ las invitaciones que estaban sin canjear —dejan de existir para el relayer— 
 | Secreto | Dónde vive | Quién puede verlo |
 |---|---|---|
 | `RELAYER_SIGNER_SECRET` (o `RELAYER_ADMIN_SECRET`, su nombre hasta la 0.4.0) | El archivo `.env` de la máquina, y de ahí el entorno del contenedor `relayer` | Quien tenga acceso a esa máquina o a su Docker (`docker inspect` lo muestra) |
+| `RECEIPT_SIGNING_SECRET`, si se firman recibos del pago diferido | El mismo `.env`, y de ahí el mismo contenedor | Las mismas personas. No mueve fondos: con ella se pueden firmar [recibos falsos](operations.md#si-la-clave-de-los-recibos-se-compromete) |
 | La clave del admin, con un despliegue v2 | En frío, fuera de esta máquina. El relayer no la tiene y no arranca con ella | Quien la custodia. Firma las transacciones del admin, como las de [rotar la cuenta del operador](operations.md#runbook-rotar-la-cuenta-del-operador-v2) |
 | La clave secreta del operador | Un archivo en la máquina **del operador**, el que escribe `invites keygen --out` | Solo el operador. El relayer no la tiene y no la necesita |
 
@@ -136,7 +141,7 @@ No hay más. `OPERATOR_KEYS` lleva claves públicas y no es un secreto; tampoco 
 
 - `.env` va con permisos solo para su dueño (`chmod 600 .env`). No entra en el repositorio
   (`.gitignore`) ni en la imagen (`.dockerignore`), y el servicio `migrate` no lo recibe.
-- El relayer no escribe el secreto en ningún log, ni al arrancar ni en un error.
+- El relayer no escribe ninguno de los dos en un log, ni al arrancar ni en un error.
 - **La base no está cifrada.** No guarda secretos: guarda hashes de códigos, seudónimos de IP y
   las sales de dos días con las que se calculan, y direcciones de Stellar, que son públicas. Los
   respaldos llevan lo mismo. El detalle está en el [inventario de datos](data-inventory.md).
@@ -217,6 +222,9 @@ Opcionales (default entre paréntesis):
 | `EVENT_INDEX_POLL_MS` | `10000` | Cada cuánto se le pregunta al RPC por eventos nuevos, contado desde que termina la pasada anterior. Mínimo, 1000 |
 | `EVENT_INDEX_START_LEDGER` | — | Desde qué ledger responde el [índice de eventos](operations.md#índice-de-eventos): por ejemplo, el del despliegue de los contratos. Solo vale para una fuente que todavía no existe en la base. Sin ella, una fuente nueva empieza en lo más antiguo que conserve el RPC. Ver [Desde dónde empieza](operations.md#desde-dónde-empieza) |
 | `CONSENT_HASHES` | — | Solo con el esquema 2: los consentimientos que acepta el [registro de comercios](api.md#post-v1register-merchant--poolregister_merchantmerchant-territory_id-name-category-lat_e3-lng_e3-consent-esquema-2). Cada uno es el SHA-256, en 64 caracteres hexadecimales, de los bytes del manifiesto de consentimiento que muestra la app; el manifiesto lo publica el E3. Separados por comas o espacios. **Sin ninguno, el registro de comercios está apagado**: responde `404` y el resto del relayer funciona. Ver [La lista de consentimientos](#la-lista-de-consentimientos-consent_hashes) |
+| `POCKET_DEPLOYMENT_FILE` | — | Solo con el esquema 2: el archivo de despliegue de `pocket`, el contrato del [pago diferido](#el-contrato-del-pago-diferido-pocket_deployment_file). El de testnet va en la imagen: `config/deployments.pocket.testnet.json`. Sin ella, el pago diferido está apagado |
+| `RECEIPT_SIGNING_SECRET` | — | Clave `S…` con la que se firman los [recibos](api.md#post-v1pocketsidreceipts--los-recibos-de-un-bolsillo-esquema-2) del pago diferido, y nada más. Si es la que firma transacciones, la del admin o la de una llave del operador, el proceso no arranca. Sin ella no se firma ningún recibo y el arranque lo avisa. Nunca al repo ni a logs |
+| `POCKET_APP` | RAÍZ | La app que tiene que haber creado las llaves de un bolsillo: `<paquete>:<SHA-256 del certificado de su firma>`. Por defecto, RAÍZ como la firman sus versiones publicadas. Solo se cambia para probar con otra |
 | `CLIENT_IP_SOURCE` | `socket` | De dónde sale [la IP del cliente](data-inventory.md#la-ip-del-cliente): `socket` (la dirección de la conexión; las cabeceras se ignoran) o `header` (una cabecera que escribe tu proxy). **Detrás de un proxy hay que poner `header`**: con `socket` todos los clientes comparten cupo |
 | `CLIENT_IP_HEADER` | — | Con `header`: la cabecera que escribe el proxy (en Fly, `fly-client-ip`). Obligatoria en ese modo |
 | `TRUSTED_PROXY_CIDRS` | — | Con `header`: bloques CIDR, separados por comas, desde los que se acepta la cabecera (en Fly, `172.16.0.0/12`). Obligatoria en ese modo. Desde cualquier otra dirección la cabecera se ignora |
@@ -321,6 +329,8 @@ Lo que hace esta versión con un archivo de esquema 2, y lo que todavía no:
   contra el que se hicieron, cosa que el relayer hace desde esta versión. Por eso se recomienda, sin
   ser obligatorio, que el relayer de v2 empiece con una base nueva: los canjes de una base que viene
   de la 0.4.0 no lo llevan y salen aparte, "sin atribuir".
+- Firma los recibos del pago diferido, si se le da el archivo de
+  [`pocket`](#el-contrato-del-pago-diferido-pocket_deployment_file) y una clave para eso.
 - Los endpoints de la bóveda están apagados por defecto, con cualquier esquema. Si se encienden
   (`VAULT_ENDPOINTS_ENABLED=true`), llaman a los contratos con la interfaz de v1: con v2 no se han
   probado.
@@ -353,6 +363,19 @@ en la app, y el relayer solo acepta los de esta lista: un `consent` que no está
   una versión anterior deja de aceptar registros con ella; los comercios ya registrados no cambian.
 - Con el esquema 1 la lista se valida igual, pero no se usa: el registro es el de la 0.4.0.
 
+### El contrato del pago diferido (`POCKET_DEPLOYMENT_FILE`)
+
+`pocket`, el contrato del [pago diferido](https://github.com/JuanWimmin/Protocolo_Raiz/blob/main/docs/protocol/pocket-envelope-v1.md), se despliega aparte de los cinco de v2 y tiene su
+propio archivo, que publica el monorepo. El de testnet va en este repo, copia literal, en
+`config/deployments.pocket.testnet.json`. Cada despliegue nuevo se copia aquí con un PR.
+
+El archivo dice en qué red, contra qué Pool y con qué activo se desplegó. Si no son los de
+`DEPLOYMENTS_FILE`, o si le falta o le sobra un campo, el relayer no arranca y el mensaje dice cuál.
+Con un `pocket` de otro Pool firmaría recibos de bolsillos que sus comercios no pueden cobrar.
+
+Con un despliegue de esquema 1 no hay pago diferido, y el relayer no arranca si se le da este
+archivo.
+
 ### Verificación del firmante al arrancar
 
 Hasta la 0.1.0 el proceso exigía que la clave derivara exactamente a `deployments.admin`. Desde la
@@ -378,8 +401,8 @@ reintentable.
 La base guarda los **cupos** (`quota_windows`), las sales del seudónimo de IP (`daily_salts`), el
 **diario de tareas**, con la idempotencia (`jobs` y `job_attempts`), las **invitaciones**
 (`invites`), las llaves públicas del operador y los nonces de sus peticiones (`operator_keys`,
-`operator_nonces`), la **auditoría** (`audit_events`) y el **índice de eventos** (`event_sources`,
-`events`, `event_gaps`). El servidor la exige, ya migrada, al arrancar. Qué hay en cada tabla y
+`operator_nonces`), la **auditoría** (`audit_events`), el **índice de eventos** (`event_sources`,
+`events`, `event_gaps`) y los **recibos** del pago diferido (`pocket_receipts`). El servidor la exige, ya migrada, al arrancar. Qué hay en cada tabla y
 cuánto dura: [inventario de datos](data-inventory.md).
 
 El relayer guarda su estado en un archivo de SQLite, con el módulo `node:sqlite` que trae Node 24:
@@ -827,6 +850,8 @@ máquina, para el relayer de v2. La app `raiz-relayer` no se toca.
      | fly secrets import --app raiz-relayer-v2 --stage
    ```
 
+   `RECEIPT_SIGNING_SECRET`, la clave de los recibos del pago diferido, entra igual, con su propia
+   identidad. Sin ella el relayer arranca y no firma recibos.
 5. **El despliegue**, con la imagen publicada por su digest ([comprobarla antes](build.md)) y una
    sola máquina:
 

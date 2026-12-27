@@ -6,10 +6,12 @@
  * configuración ya leída, salvo los que solo existen en ella (la versión).
  */
 import { readFileSync } from "node:fs";
+import { Keypair } from "@stellar/stellar-sdk";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { makeApp as makeTestApp, testConfig, testEnv, testSigner, withoutVaultFlag } from "./helpers/app.js";
-import { deploymentV2, writeDeployments } from "./helpers/deployments.js";
+import { deploymentV2, newContract, writeDeployments } from "./helpers/deployments.js";
+import { pocketDeployment, writePocketDeployment } from "./helpers/pocket.js";
 
 /** La app con el entorno de test tal cual lo dejaría quien no declara la bóveda: con su valor por defecto. */
 const makeApp = (deps: { env?: Record<string, string> } = {}) =>
@@ -115,6 +117,8 @@ describe("GET /v1/health, con cada esquema del archivo de despliegue", () => {
       },
       asset: { contract: v2.json.asset.contract, code: "USDC", issuer: v2.json.asset.issuer },
       blendPool: v2.json.blendPool,
+      // El pago diferido, apagado: falta POCKET_DEPLOYMENT_FILE.
+      pocket: null,
       faucet: {
         enabled: true,
         amountStroops: "200000000",
@@ -132,5 +136,21 @@ describe("GET /v1/health, con cada esquema del archivo de despliegue", () => {
       version: testConfig(env).version,
       uptimeSeconds: expect.any(Number),
     });
+  });
+
+  it("con el pago diferido dice qué contrato es y con qué clave se firman los recibos, que puede faltar", async () => {
+    const v2 = deploymentV2();
+    const contract = newContract();
+    const receipts = Keypair.random();
+    const env = { DEPLOYMENTS_FILE: writeDeployments(v2.json), POCKET_DEPLOYMENT_FILE: writePocketDeployment(pocketDeployment(v2.json, contract)) };
+    for (const [extra, receiptKey] of [
+      [{}, null],
+      [{ RECEIPT_SIGNING_SECRET: receipts.secret() }, receipts.publicKey()],
+    ] as const) {
+      const app = await makeApp({ env: { ...env, ...extra } });
+      const res = await app.inject({ method: "GET", url: "/v1/health" });
+      expect(res.json()).toHaveProperty("pocket", { contract, receiptKey });
+      expect(res.body).not.toContain(receipts.secret());
+    }
   });
 });

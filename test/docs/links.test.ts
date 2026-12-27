@@ -4,7 +4,7 @@
  *    está ahí y, si nombra una sección, a un encabezado de ese archivo;
  *  - están los siete documentos que deja el E1, y el README los enlaza;
  *  - cada ruta que registra la app, con un despliegue de esquema 1 y con uno
- *    de esquema 2, está en docs/api.md y en el README;
+ *    de esquema 2 y `pocket`, está en docs/api.md y en el README;
  *  - los vectores del código de invitación que copia su documento son los del
  *    archivo de vectores;
  *  - cada comando `npm run …` que cita la documentación existe en package.json;
@@ -16,7 +16,8 @@ import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { makeApp } from "../helpers/app.js";
-import { deploymentV2, writeDeployments } from "../helpers/deployments.js";
+import { deploymentV2, newContract, writeDeployments } from "../helpers/deployments.js";
+import { VECTORS_OPERATOR, pocketDeployment, writePocketDeployment } from "../helpers/pocket.js";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const read = (path: string): string => readFileSync(join(ROOT, path), "utf8").replace(/\r\n/g, "\n");
@@ -214,9 +215,16 @@ describe("lo que la documentación cita existe", () => {
     }
   });
 
-  it("cada ruta que registra la app con un despliegue de esquema 2 está en docs/api.md y en el README", async () => {
+  it("cada ruta que registra la app con un despliegue de esquema 2 y el pago diferido está en docs/api.md y en el README", async () => {
     const v2 = deploymentV2();
-    const app = await makeApp({ env: { DEPLOYMENTS_FILE: writeDeployments(v2.json), RELAYER_SIGNER_SECRET: v2.operator.secret() } });
+    const app = await makeApp({
+      env: {
+        DEPLOYMENTS_FILE: writeDeployments(v2.json),
+        RELAYER_SIGNER_SECRET: v2.operator.secret(),
+        POCKET_DEPLOYMENT_FILE: writePocketDeployment(pocketDeployment(v2.json, newContract())),
+      },
+      receiptKeypair: VECTORS_OPERATOR,
+    });
     const routes = routesOf(app.printRoutes({ commonPrefix: false }));
     await app.close();
     expect(routes.sort()).toEqual([
@@ -233,6 +241,7 @@ describe("lo que la documentación cita existe", () => {
       "POST /v1/operator/invites/revoke",
       "POST /v1/operator/merchants/deregister",
       "POST /v1/operator/territories",
+      "POST /v1/pockets/:id/receipts",
       "POST /v1/register-merchant",
       "POST /v1/vault/deposit",
       "POST /v1/vault/redeem",

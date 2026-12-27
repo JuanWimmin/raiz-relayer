@@ -79,7 +79,7 @@ firmante (`GB42NCO6…`): la maestra —la que viajó en el APK 0.1.0— tiene p
 
 1. **Node 24 + TypeScript ESM**, **Fastify 5**, **`@stellar/stellar-sdk` 17** (≥ 17.3 para el Protocolo 30; RPC + Horizon), zod, pino.
 2. **Público, salvo el operador**: `GET /v1/live`, `GET /v1/health`, `GET /v1/events`, `GET /v1/metrics/contribution` y los `POST` de la app no piden credenciales (desde la 0.3.0 no hay API key); el abuso se acota con los cupos del punto 4. Las rutas `/v1/operator/*` —emitir, consultar y revocar [invitaciones](docs/operations.md#invitaciones) y, con un despliegue de esquema 2, [dar de alta territorios](docs/operations.md#dar-de-alta-un-territorio-v2) y [revocar credenciales](docs/operations.md#revocar-una-credencial-v2)— van firmadas con una llave del operador, de la que el relayer solo tiene la parte pública; cada grupo de rutas acepta solo las llaves de [su propósito](docs/operations.md#llaves-del-operador-y-sus-propósitos).
-3. Validación zod estricta de bodies (≤ 8 KB) → **preflights** (existencia de cuenta/contrato, trustline, `get_merchant`, balance del admin).
+3. Validación zod estricta de bodies (≤ 8 KB; los recibos del pago diferido, 192 KB) → **preflights** (existencia de cuenta/contrato, trustline, `get_merchant`, balance del admin).
 4. **Cupos durables** (tabla `quota_windows` de SQLite): por IP y día en faucet, registro y vault; por IP y hora para los canjes de invitación rechazados; por address (faucet 1/10 min) y diarios UTC globales por endpoint; sobreviven a un reinicio. El limitador por IP y minuto (60/min) sigue en memoria. La IP [no se guarda ni se escribe en un log](docs/data-inventory.md#la-ip-del-cliente): la clave es su seudónimo del día.
 5. **Cola serializada** (`SerialQueue`): una transacción a la vez porque hay **una** cuenta admin = **un** sequence number.
 6. Pipeline único `submit()`: simulate → assemble → sign → send → poll, con deadline de 70 s (y 15 s por request al RPC) y reintentos ante propagación RPC. **Política anti doble gasto:** cada sobre firmado se escribe en el [diario de tareas](docs/operations.md#diario-de-tareas) antes de enviarse, y mientras no se sepa qué pasó con él no se firma ningún otro. Como mucho hay un segundo sobre por tarea, y solo si consta que el primero no se aplicó: la red lo rechazó al recibirlo o lo cerró en un ledger con fallo.
@@ -102,6 +102,7 @@ Base `/v1`, todo en JSON. Ninguna ruta de la app pide credenciales; las del oper
 | `POST /v1/invites/redeem` | la app | Canjea un código de invitación por la credencial de residente (`Governance.mint_resident`; con un despliegue de esquema 2, `Governance.issue_credential`) |
 | `POST /v1/mint-resident` | nadie | Retirado: responde siempre `403 INVITE_REQUIRED` |
 | `POST /v1/faucet` | la app | Envía 20 unidades del activo del faucet (con el esquema 1, el USDC de Blend en testnet) a una cuenta |
+| `POST /v1/pockets/:id/receipts` | la app | Comprueba la atestación de las llaves de un bolsillo y firma sus recibos, para el pago diferido. Solo con un despliegue de esquema 2 que tenga `pocket` y la clave de los recibos |
 | `POST /v1/vault/deposit` y `POST /v1/vault/redeem` | la app | Mueven el fondo ocioso de un barrio entre líquido y Blend |
 | `POST /v1/operator/invites`, `GET /v1/operator/invites` y `POST /v1/operator/invites/revoke` | el operador, con su llave `invites` | Emiten, consultan y revocan invitaciones |
 | `POST /v1/operator/territories` | el operador, con su llave `registry` | Da de alta un territorio en el Pool de v2 (`Pool.register_territory`). Solo con un despliegue de esquema 2 |
@@ -161,8 +162,8 @@ emite ni canjea invitaciones de verdad: para eso hace falta una llave de operado
 
 ```bash
 npm run typecheck   # tsc sobre src/ y test/
-npm test            # vitest: cupos (memoria y SQLite), seudónimo y origen de la IP, logs, cola, idempotencia, diario de tareas (matriz de caídas y SIGKILL real), invitaciones, índice de eventos (RPC falso y SIGKILL real), firma del operador, auditoría, encode ScVal, errores, firmante (Horizon falso), submit (RPC falso), rutas (fastify.inject), atestación de llaves de Android (cadenas de teléfonos reales), base de datos y CLI
-npm run test:ci     # lo mismo con cobertura (umbral del 90 % en src/db, src/journal, src/invites, src/operator, src/audit, src/attest y src/events) y reporte JUnit en reports/junit.xml; es lo que corre CI
+npm test            # vitest: cupos (memoria y SQLite), seudónimo y origen de la IP, logs, cola, idempotencia, diario de tareas (matriz de caídas y SIGKILL real), invitaciones, índice de eventos (RPC falso y SIGKILL real), firma del operador, auditoría, encode ScVal, errores, firmante (Horizon falso), submit (RPC falso), rutas (fastify.inject), atestación de llaves de Android (cadenas de teléfonos reales), recibos del pago diferido, base de datos y CLI
+npm run test:ci     # lo mismo con cobertura (umbral del 90 % en src/db, src/journal, src/invites, src/operator, src/audit, src/attest, src/pockets y src/events) y reporte JUnit en reports/junit.xml; es lo que corre CI
 ```
 
 Los tests que respaldan una afirmación del modelo de amenazas llevan su identificador en el nombre,

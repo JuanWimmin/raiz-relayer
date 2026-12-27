@@ -75,6 +75,11 @@ export type ErrorCode =
   // de ese territorio: su admin propio, o un operador de Governance que ya no
   // es la cuenta del relayer. Reintentar no cambia nada.
   | "NOT_ISSUING_AUTHORITY"
+  // Pago diferido: el bolsillo no está en la cadena, sus llaves no pasan la
+  // verificación, o falta la lista de Google para verificarlas.
+  | "POCKET_NOT_FOUND"
+  | "ATTESTATION_REJECTED"
+  | "REVOCATION_LIST_UNAVAILABLE"
   | "INTERNAL";
 
 export const HTTP_BY_CODE: Record<ErrorCode, number> = {
@@ -118,6 +123,9 @@ export const HTTP_BY_CODE: Record<ErrorCode, number> = {
   INVITE_ALREADY_ISSUED: 409,
   OPERATOR_UNAUTHORIZED: 401,
   NOT_ISSUING_AUTHORITY: 403,
+  POCKET_NOT_FOUND: 404,
+  ATTESTATION_REJECTED: 422,
+  REVOCATION_LIST_UNAVAILABLE: 503,
   INTERNAL: 500,
 };
 
@@ -135,6 +143,7 @@ const RETRYABLE: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   // Otra dirección está canjeando ese código ahora mismo. Si su canje no llega
   // a aplicarse, el código vuelve a quedar libre.
   "INVITE_IN_USE",
+  "REVOCATION_LIST_UNAVAILABLE",
   // TX_OUTCOME_UNKNOWN no está aquí a propósito: no se sabe si se aplicó, y
   // reintentar podría ejecutarla dos veces. La cierra quien opera el relayer.
 ]);
@@ -190,7 +199,8 @@ export type ContractRole =
   | "rewards"
   | "yield_adapter"
   | "usdc_sac"
-  | "blend_pool";
+  | "blend_pool"
+  | "pocket";
 
 interface ContractErrorSpec {
   name: string;
@@ -313,11 +323,24 @@ function sacSpec(code: number, assetCode: string | undefined): ContractErrorSpec
   return { name: asset.name, code: asset.code, message: assetMessages(assetCode)[asset.text] };
 }
 
-/** Las tablas de v1 (esquema 1), por rol. El SAC va aparte: es el mismo con los dos esquemas. */
+/**
+ * contracts/pocket/src/lib.rs — enum Error. Solo los de las funciones que llama
+ * el relayer. `pocket` se despliega aparte de los cinco contratos y sus errores
+ * no están en el archivo de vectores de los demás.
+ */
+const POCKET_ERRORS: Record<number, ContractErrorSpec> = {
+  601: { name: "PocketNotFound", code: "POCKET_NOT_FOUND", message: "No hay ningún bolsillo con ese identificador." },
+};
+
+/**
+ * Las tablas por rol: las de v1 (esquema 1) y la de `pocket`, que solo existe
+ * con el 2. El SAC va aparte: es el mismo con los dos esquemas.
+ */
 const TABLES: Partial<Record<ContractRole, Record<number, ContractErrorSpec>>> = {
   pool: POOL_ERRORS,
   governance: GOVERNANCE_ERRORS,
   yield_adapter: ADAPTER_ERRORS,
+  pocket: POCKET_ERRORS,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -461,7 +484,7 @@ export function mapContractError(
   let spec: ContractErrorSpec | undefined;
   if (contract === "usdc_sac") spec = sacSpec(code, context?.assetCode);
   else if (contract === "unknown") spec = undefined;
-  else if (context?.schema === 2) spec = isV2Contract(contract) ? v2Spec(contract, code) : undefined;
+  else if (context?.schema === 2 && isV2Contract(contract)) spec = v2Spec(contract, code);
   else spec = TABLES[contract]?.[code];
   const details: ErrorDetails = {
     contract,

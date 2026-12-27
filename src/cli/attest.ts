@@ -15,7 +15,7 @@ import { readFileSync } from "node:fs";
 import { Networks, StrKey } from "@stellar/stellar-sdk";
 import { attestationChallenge } from "../attest/bundle.js";
 import { AttestationError } from "../attest/errors.js";
-import { type AppIdentity, RAIZ_APP } from "../attest/policy.js";
+import { type AppIdentity, RAIZ_APP, parseApp } from "../attest/policy.js";
 import { type RevocationList, parseRevocationList } from "../attest/revocation.js";
 import { type AttestationReport, type KeyReport, verifyAttestation } from "../attest/verify.js";
 import { pocketRefBytes } from "../pockets/ref.js";
@@ -35,7 +35,6 @@ export interface AttestFlags {
 }
 
 const HEX32_RE = /^[0-9a-f]{64}$/i;
-const APP_RE = /^([A-Za-z][\w.]*):([0-9a-f]{64})$/i;
 /** Con milisegundos o sin ellos: el informe los trae. */
 const DATE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/;
 
@@ -53,10 +52,9 @@ function challengeOf({ contract, pocket, passphrase, challenge }: AttestFlags): 
 }
 
 function appOf(text: string | undefined): AppIdentity {
-  if (text === undefined) return RAIZ_APP;
-  const [, packageName, signingDigest] = APP_RE.exec(text) ?? [];
-  if (packageName === undefined || signingDigest === undefined) throw new CliUsageError("--app tiene la forma <paquete>:<SHA-256 del certificado de su firma, 64 caracteres hex>.");
-  return { packageName, signingDigest: signingDigest.toLowerCase() };
+  const app = text === undefined ? RAIZ_APP : parseApp(text);
+  if (app === undefined) throw new CliUsageError("--app tiene la forma <paquete>:<SHA-256 del certificado de su firma, 64 caracteres hex>.");
+  return app;
 }
 
 function dateOf(text: string): Date {

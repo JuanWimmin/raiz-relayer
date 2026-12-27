@@ -16,6 +16,7 @@ código Kotlin.
 | [`POST /v1/invites/redeem`](#post-v1invitesredeem--mint_resident-esquema-1-o-issue_credential-esquema-2) | el código de invitación | Emite la credencial de residente |
 | [`POST /v1/mint-resident`](#post-v1mint-resident-retirado-en-la-040) | — | Retirado: responde siempre `403 INVITE_REQUIRED` |
 | [`POST /v1/faucet`](#post-v1faucet--20-unidades-del-activo-del-faucet-faucet_amount_stroops) | ninguna | Envía 20 unidades del activo del faucet (con el esquema 1, el USDC de Blend en testnet) a una cuenta |
+| [`POST /v1/pockets/:id/receipts`](#post-v1pocketsidreceipts--los-recibos-de-un-bolsillo-esquema-2) | ninguna | Comprueba la atestación de las llaves de un bolsillo y firma sus recibos, para el pago diferido. Solo con un despliegue de esquema 2 que tenga `pocket` y la clave de los recibos |
 | [`POST /v1/vault/deposit` y `POST /v1/vault/redeem`](#post-v1vaultdeposit-y-post-v1vaultredeem-extensión-fuera-del-sow) | ninguna | Mueven el fondo ocioso de un barrio entre líquido y Blend. Apagadas por defecto desde la 0.5.0 (`VAULT_ENDPOINTS_ENABLED`) |
 | [`POST /v1/operator/invites`, `GET /v1/operator/invites` y `POST /v1/operator/invites/revoke`](#rutas-del-operador-firmadas) | firma del operador | Emiten, consultan y revocan invitaciones |
 | [`POST /v1/operator/territories`](#post-v1operatorterritories--poolregister_territoryid-name-esquema-2) | firma del operador (llave `registry`) | Da de alta un territorio en el Pool de v2. Solo con un despliegue de esquema 2 |
@@ -31,7 +32,7 @@ de despliegue v1, como en la 0.4.0, ninguna.
 ## Endpoints
 
 Base: `/v1`. Todos JSON (`content-type: application/json`), body ≤ 8 KB (64 KB en las rutas del
-operador).
+operador y 192 KB en la de los recibos).
 
 **Sin autenticación para la app:** ningún endpoint de la app pide credenciales (no hay API key).
 Las únicas rutas con credenciales son las del operador, `/v1/operator/*`: van
@@ -83,6 +84,7 @@ firmada y la firma no cubre la cabecera, así que su llave es el alta misma, el 
 `POST /v1/operator/merchants/deregister` tampoco la lee, y no tiene llave: cada petición es una
 baja nueva, y repetir una que ya se aplicó responde `404 MERCHANT_NOT_FOUND`
 ([cómo se reenvía](#post-v1operatormerchantsderegister--poolderegister_merchantcaller-merchant-esquema-2)).
+Los [recibos de un bolsillo](#post-v1pocketsidreceipts--los-recibos-de-un-bolsillo-esquema-2) no mandan nada a la red: pedirlos otra vez devuelve los mismos.
 
 ### Envelope
 
@@ -110,6 +112,7 @@ baja nueva, y repetir una que ya se aplicó responde `404 MERCHANT_NOT_FOUND`
 | 404 | `TERRITORY_NOT_FOUND` | (esquema 2) Pool `TerritoryNotFound` (#102): el territorio no existe. En el registro de un comercio lo dice la lectura previa `get_territory`, sin firmar nada; en el canje, la misma lectura (el territorio de la invitación no está en el Pool), y el código no se gasta |
 | 404 | `MERCHANT_NOT_FOUND` | (esquema 2) Pool `MerchantNotFound` (#104): el comercio no está registrado. En la baja lo dice la lectura previa `get_merchant`, sin firmar nada; en un reenvío de la baja es la señal de que [ya estaba hecha](#post-v1operatormerchantsderegister--poolderegister_merchantcaller-merchant-esquema-2) |
 | 404 | `NOT_A_RESIDENT` | (esquema 2) Governance `NotAResident` (#203): la dirección no tiene credencial, o la tiene de otro territorio. En la revocación, la lectura previa `get_credential`: no hay nada que revocar (`details.resident`) |
+| 404 | `POCKET_NOT_FOUND` | (esquema 2) `pocket` `PocketNotFound` (#601): no hay ningún bolsillo con ese identificador (`details.pocketId`). Si se acaba de abrir, el RPC puede tardar unos segundos en verlo |
 | 409 | `ALREADY_RESIDENT` | Governance #5 (en v2, `AlreadyResident`, #202): la dirección ya tiene credencial. En el canje lo detecta la lectura previa, y el código no se gasta |
 | 409 | `MERCHANT_EXISTS` | preflight `get_merchant`: ya registrado, no se sobrescribe. En v2 también Pool `MerchantExists` (#105); para cambiar los datos de un comercio hay que darlo de baja y registrarlo otra vez |
 | 409 | `TERRITORY_EXISTS` | (esquema 2) el territorio ya está registrado: la lectura previa `get_territory` en el alta, o Pool `TerritoryExists` (#103). En un reenvío del alta es la señal de que [ya estaba](#post-v1operatorterritories--poolregister_territoryid-name-esquema-2) |
@@ -119,17 +122,19 @@ baja nueva, y repetir una que ya se aplicó responde `404 MERCHANT_NOT_FOUND`
 | 410 | `INVITE_REVOKED` | el operador revocó el código |
 | 410 | `INVITE_EXPIRED` | el código venció |
 | 410 | `INVITE_ISSUER_RETIRED` | se retiró la llave del operador que lo emitió |
-| 413 | `PAYLOAD_TOO_LARGE` | body > 8 KB (> 64 KB en las rutas del operador) |
+| 413 | `PAYLOAD_TOO_LARGE` | body > 8 KB (> 64 KB en las rutas del operador, > 192 KB en la de los recibos) |
 | 422 | `NO_TRUSTLINE` | G… sin trustline al activo del faucet (preflight Horizon / `op_no_trust` / SAC #13). El mensaje nombra el activo (`USDC`, `EURC`…) |
 | 422 | `TRUSTLINE_DEAUTHORIZED` | SAC #11 / `op_not_authorized`: la trustline al activo del faucet está desautorizada |
 | 422 | `IDEMPOTENCY_MISMATCH` | misma `idempotency-key`, body distinto |
 | 422 | `CONSENT_NOT_ALLOWED` | (esquema 2) `POST /v1/register-merchant`: el `consent` no está en la lista `CONSENT_HASHES` del relayer (`details.consent`). No se lee la cadena, no se gasta cupo y no se firma nada |
+| 422 | `ATTESTATION_REJECTED` | (esquema 2) la atestación de las llaves de un bolsillo no vale, y no se firma ningún recibo. `details.reasons` lleva los [motivos](#post-v1pocketsidreceipts--los-recibos-de-un-bolsillo-esquema-2), separados por comas, y `details.keyIndex`, la llave, si el problema es de una |
 | 422 | `CONTRACT_ERROR` | otro error de contrato; `details.contract`, `details.contractCode`, `details.name?` ([con el esquema 2](#errores-de-los-contratos-de-v2)) |
 | 429 | `RATE_LIMITED` | `details.retryAfterSeconds` + header **`Retry-After`**. En los cupos de los `POST`, `details.limit` (y el mensaje) dicen cuál se agotó: `… de esta red/IP` (el diario de tu IP), `… global` (el diario de todos), `faucet por address` o `canjes rechazados desde esta red/IP` |
 | 502 | `UNAUTHORIZED_ADMIN` | El relayer no puede actuar como admin (mal configurado): #3 en Pool/Governance/adapter (esquema 1), o la red rechaza su firma (`txBadAuth` / `opBadAuth`) porque la clave del relayer (`RELAYER_SIGNER_SECRET`) no está autorizada para firmar por la cuenta firmante (`details.txResult`, `details.admin` —la cuenta firmante: en v2, la del operador—, `details.signer`) → [rotación](operations.md#runbook-rotación-de-la-clave-del-admin) |
 | 502 | `TX_FAILED` | tx aplicada con fallo; `details.txResult` |
 | 503 | `FAUCET_EMPTY` | saldo del activo del faucet en la cuenta firmante < monto (`details.signerAssetStroops`, `details.amountStroops`) → [runbook](operations.md#runbook-re-fondear-el-faucet) |
 | 503 | `RPC_UNREACHABLE` | RPC/Horizon caídos o sin responder a tiempo (`/v1/health` corta a los 8 s; cada request al RPC a los `RPC_REQUEST_TIMEOUT_MS`). En `/v1/health`, `details.reason` dice por qué ([tabla](#get-v1health-público-cache-10-s)) |
+| 503 | `REVOCATION_LIST_UNAVAILABLE` | (esquema 2) no se pudo descargar la lista de llaves revocadas de Google. Sin ella no se firma ningún recibo nuevo |
 | 503 | `QUEUE_FULL` | cola > `QUEUE_CAP` (20) |
 | 503 | `RESTORE_REQUIRED` | TTL vencido en entradas de Blend (vault) |
 | 503 | `TX_TIMEOUT` | Hay un envelope firmado del que todavía no se sabe el resultado; `details.txHash` — **puede aplicarse después**. Reintentar con la misma `idempotency-key` devuelve lo que pasó en la cadena y nunca re-firma. Con `txHash: null` no salió nada: la cola venció antes de firmar, o (`details.stage: "pending"`) el relayer espera el resultado del sobre de otra operación |
@@ -139,7 +144,7 @@ baja nueva, y repetir una que ya se aplicó responde `404 MERCHANT_NOT_FOUND`
 | 500 | `INTERNAL` | error no clasificado, o relayer mal desplegado: la cuenta firmante no existe en la red (`details.signerAccount`), o `RPC_URL` es de otra red que `NETWORK` (`details.reason: "network_mismatch"`) |
 
 `retryable: true` solo en `RATE_LIMITED`, `RPC_UNREACHABLE`, `QUEUE_FULL`, `TX_TIMEOUT`, `RESTORE_REQUIRED`,
-`TX_EXPIRED`, `RELAYER_RESTARTED` e `INVITE_IN_USE`. `TX_OUTCOME_UNKNOWN` es un 503 **no** reintentable: no se sabe
+`TX_EXPIRED`, `RELAYER_RESTARTED`, `INVITE_IN_USE` y `REVOCATION_LIST_UNAVAILABLE`. `TX_OUTCOME_UNKNOWN` es un 503 **no** reintentable: no se sabe
 si se aplicó, y repetir la operación podría ejecutarla dos veces.
 
 Los mensajes que hablan del activo del faucet (`NO_TRUSTLINE`, `TRUSTLINE_DEAUTHORIZED` y
@@ -171,6 +176,10 @@ tablas de v1 de siempre, y los errores del SAC del activo son los mismos con los
 | Treasury | `ProposalNotPassed` (301), `NotAContract` (302) | `CONTRACT_ERROR` (422) |
 | Rewards | `Unauthorized` (401), `RewardNotFound` (402), `InsufficientPoints` (403), `OutOfStock` (404), `RedemptionNotFound` (405), `AlreadyClaimed` (406), `InvalidParams` (407), `InvalidOperator` (408), `NotAContract` (409) | `CONTRACT_ERROR` (422) |
 | yield_adapter | `InvalidAmount` (501), `InsufficientShares` (502), `NotAContract` (503) | `CONTRACT_ERROR` (422) |
+| pocket | `PocketNotFound` (601) | `POCKET_NOT_FOUND` (404) |
+
+`pocket` se despliega aparte y sus errores no están en ese archivo: el que usa el relayer está en
+`src/errors.ts`.
 
 - **Siempre con el contrato.** Los números de v2 no se repiten entre contratos, pero el relayer no
   traduce un número sin saber de qué contrato viene: un número que ese contrato no tiene —o uno de
@@ -217,6 +226,7 @@ Es lo que sondean el `[[http_service.checks]]` de `fly.toml` y el `HEALTHCHECK` 
       "admin": "<cuenta admin>", "signerAccount": "<cuenta del operador>", "signer": "G…", "signerAuthorized": true,
       "contracts": { "pool": "C…", "governance": "C…", "treasury": "C…", "rewards": "C…", "yield_adapter": "C…" },
       "asset": { "contract": "C…", "code": "USDC", "issuer": "G…" }, "blendPool": "C…",
+      "pocket": { "contract": "C…", "receiptKey": "G…" },
       "faucet": { "enabled": true, "amountStroops": "200000000", "signerAssetStroops": "…", "remainingToday": 50 },
       "invites": { …, "audience": "testnet:<cuenta del operador>", … },
       "events": { "enabled": true, "throughLedger": 6155229, "gaps": 0 }, … }
@@ -288,6 +298,12 @@ hasta qué ledger están leídas todas las fuentes —`null` mientras alguna no 
 cinco y, con el esquema 1, también el del activo (`usdc_sac`), como en la 0.4.0. `asset` es el
 activo del faucet, con su contrato, su código y su emisor, y `blendPool`, el pool de Blend del
 despliegue (`null` si un archivo v1 no lo trae).
+
+**El pago diferido** (`pocket`, solo con el esquema 2). `contract` es el contrato de los bolsillos y
+`receiptKey`, la clave pública con la que este relayer firma los [recibos](#post-v1pocketsidreceipts--los-recibos-de-un-bolsillo-esquema-2).
+La app mira las dos antes de abrir un bolsillo: si no son las que trae fijadas, sus recibos no le
+sirven. `pocket` es `null` con el pago diferido apagado, y `receiptKey` es `null` si este relayer no
+firma recibos.
 
 **Quién firma** (para quien opera; la app no usa estos campos): `signerAccount` es la **cuenta**
 firmante: origen de las transacciones y dueña del saldo del faucet. Con el esquema 1 es el `admin`
@@ -989,6 +1005,55 @@ de Blend; con el 2, el del archivo de despliegue. En la respuesta, `asset` es `c
 
 Cupo: 1 por address cada 10 min · 10/día por IP · 50/día global.
 
+### `POST /v1/pockets/:id/receipts` → los recibos de un bolsillo (esquema 2)
+
+```jsonc
+req  { "bundle": "<paquete de atestación, en base64>" }
+200  { "ok": true, "contract": "C…", "pocketId": "<hex64>", "asset": "C…", "cap": "50000000",
+       "validUntil": 6217280, "redeemUntil": 6234560, "keyId": "<hex8>",
+       "receipts": [ { "keyIndex": 0, "level": "B", "observedLedger": 6200100,
+                       "signature": "<hex128>", "publicKey": "<hex130>" }, … ] }
+404  POCKET_NOT_FOUND · 422 ATTESTATION_REJECTED · 503 REVOCATION_LIST_UNAVAILABLE | RPC_UNREACHABLE (reintentables)
+```
+
+Un recibo dice, firmado por el operador, qué había en la cadena para una llave de un bolsillo y qué
+nivel dio su atestación. Con él un comercio sin señal puede comprobar un pago. El formato y lo que no
+garantiza están en la [especificación](https://github.com/JuanWimmin/Protocolo_Raiz/blob/main/docs/protocol/pocket-envelope-v1.md#7-el-recibo).
+
+`:id` es el identificador del bolsillo, en 64 caracteres hexadecimales. `bundle` es el paquete con la
+[atestación](attestation.md) de sus llaves, el mismo cuyo SHA-256 se anotó al abrirlo.
+
+Antes de firmar, el relayer comprueba, por este orden:
+
+1. que el bolsillo está en la cadena. Si no, `404 POCKET_NOT_FOUND`;
+2. que el paquete es el que se anotó al abrirlo;
+3. que cada llave tiene nivel A o B, con las reglas del [verificador](attestation.md);
+4. que hay tantas llaves como en el bolsillo, y que cada una es la que el bolsillo guarda en su
+   índice.
+
+O se firman los recibos de todas las llaves o ninguno. Lo que falla del punto 2 en adelante es `422
+ATTESTATION_REJECTED`. `details.reasons` lleva los motivos separados por comas, y `details.keyIndex`,
+la llave, si el problema es de una. Son los [motivos del verificador](attestation.md#motivos) y tres
+de esta ruta:
+
+| Motivo | Qué pasó |
+|---|---|
+| `wrong_bundle` | El paquete no es el que se anotó al abrir el bolsillo |
+| `wrong_key_count` | El paquete no trae tantas llaves como tiene el bolsillo |
+| `wrong_public_key` | La llave no es la que guarda el bolsillo en ese índice |
+
+- **Los bytes firmados no vienen en la respuesta.** Son los 264 de la especificación y se arman con
+  estos campos. `cap` va en stroops. `keyId` es la pista de la clave del operador; la clave entera
+  está en `pocket.receiptKey`, en [`/v1/health`](#get-v1health-público-cache-10-s).
+- **Repetir es seguro.** Los recibos se guardan: pedirlos otra vez, con el mismo paquete, devuelve los
+  mismos sin verificar de nuevo. La ruta no lee `idempotency-key`.
+- **Un recibo no dice si la llave ya se usó, y no se retira.** Si Google revoca después un
+  certificado de su cadena, vale el que ya se dio.
+- **No manda nada a la red** y no tiene más cupo que el de por IP y minuto.
+- **Existe** con un despliegue de esquema 2, el archivo de `pocket` (`POCKET_DEPLOYMENT_FILE`) y la
+  clave que firma los recibos (`RECEIPT_SIGNING_SECRET`): [cómo se
+  enciende](operations.md#los-recibos-del-pago-diferido-v2). Si falta algo, `404 NOT_FOUND`.
+
 ### `POST /v1/vault/deposit` y `POST /v1/vault/redeem` (extensión fuera del SOW)
 
 Necesarios para la pantalla Yield (`YieldViewModel`), que también firmaba como admin.
@@ -1028,7 +1093,7 @@ Montos como **string decimal** (i128, stroops con 7 decimales). Solo mueven fond
 | `POST /v1/vault/*` | 20/día (UTC) conjunto | por IP |
 | `POST /v1/vault/*` | 20/día (UTC) conjunto | global |
 | Cola | 20 jobs en espera | global (`503 QUEUE_FULL`) |
-| Body | 8 KB (64 KB en `/v1/operator/*`) | por request |
+| Body | 8 KB (64 KB en `/v1/operator/*`, 192 KB en los recibos) | por request |
 
 Todos son configurables por entorno ([variables](deployment.md#variables-de-entorno)); los de la tabla son los
 valores por defecto.

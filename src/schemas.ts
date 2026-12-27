@@ -223,6 +223,14 @@ export const revokeCredentialBody = z.strictObject({
 });
 export type RevokeCredentialBody = z.infer<typeof revokeCredentialBody>;
 
+// ─── Pago diferido ────────────────────────────────────────────────────────────
+
+/** Los parámetros de una ruta de un bolsillo: su identificador. */
+export const pocketParams = z.object({ id: hex64.transform((s) => s.toLowerCase()) });
+
+/** El paquete de atestación de las llaves del bolsillo (src/attest/bundle.ts), en base64. */
+export const receiptsBody = z.strictObject({ bundle: z.base64().min(1) });
+
 export const listInvitesQuery = z.strictObject({
   batchId: batchId.optional(),
   issuerKeyId: operatorKeyId.optional(),
@@ -270,6 +278,11 @@ export function parseBody<T>(schema: z.ZodType<T>, body: unknown): T {
 /** Lo mismo para los parámetros de la URL. */
 export function parseQuery<T>(schema: z.ZodType<T>, query: unknown): T {
   return parseInput(schema, query, "Parámetros inválidos", "(query)");
+}
+
+/** Los parámetros que van dentro de la ruta. */
+export function parseParams<T>(schema: z.ZodType<T>, params: unknown): T {
+  return parseInput(schema, params, "Ruta inválida", "(ruta)");
 }
 
 function parseInput<T>(schema: z.ZodType<T>, input: unknown, what: string, root: string): T {

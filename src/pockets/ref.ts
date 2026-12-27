@@ -16,9 +16,12 @@ export interface PocketRef {
   readonly pocketId: Uint8Array;
 }
 
+/** Una dirección como la escribe el contrato: el XDR de su `ScVal`. 40 bytes un contrato, 44 una cuenta. */
+export const addressBytes = (address: string): Uint8Array => Address.fromString(address).toScVal().toXDR();
+
 /** `network_id ‖ address(contrato) ‖ pocket_id`. */
 export function pocketRefBytes({ networkPassphrase, contract, pocketId }: PocketRef): Buffer {
   if (!StrKey.isValidContract(contract)) throw new TypeError(`No es un contrato: ${contract}`);
   if (pocketId.length !== 32) throw new RangeError(`Un pocket_id son 32 bytes, y estos son ${pocketId.length}.`);
-  return Buffer.concat([hash(Buffer.from(networkPassphrase, "utf8")), Address.fromString(contract).toScVal().toXDR(), pocketId]);
+  return Buffer.concat([hash(Buffer.from(networkPassphrase, "utf8")), addressBytes(contract), pocketId]);
 }

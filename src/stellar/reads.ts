@@ -7,7 +7,7 @@
  *  - Horizon para cuentas clásicas (existencia, trustline del activo, balances):
  *    es la API que la app ya usa para el historial y no depende de TTLs.
  *  - RPC por simulación para estado de contratos (`Pool.get_merchant`,
- *    `Pool.get_territory` de v2).
+ *    `Pool.get_territory` de v2, `pocket.status`).
  *    OJO (CLAUDE.md): una lectura sobre entradas con TTL vencido la trata el
  *    host como restore. Para una LECTURA eso significa que la entrada existe
  *    (archivada): se responde con el dato, no con RESTORE_REQUIRED, que se
@@ -29,6 +29,7 @@ import type { AssetConfig, Config } from "../config.js";
 import { RelayerError, errorContext, mapContractError, parseContractError, withErrorContext } from "../errors.js";
 import type { ChainHistory } from "../journal/resolve.js";
 import type { Logger } from "../logger.js";
+import { type PocketReading, pocketFromScVal } from "../pockets/status.js";
 import type { ResidentCredential } from "../types.js";
 import { addressToScVal, bytes32FromHex, bytes32ToScVal } from "./encode.js";
 import { simulationErrorToRelayerError, type RpcLike } from "./submit.js";
@@ -364,11 +365,10 @@ export const OPERATOR_CHANGED_MESSAGE =
 
 const RESTORE_MESSAGE = "Alguna entrada del ledger que usa esta operación tiene el TTL vencido y debe restaurarse antes (ver runbook).";
 
-/** Governance devolvió algo que no tiene la forma de su contrato. No debería pasar: va al log como error. */
-function unexpectedReply(config: Config, method: string, logger: Logger | undefined): RelayerError {
-  const contractId = config.contracts.governance;
-  logger?.error({ contractId, method }, "governance: la respuesta no tiene la forma del contrato");
-  return new RelayerError("INTERNAL", `Governance devolvió una respuesta inesperada (${method}).`, { contractId, stage: method });
+/** Un contrato devolvió algo que no tiene la forma de su interfaz. No debería pasar: va al log como error. */
+function unexpectedReply(contractId: string, method: string, logger: Logger | undefined): RelayerError {
+  logger?.error({ contractId, method }, "la respuesta no tiene la forma del contrato");
+  return new RelayerError("INTERNAL", `El contrato devolvió una respuesta inesperada (${method}).`, { contractId, stage: method });
 }
 
 /** Los campos de un struct de Soroban (un mapa con claves símbolo), por nombre. `undefined` si no lo es. */
@@ -430,7 +430,7 @@ export async function readCredential(rpc: RpcLike, config: Config, resident: str
     logger?.warn({ contractId: governance }, "get_credential: entrada archivada (TTL vencido); se lee igual");
   }
   const credential = credentialFromScVal(sim.result?.retval);
-  if (credential?.resident !== resident) throw unexpectedReply(config, "get_credential", logger);
+  if (credential?.resident !== resident) throw unexpectedReply(governance, "get_credential", logger);
   return credential;
 }
 
@@ -442,7 +442,7 @@ async function governanceOperator(rpc: RpcLike, config: Config, logger: Logger |
     throw withErrorContext(simulationErrorToRelayerError(sim, governance, config, logger, "config"), errorContext(config));
   }
   const operator = accountOrContract(structFields(sim.result?.retval)?.get("operator"));
-  if (operator === undefined) throw unexpectedReply(config, "config", logger);
+  if (operator === undefined) throw unexpectedReply(governance, "config", logger);
   return operator;
 }
 
@@ -578,6 +578,26 @@ export function territoryExists(rpc: RpcLike, config: Config, territoryId: strin
   return poolEntryExists(rpc, config, "get_territory", () => [bytes32ToScVal(bytes32FromHex(territoryId))], "TerritoryNotFound", logger, {
     territoryId,
   });
+}
+
+/**
+ * Un bolsillo y el ledger en el que se leyó: simula `status(pocket_id)` de
+ * `pocket`. PocketNotFound (#601) → `undefined`. Si alguna entrada está
+ * archivada, el bolsillo existe y la simulación lo devuelve igual.
+ */
+export async function readPocket(rpc: RpcLike, config: Config, contract: string, pocketId: string, logger?: Logger): Promise<PocketReading | undefined> {
+  const sim = await simulateCall(rpc, config, contract, "status", [bytes32ToScVal(bytes32FromHex(pocketId))], logger);
+  if (sdkRpc.Api.isSimulationError(sim)) {
+    const error = withErrorContext(simulationErrorToRelayerError(sim, contract, config, logger, "status"), errorContext(config));
+    if (error.code === "POCKET_NOT_FOUND") return undefined;
+    throw error;
+  }
+  if (sdkRpc.Api.isSimulationRestore(sim)) {
+    logger?.warn({ contractId: contract }, "status: entrada archivada (TTL vencido); se lee igual");
+  }
+  const pocket = pocketFromScVal(sim.result?.retval);
+  if (pocket === undefined) throw unexpectedReply(contract, "status", logger);
+  return { pocket, ledger: sim.latestLedger };
 }
 
 /**

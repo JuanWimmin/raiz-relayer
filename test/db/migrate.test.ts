@@ -14,6 +14,7 @@ import {
 import { migration0001 } from "../../src/db/migrations/0001_core.js";
 import { migration0002 } from "../../src/db/migrations/0002_invites.js";
 import { migration0003 } from "../../src/db/migrations/0003_events.js";
+import { migration0004 } from "../../src/db/migrations/0004_pockets.js";
 import { MIGRATIONS } from "../../src/db/migrations/index.js";
 import { type Db, openDatabase } from "../../src/db/open.js";
 import { AuditLog } from "../../src/audit/log.js";
@@ -78,6 +79,7 @@ describe("migraciones", () => {
       "jobs",
       "operator_keys",
       "operator_nonces",
+      "pocket_receipts",
       "quota_windows",
       "schema_migrations",
     ]);
@@ -239,8 +241,11 @@ describe("las migraciones no cambian sin que se note", () => {
     expect(migration0003.version).toBe(3);
     expect(migration0003.name).toBe("events");
     expect(migrationChecksum(migration0003)).toBe("390de8cea5c239fd30216fb34ee73b3ca423bdae25bb404cda6719df6f1c372c");
+    expect(migration0004.version).toBe(4);
+    expect(migration0004.name).toBe("pockets");
+    expect(migrationChecksum(migration0004)).toBe("96b10abe87c6a94a8186e78d2b1f886c9568167a5fc9faa7d5383bd0dca5de65");
     // Una migración nueva se fija aquí en el mismo PR que la añade.
-    expect(MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3]);
+    expect(MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4]);
   });
 
   it("el SQL va en ASCII y sin retornos de carro, se haya clonado el repo como se haya clonado", () => {
@@ -571,8 +576,8 @@ describe("esquema de la versión 2", () => {
   });
 });
 
-describe("de la versión 2 a la 3: índice de eventos", () => {
-  it("[TM-DUR-01] una base en la versión 2 con datos migra a la 3 sin perder una fila, y deja su instantánea previa", () => {
+describe("de la versión 2 a la última", () => {
+  it("[TM-DUR-01] una base en la versión 2 con datos migra sin perder una fila, y deja su instantánea previa", () => {
     const { db, file } = fresh();
     const UP_TO_2 = [migration0001, migration0002];
     migrate(db, { migrations: UP_TO_2, now: () => FIXTURE_T0 });
@@ -593,14 +598,15 @@ describe("de la versión 2 a la 3: índice de eventos", () => {
     const dump = (source: Db): unknown[][] => V2_TABLES.map((table) => source.prepare(`SELECT * FROM "${table}" ORDER BY 1`).all());
     const before = dump(db);
     expect(before.map((rows) => rows.length)).toEqual([2, 2, 1, 0]);
-    expect(inspectSchema(db)).toMatchObject({ state: "behind", current: 2, pending: [3] });
+    const pending = MIGRATIONS.slice(2).map((m) => m.version);
+    expect(inspectSchema(db)).toMatchObject({ state: "behind", current: 2, pending });
 
     const later = FIXTURE_T0 + 3_600_000;
     const result = migrate(db, { now: () => later });
-    expect(result).toMatchObject({ from: 2, to: 3, applied: [3] });
+    expect(result).toMatchObject({ from: 2, to: MIGRATIONS.length, applied: pending });
     expect(readFixtureTables(db)).toEqual(FIXTURE_ROWS);
     expect(dump(db)).toEqual(before);
-    for (const table of ["event_sources", "events", "event_gaps"]) {
+    for (const table of ["event_sources", "events", "event_gaps", "pocket_receipts"]) {
       expect(db.prepare<{ n: number }>(`SELECT count(*) AS n FROM "${table}"`).get()).toEqual({ n: 0 });
     }
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
@@ -609,7 +615,7 @@ describe("de la versión 2 a la 3: índice de eventos", () => {
     // La instantánea previa está en la versión 2, con las mismas filas y sin las tablas nuevas.
     expect(result.snapshot?.path).toBe(`${file}.pre-migrate-v2-${fileStamp(later)}`);
     const snapshot = closing(openDatabase(result.snapshot?.path ?? "", { readOnly: true }));
-    expect(inspectSchema(snapshot)).toMatchObject({ state: "behind", current: 2, pending: [3] });
+    expect(inspectSchema(snapshot)).toMatchObject({ state: "behind", current: 2, pending });
     expect(readFixtureTables(snapshot)).toEqual(FIXTURE_ROWS);
     expect(dump(snapshot)).toEqual(before);
     expect(tables(snapshot)).not.toContain("events");

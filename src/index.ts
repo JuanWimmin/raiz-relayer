@@ -78,13 +78,14 @@ async function main(): Promise<void> {
     }
     throw e;
   }
-  const { config, signerKeypair, warnings } = loaded;
+  const { config, signerKeypair, receiptKeypair, warnings } = loaded;
 
   const pretty = Boolean(process.stdout.isTTY) && process.env.NODE_ENV !== "production";
   const logger = createLogger(config.logLevel, pretty);
   /* Avisos de loadConfig (variables que ya no se usan, o la clave con su
    * nombre de la 0.4.0). Un `warn` por aviso, una vez, al arrancar. */
   for (const warning of warnings) logger.warn(warning);
+  if (config.pocket !== undefined && receiptKeypair === undefined) logger.warn("pago diferido sin RECEIPT_SIGNING_SECRET: este relayer no firma recibos");
 
   process.on("unhandledRejection", (reason) => {
     logger.fatal({ err: reason }, "unhandledRejection: el proceso se reinicia");
@@ -193,7 +194,7 @@ async function main(): Promise<void> {
     signerAuthorized: authority.status === "authorized" ? true : null,
     journal: state.journal,
   });
-  const app = await buildApp({ config, service, logger, state });
+  const app = await buildApp({ config, service, logger, state, receiptKeypair });
 
   /* Purga de lo vencido cada hora, haya tráfico o no (ver src/maintenance.ts). */
   const maintenance = scheduleMaintenance(state, logger);

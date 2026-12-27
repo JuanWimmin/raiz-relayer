@@ -1,6 +1,7 @@
 /**
  * El verificador de atestaciones: de un paquete de certificados, al nivel de
- * cada llave. Es la librería de la CLI (`raiz-relayer attest verify`).
+ * cada llave. Es la librería que usan la CLI (`raiz-relayer attest verify`) y la
+ * ruta de los recibos.
  *
  * El informe es estable y lo pueden leer otros programas (docs/attestation.md).
  * No falla: lo que no se puede comprobar sale rechazado, con su motivo.
