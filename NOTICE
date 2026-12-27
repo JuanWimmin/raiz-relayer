@@ -6,3 +6,7 @@ Este producto incluye software desarrollado por el proyecto Protocolo RAÍZ
 
 Se distribuye bajo la Licencia Apache, versión 2.0 (ver el archivo LICENSE).
 Las versiones 0.3.1 y anteriores se publicaron bajo la licencia MIT.
+
+test/fixtures/attest/google/ contiene archivos de prueba de Android Key Attestation Library
+(https://github.com/android/keyattestation), Copyright 2024 Google LLC,
+bajo la Licencia Apache, versión 2.0. Están copiados sin cambios.
