@@ -8,13 +8,7 @@ Un bolsillo del pago diferido guarda llaves que firman una sola vez. Quién impo
 | **B** | Lo impone Android: hay que fiarse del sistema operativo |
 | **rejected** | Falta la prueba, no se puede comprobar o se contradice. El bolsillo no recibe ningún recibo |
 
-Los formatos y las ocho comprobaciones están en la [especificación](https://github.com/JuanWimmin/Protocolo_Raiz/blob/main/docs/protocol/pocket-envelope-v1.md#6-la-atestación-de-las-llaves). El verificador exige además, para los dos niveles:
-
-- que la llave sea del mismo hardware seguro que la atestigua (TEE o StrongBox), y que naciera en él;
-- que solo sirva para firmar, y que sea P-256;
-- que la cadena tenga una de las dos formas que da Android: cuatro certificados si la llave de atestación es de fábrica, cinco si se renueva por internet. Con la propia llave del bolsillo se puede firmar otro certificado y colgarlo de una cadena auténtica;
-- que la extensión de la atestación esté una sola vez, en el certificado de la llave;
-- que cómo arrancó el teléfono lo diga el hardware, y no Android.
+Los formatos y las once comprobaciones, las mismas para los dos niveles, están en la [especificación](https://github.com/JuanWimmin/Protocolo_Raiz/blob/main/docs/protocol/pocket-envelope-v1.md#6-la-atestación-de-las-llaves).
 
 El código es una librería, [`src/attest/`](../src/attest/verify.ts), que usan la orden de aquí y la [ruta que firma los recibos](api.md#post-v1pocketsidreceipts--los-recibos-de-un-bolsillo-esquema-2).
 

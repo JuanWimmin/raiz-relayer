@@ -6,9 +6,8 @@
  *   B   lo impone Android: hay que fiarse del sistema operativo
  *
  * Todo lo que falta, sobra o se contradice es un motivo de rechazo. Las reglas
- * son las comprobaciones 3, 6, 7 y 8 de la sección 6 de la especificación, y tres
- * de la propia llave: del mismo hardware seguro que su atestación, creada en él y
- * solo para firmar.
+ * son las comprobaciones 3 y 7 a 11 de la sección 6 de la especificación. De la 8,
+ * aquí se mira que la llave solo sirva para firmar; que sea P-256, en verify.ts.
  */
 import { visible } from "../text.js";
 import type { Reason, RejectionCode } from "./errors.js";
